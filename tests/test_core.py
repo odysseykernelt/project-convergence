@@ -190,8 +190,10 @@ class TestL1(Base):
                               quotes=["角色说不要随便猜"])
 
     def test_ac_l1_9_open_items_need_ref(self):
+        # 日期用"当天"：select_for_injection 有 14 天时间窗，硬编码日期会随日历漂移失效
+        today = datetime.date.today().isoformat()
         src = self._src("用户要求把眼睛颜色写进人设锚，还没做")
-        entry = self.store.upsert("2026-11-10", "晚", "记下一个待办", [src],
+        entry = self.store.upsert(today, "晚", "记下一个待办", [src],
                                   open_items=[{"text": "把眼睛颜色写进人设锚",
                                                "refs": [src]}])
         self.assertEqual(entry["open_items"][0]["refs"], [src])
@@ -199,7 +201,7 @@ class TestL1(Base):
         self.assertEqual(kept[0]["open_items"][0]["text"], "把眼睛颜色写进人设锚",
                          "未完成事项随摘要一起注入")
         with self.assertRaises(ValueError):
-            self.store.upsert("2026-11-11", "早", "缺 ref", [src],
+            self.store.upsert(today, "早", "缺 ref", [src],
                               open_items=[{"text": "没写来源的待办", "refs": []}])
 
     def test_ac_l1_10_replaced_summary_is_archived(self):
