@@ -31,7 +31,7 @@
 | `spec/` | 内核规范（与实现冲突时以规范为准） |
 | `memory-framework-vision.md` | 为什么这样设计 |
 | `memory-framework-prototype-scope.md` | 「什么时候算雏形」的三条硬条件 |
-| `botcore/`、`coc_pc_napcat.py` | AGENT（第一个租户）的脱敏参考快照，不是内核，不能直接跑 |
+| `runtime/`、`coc_pc_napcat.py`、`source_ledger.py` | AGENT（第一个租户）的脱敏参考快照，不是内核，不能直接跑：需要 `.env`（模型 API、NapCat/QQ 通道等，见 `.env.example` 模板）、NapCat 运行时与状态数据 |
 
 ## 快速开始
 

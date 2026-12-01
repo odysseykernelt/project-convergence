@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""botcore —— <角色名> 机器人主体包（自 coc_pc_napcat.py 渐进拆分而来）。
+"""runtime —— {{AGENT_NAME}}. 机器人主体包（自 coc_pc_napcat.py 渐进拆分而来）。
 
 拆分原则：
 - 每批只做纯机械搬移，不改写逻辑；

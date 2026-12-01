@@ -1,16 +1,17 @@
 # -*- coding: utf-8 -*-
-"""botcore.logging_sec —— 日志写入 + 安全闸门（B2 批，自 coc_pc_napcat.py 机械搬移）。
+"""runtime.logging_sec —— 日志写入 + 安全闸门（B2 批，自 coc_pc_napcat.py 机械搬移）。
 
 - log_msg：写 bot.log（北京时间戳，超 5MB 自动轮转为 bot.log.1）
 - log_blocked / pass_security_gate：最外层安全闸门，非白名单事件只写
-  BOT_Security\\blocked.log，绝不进入模型上下文。
+  AGENT_Security\\blocked.log，绝不进入模型上下文。
 
-coc_pc_napcat.py 经 `from botcore.logging_sec import log_msg, pass_security_gate`
+coc_pc_napcat.py 经 `from runtime.logging_sec import log_msg, pass_security_gate`
 回接；本模块需在主文件顶部导入（日志随写随用，无顺序敏感）。
 """
 import os
 import datetime
 import json
+import re
 import threading
 
 from .config import (BJ_TZ, LOG_FILE, LOG_MAX_BYTES, BLOCKED_LOG_PATH,
@@ -19,15 +20,25 @@ from .config import (BJ_TZ, LOG_FILE, LOG_MAX_BYTES, BLOCKED_LOG_PATH,
 __all__ = ["log_msg", "log_blocked", "pass_security_gate"]
 
 # =====================【日志文件】=====================
-# LOG_FILE / LOG_MAX_BYTES 常量在 botcore.config
+# LOG_FILE / LOG_MAX_BYTES 常量在 runtime.config
 _LOG_WRITE_COUNT = 0                     # 每写若干行才做一次体积检查，避免频繁 stat
 _LOG_LOCK = threading.Lock()
+
+_RE_SECRET_MASK = re.compile(r"(access_key=)[^&\s'\"）】]+", re.IGNORECASE)
+
+def _mask_secrets(msg: str) -> str:
+    """N0-d（2026-11-25）：bot.log 凭据打码——飞书长连接 URL 等场景的 access_key 片段
+    写进日志前替换成 ***。只打码不改语义；异常时原样返回（打码绝不挡日志）。"""
+    try:
+        return _RE_SECRET_MASK.sub(r"\1***", msg)
+    except Exception:
+        return msg
 
 def log_msg(msg: str):
     """写入日志文件（时间为北京时间）；超过上限自动轮转，避免无限增长"""
     global _LOG_WRITE_COUNT
     ts = datetime.datetime.now(BJ_TZ).strftime("%Y-%m-%d %H:%M:%S")
-    line = f"[{ts}] {msg}"
+    line = f"[{ts}] {_mask_secrets(str(msg))}"
     print(line, flush=True)
     try:
         with _LOG_LOCK:

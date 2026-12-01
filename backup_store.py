@@ -1,15 +1,20 @@
 # -*- coding: utf-8 -*-
 """
-<角色名> 本地备份模块
+{{AGENT_NAME}} 本地备份模块
 ====================
 职责：
-  1. 把【笔记 / 重要事件 / 摘要状态 / 来源账本】复制到运行目录之外的备份文件夹；
+  1. 把【本子 / 重要事件 / 摘要状态 / 来源账本】复制到运行目录之外的备份文件夹；
   2. 按「原文件名_YYYYMMDD_HHMMSS」打包成 AES-256 加密的 7z；
   3. 尝试复制到外接可移动存储介质，没有介质时弹窗提醒；
   4. 只保留最近 10 个版本的备份包；
-  5. 提供 notes.txt「仅允许追加」的 ACL 开关。
+  5. 提供 agent_notes.txt「仅允许追加」的 ACL 开关（指向 2026-11-14 合并前的旧文件；现用本子
+     agent_notes.md 是插行写入——批注插行、新笔记插到第一部分末尾——不适用该 ACL）。
 
-备份根目录固定为 C:\\Users\\agent\\BOT_Backup，与代码目录完全分离。
+2026-11-30 清单补全：此前清单停在 11-20，一直在备份合并前的旧文件，漏了本子正主
+（agent_notes.md 与索引）、L0 镜像、改动条例、销账清单和锚演化账。新增 BACKUP_DIRS：
+整个目录打成一个 zip 进包，恢复时解回原位（restore_store.restore_files）。
+
+备份根目录固定为 C:\\Users\\agent\\AgentBackup，与代码目录完全分离。
 本文件只依赖标准库 + 本机 7-Zip，可被 Windows 任务计划直接调用。
 """
 
@@ -30,7 +35,7 @@ import subprocess
 
 # ============ 路径与配置 ============
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-BACKUP_ROOT = r"C:\Users\agent\BOT_Backup"
+BACKUP_ROOT = r"C:\Users\agent\AgentBackup"
 PACK_DIR = os.path.join(BACKUP_ROOT, "packs")
 LOG_DIR = os.path.join(BACKUP_ROOT, "logs")
 STAGING_DIR = os.path.join(BACKUP_ROOT, "staging")
@@ -39,28 +44,50 @@ KEY_FILE = os.path.join(BACKUP_ROOT, ".key")   # 加密口令文件（请另抄�
 SEVENZIP = r"C:\Program Files\7-Zip\7z.exe"
 PENDING_FILE = os.path.join(BACKUP_ROOT, "pending_external.txt")
 
-PACK_PREFIX = "BOT_Backup_"
+PACK_PREFIX = "AgentBackup_"
 KEEP_PACKS = 10          # 本机与外接介质都只保留最近 10 个备份包
-EXTERNAL_MARKER = "..backup_target"   # 外接介质标记文件（首次写入时自动创建）
+EXTERNAL_MARKER = ".agent_backup_target"   # 外接介质标记文件（首次写入时自动创建）
 
 # 备份清单：原文件名 → 说明
 BACKUP_FILES = [
-    ("notes.txt", "笔记（<角色名> 私人笔记）"),
-    ("IMPORTANT.txt", "重要事件记录"),
+    ("agent_notes.txt", "本子（{{AGENT_NAME}} 私人笔记）"),
+    ("COSA IMPORTANTE.txt", "重要事件记录"),
     ("bot_state.json", "摘要与状态（含 qa_summary）"),
     ("source_ledger.jsonl", "来源账本"),
     ("search_history.jsonl", "搜索账本（搜索历史与结果缓存）"),
     ("checkpoint_index.json", "游戏存档索引"),
-    ("memory_store\\qa_summary.txt", "对话摘要（旧 blob，冻结留档）"),
-    ("memory_store\\qa_rolling.txt", "滚动槽位概要（最近 14 天日行 + 全量目录）"),
-    ("memory_store\\sessions.jsonl", "原始对话留档（只追加，verbatim 层）"),
-    ("memory_store\\preface.txt", "人格锚：自我前言"),
-    ("memory_store\\profile.txt", "人设锚：外貌与固定设定"),
-    ("memory_store\\rules.txt", "守则：操作纪律与约定"),
-    ("memory_store\\game_ledger.jsonl", "游戏账本"),
-    ("memory_store\\game_checkpoint_catalog.json", "游戏存档目录"),
+    ("agent_memory\\qa_summary.txt", "对话摘要（旧 blob，冻结留档）"),
+    ("agent_memory\\qa_rolling.txt", "滚动槽位概要（最近 14 天日行 + 全量目录）"),
+    ("agent_memory\\sessions.jsonl", "原始对话留档（只追加，verbatim 层）"),
+    ("agent_memory\\L2_long_term.json", "L2 长期记忆（1743+ 条，2026-11-20 补入清单——此前不在备份范围）"),
+    ("agent_memory\\L3_core.json", "L3 人格核心（132 facts，2026-11-20 补入）"),
+    ("agent_memory\\activity_trace.json", "活动线索（2026-11-20 补入）"),
+    ("agent_memory\\L0_ledger.jsonl", "L0 流水账（2026-11-20 补入）"),
+    ("agent_memory\\integrity.json", "P20 哈希链状态（2026-11-20 补入）"),
+    ("agent_memory\\agent_preface.txt", "人格锚：自我前言"),
+    ("agent_memory\\agent_profile.txt", "人设锚：外貌与固定设定"),
+    ("agent_memory\\agent_rules.txt", "守则：操作纪律与约定"),
+    ("agent_memory\\game_ledger.jsonl", "游戏账本"),
+    ("agent_memory\\game_checkpoint_catalog.json", "游戏存档目录"),
     ("dream1.txt", "梦境记录"),
+    # ---- 2026-11-30 补入：此前清单停在 11-20 ----
+    ("agent_notes.md", "本子正主（2026-11-14 两本合一后的第一人称原产层；此前只备了合并前的旧文件）"),
+    ("agent_notes.index.json", "本子索引（条目带稳定 ID nb_，批注的 ID 寻址靠它）"),
+    ("agent_memory\\L0_events.jsonl", "L0 镜像（带 ID + 哈希链，M3a）"),
+    ("agent_memory\\changelog.md", "改动条例（机器侧账本）"),
+    ("agent_memory\\revoke_log.jsonl", "销账清单（来源撤销留痕）"),
 ]
+
+# 目录清单：整个目录打成一个 zip 进包（恢复时解回原位）
+BACKUP_DIRS = [
+    ("agent_memory\\anchor_evolution", "锚演化账（逐字事实账 + 快照，P25）"),
+    ("agent_memory\\profile_archive", "人设锚旧版留档"),
+    ("agent_memory\\rules_archive", "守则旧版留档"),
+    ("agent_memory\\preface_archive", "前言旧版留档"),
+]
+
+# 清单里"还没诞生"的文件：不存在不算缺失、不告警，出现后自动纳入
+BACKUP_NOT_YET = {"agent_memory\\revoke_log.jsonl"}   # 从未执行过销账，首次销账后才会生成
 
 
 # ============ 基础工具 ============
@@ -103,8 +130,8 @@ def _run(cmd: list, timeout: int = 120, cwd: str = None) -> subprocess.Completed
 
 # ============ 加密口令 ============
 def get_password(create: bool = True) -> str:
-    """优先用环境变量 BOT_BACKUP_PASSWORD，其次读取本机密钥文件；缺失时自动生成"""
-    pw = os.environ.get("BOT_BACKUP_PASSWORD", "").strip()
+    """优先用环境变量 AGENT_BACKUP_PASSWORD，其次读取本机密钥文件；缺失时自动生成"""
+    pw = os.environ.get("AGENT_BACKUP_PASSWORD", "").strip()
     if pw:
         return pw
     try:
@@ -132,8 +159,8 @@ def get_password(create: bool = True) -> str:
     return pw
 
 
-# ============ notes.txt 仅追加 ACL ============
-NOTES_FILE = os.path.join(BASE_DIR, "notes.txt")
+# ============ agent_notes.txt 仅追加 ACL ============
+NOTES_FILE = os.path.join(BASE_DIR, "agent_notes.txt")
 
 
 def _acl_user() -> str:
@@ -141,7 +168,7 @@ def _acl_user() -> str:
 
 
 def apply_append_only(path: str = NOTES_FILE) -> tuple:
-    """给笔记加「拒绝写入数据(WD)」ACL：普通覆盖/追加都会被拒，只有以 FILE_APPEND_DATA 打开才能追加"""
+    """给本子加「拒绝写入数据(WD)」ACL：普通覆盖/追加都会被拒，只有以 FILE_APPEND_DATA 打开才能追加"""
     user = _acl_user()
     if not user or not os.path.exists(path):
         return False, "用户或文件不存在"
@@ -196,11 +223,11 @@ def _stage_files(timestamp: str) -> tuple:
     """把清单文件复制到 staging，文件名 = 原文件名 + 时间戳；生成 manifest.json"""
     stage = os.path.join(STAGING_DIR, timestamp)
     os.makedirs(stage, exist_ok=True)
-    entries, missing, skipped = [], [], []
+    entries, missing, skipped, not_yet = [], [], [], []
     for name, desc in BACKUP_FILES:
         src = os.path.join(BASE_DIR, name)
         if not os.path.exists(src):
-            missing.append(name)
+            (not_yet if name in BACKUP_NOT_YET else missing).append(name)
             continue
         stem, ext = os.path.splitext(name)
         dst_name = f"{os.path.basename(stem)}_{timestamp}{ext}"
@@ -232,12 +259,37 @@ def _stage_files(timestamp: str) -> tuple:
             "sha256": sha256_file(dst),
             "mtime": datetime.datetime.fromtimestamp(os.path.getmtime(src)).strftime("%Y-%m-%d %H:%M:%S"),
         })
+    # 目录项：整个目录打成一个 zip（恢复时解回原位）
+    for name, desc in BACKUP_DIRS:
+        src = os.path.join(BASE_DIR, name)
+        if not os.path.isdir(src):
+            missing.append(name)
+            continue
+        base = os.path.basename(os.path.normpath(name))
+        dst_name = f"{base}_{timestamp}.zip"
+        dst = os.path.join(stage, dst_name)
+        try:
+            shutil.make_archive(dst[:-4], "zip", src)
+        except Exception as e:
+            log(f"[备份] 打包目录 {name} 失败：{e}", "ERROR")
+            skipped.append(name)
+            continue
+        entries.append({
+            "original": name,
+            "backup": dst_name,
+            "desc": desc,
+            "is_dir": True,
+            "size": os.path.getsize(dst),
+            "sha256": sha256_file(dst),
+            "mtime": datetime.datetime.fromtimestamp(os.path.getmtime(src)).strftime("%Y-%m-%d %H:%M:%S"),
+        })
     manifest = {
         "created_at": _bj_now().strftime("%Y-%m-%d %H:%M:%S"),
         "timestamp": timestamp,
         "source_dir": BASE_DIR,
         "files": entries,
         "missing": missing,
+        "not_yet": not_yet,
         "skipped_invalid": skipped,
     }
     with open(os.path.join(stage, "manifest.json"), "w", encoding="utf-8") as f:
@@ -328,13 +380,13 @@ def copy_to_external(only_pack: str = None) -> tuple:
             break
     if target_root is None:
         target_root = roots[0]
-    target = os.path.join(target_root, "BOT_Backup")
+    target = os.path.join(target_root, "AgentBackup")
     try:
         os.makedirs(target, exist_ok=True)
         marker = os.path.join(target_root, EXTERNAL_MARKER)
         if not os.path.exists(marker):
             with open(marker, "w", encoding="utf-8") as f:
-                f.write("<角色名> 备份目标介质\n")
+                f.write("{{AGENT_NAME}} 备份目标介质\n")
     except Exception as e:
         return None, f"外接介质不可写：{e}"
 
@@ -423,7 +475,7 @@ def run_backup(do_external: bool = True) -> tuple:
             else:
                 log(f"[备份] {msg}", "WARN")
                 _write_pending(pack, msg)
-                show_toast("<角色名> 备份提醒", "备份已完成，但没有检测到外接存储介质。请插入 U 盘后下次自动补拷。")
+                show_toast("{{AGENT_NAME}} 备份提醒", "备份已完成，但没有检测到外接存储介质。请插入 U 盘后下次自动补拷。")
         lines.append(f"外接介质：{ext_msg}")
         log("===== 备份结束 =====")
         return True, "\n".join(lines)

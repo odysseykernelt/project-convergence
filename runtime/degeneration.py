@@ -16,7 +16,7 @@ import os
 import re
 from collections import Counter
 
-# 落盘目录：.\logs\（不是 memory_store/，不算存储文件，不破"不加第 10 文件"冻结线）
+# 落盘目录：c:\AGENT\logs\（不是 agent_memory/，不算存储文件，不破"不加第 10 文件"冻结线）
 LOG_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logs")
 
 # ===== 分句（报告 §2.1，8 条用例先跑 selftest）=====
@@ -151,7 +151,7 @@ _CASES = [
     ("Hello. How are you? 好的！", 3),
     ("我觉得……然后……就这样", 3),
     ("第一点；第二点；第三点", 3),
-    ("用户问：为什么？我说不知道！", 2),
+    ("他问：为什么？我说不知道！", 2),
     ("Call me. Call me. Call me.", 3),
     ("圆周率是 3.14，版本 1.4.0 不变", 1),
 ]

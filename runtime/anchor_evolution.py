@@ -23,16 +23,19 @@ import os
 import re
 from datetime import datetime, timedelta
 
-PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-MEMORY_STORE_DIR = os.path.join(PROJECT_ROOT, "memory_store")
-STATE_PATH = os.path.join(MEMORY_STORE_DIR, "anchor_evolution", "state.json")
-SNAP_DIR = os.path.join(MEMORY_STORE_DIR, "anchor_evolution")
+# 项目根/记忆目录改锚共享定义（#4 重复常量合并，2026-11-22）：值与原自算逐字节等值。
+# 注意：沙箱重绑定（set_memory_dir 的 global AGENT_MEMORY_DIR）语义不变——
+# global 重绑定的仍是本模块命名空间的名字，config 侧值不受影响。
+from .paths import PROJECT_ROOT
+from .config import AGENT_MEMORY_DIR
+STATE_PATH = os.path.join(AGENT_MEMORY_DIR, "anchor_evolution", "state.json")
+SNAP_DIR = os.path.join(AGENT_MEMORY_DIR, "anchor_evolution")
 
-# 锚三件套（memory_store 下相对路径）：display 名用角色的语言
+# 锚三件套（agent_memory 下相对路径）：display 名用角色的语言
 ANCHOR_FILES = [
-    ("preface.txt", "自我前言"),
-    ("profile.txt", "人设锚"),
-    ("rules.txt", "守则"),
+    ("agent_preface.txt", "自我前言"),
+    ("agent_profile.txt", "人设锚"),
+    ("agent_rules.txt", "守则"),
 ]
 SNAP_KEEP = 12          # 每文件最多保留快照份数
 REMINDER_DAYS = 30      # 月度提醒间隔（角色的裁定①：每月提醒一次，看不看动不动角色定）
@@ -83,7 +86,7 @@ def refresh_on_startup(log_fn=None) -> str:
     st = _load_state()
     changed = []
     for fname, disp in ANCHOR_FILES:
-        p = os.path.join(MEMORY_STORE_DIR, fname)
+        p = os.path.join(AGENT_MEMORY_DIR, fname)
         if not os.path.exists(p):
             continue
         try:
@@ -160,7 +163,7 @@ def diff_report() -> str:
     total_spots = 0
     any_diff = False
     for fname, disp in ANCHOR_FILES:
-        p = os.path.join(MEMORY_STORE_DIR, fname)
+        p = os.path.join(AGENT_MEMORY_DIR, fname)
         if not os.path.exists(p):
             continue
         with open(p, encoding="utf-8") as f:
@@ -214,7 +217,7 @@ def monthly_reminder_fragment() -> str:
             return ""
         n_spots = 0
         for fname, _ in ANCHOR_FILES:
-            p = os.path.join(MEMORY_STORE_DIR, fname)
+            p = os.path.join(AGENT_MEMORY_DIR, fname)
             if not os.path.exists(p):
                 continue
             with open(p, encoding="utf-8") as f:
@@ -234,21 +237,21 @@ def monthly_reminder_fragment() -> str:
 
 def selftest() -> None:
     """临时目录全链路自测：快照/diff 事实/建议禁令/ρk/提醒节流。"""
-    global MEMORY_STORE_DIR, STATE_PATH, SNAP_DIR
+    global AGENT_MEMORY_DIR, STATE_PATH, SNAP_DIR
     import tempfile, shutil
     td = tempfile.mkdtemp()
-    old_dir = MEMORY_STORE_DIR
-    MEMORY_STORE_DIR = td
+    old_dir = AGENT_MEMORY_DIR
+    AGENT_MEMORY_DIR = td
     STATE_PATH = os.path.join(td, "anchor_evolution", "state.json")
     SNAP_DIR = os.path.join(td, "anchor_evolution")
     try:
         os.makedirs(td, exist_ok=True)
-        with open(os.path.join(td, "preface.txt"), "w", encoding="utf-8") as f:
-            f.write("我是 <角色名>。\n拿主意的事我自己来。\n")
+        with open(os.path.join(td, "agent_preface.txt"), "w", encoding="utf-8") as f:
+            f.write("我是 {{AGENT_NAME}}.。\n拿主意的事我自己来。\n")
         assert refresh_on_startup() == "" or True  # 首次建基线
         # 改动锚 → diff 报告出事实
-        with open(os.path.join(td, "preface.txt"), "w", encoding="utf-8") as f:
-            f.write("我是 <角色名>。\n拿主意的事我自己来，不讨好谁。\n")
+        with open(os.path.join(td, "agent_preface.txt"), "w", encoding="utf-8") as f:
+            f.write("我是 {{AGENT_NAME}}.。\n拿主意的事我自己来，不讨好谁。\n")
         rep = diff_report()
         assert "动了" in rep and "→" in rep, rep
         assert "建议" not in rep, f"裁定④被违反：{rep}"
@@ -262,14 +265,14 @@ def selftest() -> None:
         assert "read_anchor_evolution" in frag, frag
         assert monthly_reminder_fragment() == "", "提醒必须节流（30 天一次）"
         # 无变动时 diff 全零（写回基线 v1 内容=快照内容）
-        with open(os.path.join(td, "preface.txt"), "w", encoding="utf-8") as f:
-            f.write("我是 <角色名>。\n拿主意的事我自己来。\n")
+        with open(os.path.join(td, "agent_preface.txt"), "w", encoding="utf-8") as f:
+            f.write("我是 {{AGENT_NAME}}.。\n拿主意的事我自己来。\n")
         rep2 = diff_report()
         assert "没动过一个字" in rep2, rep2
         print("锚演化 selftest 5 项全过：基线/逐字事实/无建议/ρk/提醒节流与零变动")
     finally:
         shutil.rmtree(td, ignore_errors=True)
-        MEMORY_STORE_DIR = old_dir
+        AGENT_MEMORY_DIR = old_dir
         STATE_PATH = os.path.join(old_dir, "anchor_evolution", "state.json")
         SNAP_DIR = os.path.join(old_dir, "anchor_evolution")
 

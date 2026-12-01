@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-<角色名> 手动回滚工具（只在显式调用时运行，绝不自动触发）
+{{AGENT_NAME}} 手动回滚工具（只在显式调用时运行，绝不自动触发）
 =========================================================
 流程：
   1. 定位并校验指定时间戳的加密备份包；
@@ -226,6 +226,14 @@ def snapshot_current(tag: str) -> str:
         shutil.copy2(src, dst)
         meta["files"].append({"name": name, "size": os.path.getsize(dst),
                               "sha256": bk.sha256_file(dst)})
+    # 目录项（2026-11-30 起的 BACKUP_DIRS）：整个目录另存，回滚本身也能撤销
+    for name, _desc in getattr(bk, "BACKUP_DIRS", ()):
+        src = os.path.join(bk.BASE_DIR, name)
+        if not os.path.isdir(src):
+            continue
+        dst = os.path.join(dest, name)
+        shutil.copytree(src, dst)
+        meta["files"].append({"name": name, "is_dir": True})
     with open(os.path.join(dest, "manifest.json"), "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=2)
     return dest
@@ -246,13 +254,20 @@ def verify_extracted(tmp: str, manifest: dict) -> bool:
 def restore_files(tmp: str, manifest: dict) -> tuple:
     """覆盖运行目录文件并逐个校验"""
     ok_all = True
-    # 笔记有「仅追加」ACL，覆盖前必须临时移除
-    if any(e["original"] == "notes.txt" for e in manifest.get("files", [])):
+    # 本子有「仅追加」ACL，覆盖前必须临时移除
+    if any(e["original"] == "agent_notes.txt" for e in manifest.get("files", [])):
         bk.remove_append_only()
     for ent in manifest.get("files", []):
         src = os.path.join(tmp, ent["backup"])
         dst = os.path.join(bk.BASE_DIR, ent["original"])
         try:
+            if ent.get("is_dir"):
+                # 目录项：zip 解回原位。当前目录已在 snapshot_current 里另存过，先清掉再解，避免新旧文件混在一起
+                if os.path.isdir(dst):
+                    shutil.rmtree(dst)
+                shutil.unpack_archive(src, dst)
+                _log(f"已解回目录：{ent['original']}（{ent.get('size')} 字节）")
+                continue
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             shutil.copy2(src, dst)
             if bk.sha256_file(dst) != ent.get("sha256"):
@@ -283,7 +298,7 @@ def do_restore(timestamp: str, delay: float = 3.0) -> int:
 
     pw = bk.get_password(create=False)
     if not pw:
-        _log("缺少解密密钥（BOT_BACKUP_PASSWORD 或密钥文件）", "ERROR")
+        _log("缺少解密密钥（AGENT_BACKUP_PASSWORD 或密钥文件）", "ERROR")
         return 2
 
     tmp = os.path.join(bk.STAGING_DIR, "restore_" + timestamp + "_" + bk._bj_now().strftime("%H%M%S"))
