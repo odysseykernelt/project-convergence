@@ -12,6 +12,8 @@
 | [02-l1-summary.md](02-l1-summary.md) | L1 摘要条目与压缩触发 | L1 压缩 + 回指 + 三种触发 |
 | [03-core-slot.md](03-core-slot.md) | CoreSlot 接口与三种写入策略 | L3 整篇读写 + rewrite-only |
 | [04-salience.md](04-salience.md) | salience 最小规则 | salience 常量规则 |
+| [05-ports.md](05-ports.md) | 五接点：事件流/状态视图/待决提案/约束写入/指标快照 | 产品化接点契约（带版本） |
+| [06-lexicon-autonomy.md](06-lexicon-autonomy.md) | 词块自治：提案→校验→批准→执行→记账 | 词块注册表 + 自治骨架 |
 
 ## 规范用语
 

@@ -10,6 +10,12 @@ from .salience import compute_salience, should_reflow
 from .l0 import EventLog
 from .l1 import SummaryStore, normalize_text, compaction_trigger
 from .core_slot import CoreSlot
+from .proposals import ProposalStore, ProposalError
+from .constraints import ConstraintLayer, ConstraintError
+from .ports import (Ports, Metrics, EventsPort, StatePort, ProposalsPort,
+                    ConstraintPort, MetricsPort, PORTS_SCHEMA_VERSION)
+from .lexicon import (LexiconTable, LexiconAutonomy, LexiconError,
+                      MAX_BLOCKS, SEED_BLOCKS)
 
 __all__ = [
     "new_id",
@@ -23,4 +29,21 @@ __all__ = [
     "normalize_text",
     "compaction_trigger",
     "CoreSlot",
+    "ProposalStore",
+    "ProposalError",
+    "ConstraintLayer",
+    "ConstraintError",
+    "Ports",
+    "Metrics",
+    "EventsPort",
+    "StatePort",
+    "ProposalsPort",
+    "ConstraintPort",
+    "MetricsPort",
+    "PORTS_SCHEMA_VERSION",
+    "LexiconTable",
+    "LexiconAutonomy",
+    "LexiconError",
+    "MAX_BLOCKS",
+    "SEED_BLOCKS",
 ]

@@ -2,7 +2,7 @@
 
 分级长期记忆的**内核**（M0，spec v0.1）。只依赖 Python 标准库，不依赖宿主、模型或网络。
 
-> 状态：雏形内核。37 个验收用例全绿。**还不是产品**——没有 L2、没有可视化，不承诺性能、规模与并发。
+> 状态：雏形内核 + 产品化接点。82 个验收用例全绿。**还不是产品**——没有 L2、没有可视化前端，不承诺性能、规模与并发。
 
 一句话：给「要长期记住一个人 / 一件事」的 agent 定义一套与宿主无关的数据和读写规则——事件流（L0）、预算封顶的摘要（L1）、整篇读写的核心槽（L3）、salience 的最小规则。
 
@@ -27,7 +27,13 @@
 | `core/core_slot.py` | `CoreSlot`：容量上限，整篇读写，rewrite-only |
 | `core/salience.py` | salience 常量规则、回流判定 |
 | `core/anchors.py` | 锚规范化 |
-| `tests/test_core.py` | 37 个用例，逐条对应 spec 的 AC 编号 |
+| `core/proposals.py` | `ProposalStore`：提案账，提议/执行分离，只追加迁移 |
+| `core/constraints.py` | `ConstraintLayer`：唯一写通道（pin/否决/批准/滑杆），哈希链背书 |
+| `core/ports.py` | 五接点：事件流/状态视图/待决提案/约束写入/指标快照（契约带版本） |
+| `core/lexicon.py` | 词块自治：注册表闭世界 + 提案→校验→批准→执行→记账骨架 |
+| `tests/test_core.py` | 内核 37 个用例，逐条对应 spec 的 AC 编号 |
+| `tests/test_ports.py` | 五接点 26 个用例（对应 spec/05） |
+| `tests/test_lexicon.py` | 词块自治 19 个用例（对应 spec/06） |
 | `spec/` | 内核规范（与实现冲突时以规范为准） |
 | `memory-framework-vision.md` | 为什么这样设计 |
 | `memory-framework-prototype-scope.md` | 「什么时候算雏形」的三条硬条件 |
@@ -43,7 +49,7 @@ python -m unittest discover -s tests -v
 预期最后一行：
 
 ```
-Ran 37 tests in 0.xxs
+Ran 82 tests in 0.xxs
 
 OK
 ```
@@ -76,10 +82,10 @@ print(log.read_all()[-1]["kind"])
 
 ## 规范与验收
 
-- 规范入口：[`spec/README.md`](spec/README.md)，四篇：L0 / L1 / CoreSlot / salience。
-- 规范版本 `0.1`，记录 `schema_version: 1`；加字段兼容，改语义不兼容。
-- 每个用例类对应一条 AC：`TestL0`、`TestL1`、`TestCoreSlot`、`TestSalience`、`TestAnchors`。
-- 当前覆盖 M0 的 L0 / L1 / L3 / salience / anchors；**L2 未实现**。
+- 规范入口：[`spec/README.md`](spec/README.md)，六篇：L0 / L1 / CoreSlot / salience / ports / lexicon-autonomy。
+- 规范版本 `0.1`，记录 `schema_version: 1`；加字段兼容，改语义不兼容。接点契约版本 `PORTS_SCHEMA_VERSION`。
+- 每个用例类对应一条 AC：`TestL0`、`TestL1`、`TestCoreSlot`、`TestSalience`、`TestAnchors`；接点与词块自治用例对应 spec/05、spec/06 各节。
+- 当前覆盖 M0 的 L0 / L1 / L3 / salience / anchors + 产品化的五接点与词块自治（离线，未接宿主）；**L2 未实现**。
 
 ## 已知边界（别当成 bug 报）
 
