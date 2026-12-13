@@ -15,6 +15,7 @@ import os
 import threading
 
 from .config import (
+    DATA_ROOT,
     BJ_TZ, GAME_CHECKPOINT_CATALOG, GAME_LEDGER_FILE, GAME_PROFILE_ACTIVE_DAYS,
     GAME_PROFILE_ENABLED,
 )          # BJ_TZ/GAME_PROFILE_ENABLED/GAME_PROFILE_ACTIVE_DAYS/GAME_LEDGER_FILE/GAME_CHECKPOINT_CATALOG
@@ -32,7 +33,7 @@ def read_game_memory(recent: int = 0, segment: int = 0, page: int = 0) -> str:
     recent>0 只取最后N行；segment=N 只读倒数第N段（按【索引锚点】切段，1=最新一段）；
     两者都不填时按页返回全文（每页约 150 行，page 从 1 开始，页尾会告知总页数）。"""
     try:
-        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "game_memory.txt")
+        path = os.path.join(DATA_ROOT, "game_memory.txt")
         if not os.path.exists(path):
             return "（游玩记忆为空：你还没玩过《E.P》）"
         with open(path, "r", encoding="utf-8") as f:
@@ -75,7 +76,7 @@ def read_game_checkpoint() -> str:
     """读取存档索引 checkpoint_index.json（只含事实指针，极小，用于先定位再决定是否翻正文）"""
     _sync_game_checkpoint_archive()   # M5：顺手把最新存档归档进目录+账本（内容不变零写入）
     try:
-        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "checkpoint_index.json")
+        path = os.path.join(DATA_ROOT, "checkpoint_index.json")
         if not os.path.exists(path):
             return "（还没有存档索引：还没玩过或还没生成过）"
         with open(path, "r", encoding="utf-8") as f:
@@ -121,7 +122,7 @@ def read_game_checkpoint() -> str:
 def _load_game_checkpoint_raw() -> dict:
     """读 checkpoint_index.json 原始 dict；不存在/格式异常返回 {}。"""
     try:
-        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "checkpoint_index.json")
+        path = os.path.join(DATA_ROOT, "checkpoint_index.json")
         if not os.path.exists(path):
             return {}
         with open(path, "r", encoding="utf-8") as f:
@@ -140,7 +141,7 @@ def _game_last_play_ts(d: dict):
         except ValueError:
             pass
     try:
-        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "checkpoint_index.json")
+        path = os.path.join(DATA_ROOT, "checkpoint_index.json")
         if os.path.exists(path):
             return datetime.datetime.fromtimestamp(os.path.getmtime(path), BJ_TZ)
     except OSError:
@@ -233,7 +234,7 @@ def _sync_game_checkpoint_archive() -> None:
     if not GAME_PROFILE_ENABLED:
         return
     try:
-        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "checkpoint_index.json")
+        path = os.path.join(DATA_ROOT, "checkpoint_index.json")
         try:
             with open(path, "rb") as f:
                 raw = f.read()

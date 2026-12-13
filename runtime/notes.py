@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""runtime.notes —— {{AGENT_NAME}} 私人笔记 agent_notes.md / 重要事件 / 索引驱动阅读 / 本子批注（S8 拆分自 coc_pc_napcat.py，2026-11-21）。逻辑零改动，仅物理搬移。
+"""runtime.notes —— {{AGENT_NAME}} 私人笔记 agent_notes.md / 重要事件 / 索引驱动阅读 / 笔记批注（S8 拆分自 coc_pc_napcat.py，2026-11-21）。逻辑零改动，仅物理搬移。
 
 - 常量区：NOTES_FILE / TXT_FULL_READ_MAX_CHARS / NOTES_COMPRESS_THRESHOLD / NOTES_CATALOG_MODE /
   时期查询正则 / 自动浮现开关群 / NOTE_MAX_CHARS / IMPORTANTE_FILE / IMPORTANTE_MAX_CHARS /
@@ -10,8 +10,7 @@
 - 路径锚定：NOTES_FILE 原为 __file__ 相对路径，本模块改锚 PROJECT_ROOT（runtime/paths.py），值不变
 """
 
-from runtime.config import BJ_TZ, DEVELOPER_QQ, MODEL  # BJ_TZ / DEVELOPER_QQ / MODEL
-from runtime.paths import PROJECT_ROOT  # S8 补充：config.__all__ 未导出 PROJECT_ROOT，按 paths.py 约定直接锚定
+from runtime.config import BJ_TZ, DEVELOPER_QQ, MODEL, DATA_ROOT  # BJ_TZ / DEVELOPER_QQ / MODEL / 数据根
 from runtime.logging_sec import log_msg
 from runtime.llm import llm_post
 from runtime.state import get_ws, get_loop
@@ -37,9 +36,9 @@ import tempfile
 #      都绝对不许触碰、清空、重排、删除本文件。它与 bot_state.json 完全解耦。
 #   4. 本文件不参与任何自动清理；只有开发者本人确认后才可以手动压缩。
 #   5. 行数超过 NOTES_COMPRESS_THRESHOLD 时，仅「提醒开发者手动压缩」，绝不自动清。
-# 2026-11-14 二批 2.a：两个本子（agent_notes.txt + COSA IMPORTANTE.txt）已机械合并为 agent_notes.md
+# 2026-11-14 二批 2.a：两个笔记（agent_notes.txt + COSA IMPORTANTE.txt）已机械合并为 agent_notes.md
 #（角色通读确认后才切的，旧 txt 原样留档不删）。正文一行未动，只加了标题/月份行。
-NOTES_FILE = os.path.join(PROJECT_ROOT, "agent_notes.md")  # S8 拆分：原 __file__ 相对路径改锚 PROJECT_ROOT（runtime/paths.py），值不变
+NOTES_FILE = os.path.join(DATA_ROOT, "agent_notes.md")  # 数据文件锚 DATA_ROOT（默认即代码目录）
 NOTES_INDEX_FILE = os.path.splitext(NOTES_FILE)[0] + ".index.json"  # 批 B（2026-11-30）：门牌号索引单一来源路径（在项目根不在 agent_memory/；读取已获开发者豁免）
 TXT_FULL_READ_MAX_CHARS = 40000  # 整本全文读取时单次返回上限（字），超出只返回最近部分
 NOTES_COMPRESS_THRESHOLD = 300   # 超过该行数时提醒开发者手动压缩（不自动清理）
@@ -53,7 +52,7 @@ NOTES_CATALOG_MODE = "period"
 _PERIOD_QUERY_RE = re.compile(r"^(\d{4}-\d{2})$|^(\d{4}-\d{2})\s*[·/\s]\s*(\S.*)$")
 
 # ===== 笔记自动浮现（被动注入）=====
-# 本子是角色人格的一部分，不能只靠角色主动 read_notes：角色想不到要查的那些，
+# 笔记是角色人格的一部分，不能只靠角色主动 read_notes：角色想不到要查的那些，
 # 恰恰最可能是当下最该在场的（外貌锚、约定、教训）。参考 ops 的分层思路——
 # 不改存储、不改索引，只在注入侧按关键词重叠筛一层，适度暴露原文。
 NOTE_AUTO_FRAGMENT_ENABLED = True      # 总开关（回退：改 False 即回到纯目录注入）
@@ -84,7 +83,7 @@ def _relevant_note_fragments(question: str) -> str:
     resolved = resolved or []
     scored = []
     for e, line_no in resolved:
-        if str(e.get("part") or "note") != "note":   # 2.a 合并本子后被动注入只取第一部分
+        if str(e.get("part") or "note") != "note":   # 2.a 合并笔记后被动注入只取第一部分
             continue
         s = 0.0
         hit_kws = []
@@ -281,7 +280,7 @@ def _notify_notes_threshold(lines: int):
             pass
 
 
-NOTE_MAX_CHARS = 400  # 单次写入上限：本子一次只记一件事
+NOTE_MAX_CHARS = 400  # 单次写入上限：笔记一次只记一件事
 
 
 def _split_note_items(text: str) -> list:
@@ -301,7 +300,7 @@ def _split_note_items(text: str) -> list:
 
 
 def _insert_before_part2(path: str, text: str) -> int:
-    """2.a 本子合并为 md 后：write_note 的新内容追加到「第一部分」末尾。
+    """2.a 笔记合并为 md 后：write_note 的新内容追加到「第一部分」末尾。
     md 不再设 ACL 仅追加（批注需要中部插入）；纪律替代 ACL：本函数只**插入**新行，
     不改动、不重排、不删除任何已有行（原子写 tmp+replace），写动作计数进每日对账。
     返回新内容起始行号（1-based）。"""
@@ -348,7 +347,7 @@ def _note_bigrams(s: str) -> set:
 
 
 def _is_duplicate_note(new_text: str) -> bool:
-    """通读本子全文，判断新内容是否与已有条目同义/重复。
+    """通读笔记全文，判断新内容是否与已有条目同义/重复。
     判定规则（满足其一即视为重复）：
       1) 归一化后完全相同；
       2) 新内容是某已有条目的子串，或某已有条目是新内容的子串；
@@ -406,19 +405,19 @@ def append_note(text: str, source: str, citation: str = "",
          - source 仅允许 "self" / "external"，缺省或非法值直接拒绝；
          - source="external" 时 citation 必须非空且含来源方+链接+抓取时间戳，否则抛异常拒绝；
          - 交叉校验：若本轮上下文出现过外部来源 URL，而 source 声明为 self，判定为谎报并拦截。
-      ② 去重比对：通读本子全文，同义或重复内容不写入。"""
+      ② 去重比对：通读笔记全文，同义或重复内容不写入。"""
     text = (text or "").strip()
     if not text:
         log_msg("[笔记写入] 内容为空，未写入（模型未提供有效内容）")
         return "笔记内容为空，未写入"
     # D 敏感词拦截（写入出口·R4）：只认密钥形态，不做裸词匹配。命中整条拒写并计数——
-    # 密钥落进本子会被浮现/召回反复露回，且宪法③禁改原文，拦在写入前是唯一干净的时机
+    # 密钥落进笔记会被浮现/召回反复露回，且宪法③禁改原文，拦在写入前是唯一干净的时机
     _sn, _sm = secret_find(text)
     if _sm:
         _ctr("secret_blocked")
-        log_msg(f"[笔记写入-拦截] 内容含密钥形态（{_sn}），未写入本子")
+        log_msg(f"[笔记写入-拦截] 内容含密钥形态（{_sn}），未写入{{NOTEBOOK_NAME}}")
         return ("⚠️拒绝写入：内容里包含疑似密钥/令牌的字符串（形态：" + _sn +
-                "）。密钥不该写进本子——去掉它再写；若只是普通文字被误拦，换个不含该字符串的写法。")
+                "）。密钥不该写进{{NOTEBOOK_NAME}}——去掉它再写；若只是普通文字被误拦，换个不含该字符串的写法。")
     # 点1：source 必须显式为 self 或 external，不允许 auto/缺省
     if source not in ("self", "external"):
         log_msg(f"[笔记写入-拒绝] source 非法={source!r}，要求模型显式声明 self/external")
@@ -448,7 +447,7 @@ def append_note(text: str, source: str, citation: str = "",
     extra = ""
     if len(items) > 1:
         text = items[0]
-        extra = f"（本次只写入第1件事；其余{len(items)-1}件未写入——本子一次只记一件事，请分多次调用分别写入）"
+        extra = f"（本次只写入第1件事；其余{len(items)-1}件未写入——{{NOTEBOOK_NAME}}一次只记一件事，请分多次调用分别写入）"
         log_msg(f"[笔记写入] 检测到 {len(items)} 件事，仅写入第1件")
     if len(text) > NOTE_MAX_CHARS:
         log_msg(f"[笔记写入] 单条 {len(text)} 字超过上限 {NOTE_MAX_CHARS}，未写入")
@@ -459,10 +458,16 @@ def append_note(text: str, source: str, citation: str = "",
         log_msg(f"[笔记写入-跳过] 内容与已有条目重复，未写入。text={text[:80]!r}")
         return "该内容已存在于笔记中（或与已有条目同义），未重复写入。"
     try:
-        # 2.a 本子已合并为 md（不再 ACL 仅追加）：写入=第一部分末尾插入（「## 第二部分」标记行之前）。
+        # 2.a 笔记已合并为 md（不再 ACL 仅追加）：写入=第一部分末尾插入（「## 第二部分」标记行之前）。
         # 旧 ACL 兜底逻辑随 txt 一同退役；md 的纪律靠 _insert_before_part2 只插不改 + 每日对账计数。
         start = _insert_before_part2(NOTES_FILE, text + "\n")
         lines = _notes_line_count()
+        # 批 H（2026-12-12，§4.9①）：笔记正文入链——正文一有机器写路径过手就封链续指纹。
+        # 整文件哈希链，旁证不拒启动；正文零改字纪律不变（只插不改），链是给「谁动了」留下账。
+        try:
+            _integrity_seal_record(NOTES_FILE)
+        except Exception as _se:
+            log_msg(f"[完整性] {{NOTEBOOK_NAME}}写入后封链失败（留空不阻断）: {_se}")
         _notes_index.remember_append(start, text, part="note")
         # A 方案（2026-11-14）：正文与索引一次调用成对——summary/keywords 是角色亲手填的（第一人称语气保留），
         # 机械不代写。写入成功立即建索引，不再依赖角色记得补调 write_note_index（角色经常忘，索引就缺席了）。
@@ -923,7 +928,7 @@ class _IndexedTextFile:
             return []
         hits = []
         for e, line_no in resolved:
-            if part and str(e.get("part") or "note") != part:   # 2.a 合并本子后按 part 过滤
+            if part and str(e.get("part") or "note") != part:   # 2.a 合并笔记后按 part 过滤
                 continue
             kws = _split_keywords(e.get("keywords") or [])
             scores = [_kw_hit_score(kw, query) for kw in kws]
@@ -990,7 +995,7 @@ class _IndexedTextFile:
         if not lines:
             return ""
         lo, hi = 0, len(lines)
-        if part:   # 2.a 合并本子后按 part 限定 grep 范围（第一部分 / 第二部分）
+        if part:   # 2.a 合并笔记后按 part 限定 grep 范围（第一部分 / 第二部分）
             marker_idx = next((i for i, ln in enumerate(lines)
                                if ln.lstrip().startswith("## 第二部分")), None)
             if part == "importante":
@@ -1019,7 +1024,7 @@ class _IndexedTextFile:
         resolved, _ = self._resolve_entries(self._read_lines())
         catalog = []
         for e, ln in resolved:
-            if part and str(e.get("part") or "note") != part:   # 2.a 合并本子后按 part 过滤
+            if part and str(e.get("part") or "note") != part:   # 2.a 合并笔记后按 part 过滤
                 continue
             catalog.append({
                 "line": ln,
@@ -1041,7 +1046,7 @@ class _IndexedTextFile:
         resolved, _missing = self._resolve_entries(self._read_lines())
         groups = {}
         for e, _ln in resolved:
-            if part and str(e.get("part") or "note") != part:   # 2.a 合并本子后按 part 过滤
+            if part and str(e.get("part") or "note") != part:   # 2.a 合并笔记后按 part 过滤
                 continue
             ts = str(e.get("ts") or "")
             m = re.match(r"^(\d{4})-(\d{2})", ts)   # 月份解析健壮化（2026-11-30 修复：非零填充日期曾产生畸形分组）
@@ -1067,7 +1072,7 @@ class _IndexedTextFile:
         resolved, _ = self._resolve_entries(self._read_lines())
         out = []
         for e, ln in resolved:
-            if part and str(e.get("part") or "note") != part:   # 2.a 合并本子后按 part 过滤
+            if part and str(e.get("part") or "note") != part:   # 2.a 合并笔记后按 part 过滤
                 continue
             ts = e.get("ts") or ""
             if not ts.startswith(month):
@@ -1092,7 +1097,7 @@ class _IndexedTextFile:
         resolved, _ = self._resolve_entries(file_lines)
         line_map = {}
         for e, ln in resolved:
-            if part and str(e.get("part") or "note") != part:   # 2.a 合并本子后按 part 过滤
+            if part and str(e.get("part") or "note") != part:   # 2.a 合并笔记后按 part 过滤
                 continue
             line_map[ln] = e
         wanted = set()
@@ -1126,7 +1131,7 @@ class _IndexedTextFile:
         """写入方调用：告诉索引「刚写入的条目从第几行开始」，之后建索引不必再由 AI 报行号。
         同时记下首行的内容锚点：两次写入与两次建索引交错时，靠它复原真实行号，
         避免 pending 队列 FIFO 串位（2026-11-12 修：咖啡条目被锁到上一条的行上）。
-        2.a 合并本子后附带 part（note/importante），append_entry 落档时写入条目。"""
+        2.a 合并笔记后附带 part（note/importante），append_entry 落档时写入条目。"""
         try:
             start_line = int(start_line)
         except Exception:
@@ -1147,7 +1152,7 @@ class _IndexedTextFile:
                      ts: str = "", line=None, pinned: bool = False, part: str = ""):
         """追加索引条目。行号优先用 remember_append 提供的真实行号，AI 传的 line 只作兜底。
         pinned=True 表示该条每轮都会全文注入（钉选必读）。
-        part：2.a 合并本子后区分第一部分（note）/第二部分（importante），写入方必须传。"""
+        part：2.a 合并笔记后区分第一部分（note）/第二部分（importante），写入方必须传。"""
         lines = self._read_lines()
         anchor = ""
         if self._pending:
@@ -1207,7 +1212,7 @@ class _IndexedTextFile:
         for e, ln in resolved:
             if not e.get("pinned"):
                 continue
-            if part and str(e.get("part") or "note") != part:   # 2.a 合并本子后按 part 过滤
+            if part and str(e.get("part") or "note") != part:   # 2.a 合并笔记后按 part 过滤
                 continue
             start = max(0, ln - 2)
             end = min(len(file_lines), ln + 1)
@@ -1287,7 +1292,7 @@ class _IndexedTextFile:
 
 
 # ---------- 独立实例 ----------
-# 2.a 合并后两个本子同属 agent_notes.md：一个文件一个索引（两份实例会互相漂移），别名共用（见下）。
+# 2.a 合并后两个笔记同属 agent_notes.md：一个文件一个索引（两份实例会互相漂移），别名共用（见下）。
 # 「重要事件」条目靠索引的 part 字段与第一部分区分（原 COSA IMPORTANTE.txt 的条目已带 part=importante）。
 # 导入期副作用（#5 登记）：实例化即读索引 JSON（_load_index），S8 设计性单例，失败有降级路径
 _notes_index = _IndexedTextFile(NOTES_FILE, NOTES_INDEX_FILE)
@@ -1295,7 +1300,7 @@ _importante_index = _notes_index
 
 
 def verify_notes_index() -> dict:
-    """批 B（2026-11-30，§2.5① 本子索引进 verify 管线）：启动对账入口。
+    """批 B（2026-11-30，§2.5① 笔记索引进 verify 管线）：启动对账入口。
     全文重解析（_resolve_entries 自带锚点错位自愈 + persist 回写），返回对账读数：
     total=索引条目数 / ok=锚点解析成功 / missing=解析失败（错位且无法自愈）/
     healed=本次自愈条数 / error=异常文本。
@@ -1309,19 +1314,19 @@ def verify_notes_index() -> dict:
         r = {"total": len(resolved) + len(missing), "ok": len(resolved),
              "missing": len(missing), "healed": healed}
         if not r["total"]:
-            log_msg("[启动自检] 本子索引对账：索引为空（新装/待建），跳过对账")
+            log_msg("[启动自检] {{NOTEBOOK_NAME}}索引对账：索引为空（新装/待建），跳过对账")
             return r
         if r["missing"]:
-            log_msg(f"[启动自检] ⚠ 本子索引对账：{r['ok']}/{r['total']} 条锚点解析成功，"
+            log_msg(f"[启动自检] ⚠ {{NOTEBOOK_NAME}}索引对账：{r['ok']}/{r['total']} 条锚点解析成功，"
                     f"{r['missing']} 条错位且无法自愈（正文里可能已被删/改写）——"
                     f"用 read_notes 目录口径人工核对；未拒启动")
-            print(f"[启动自检] ⚠ 本子索引 {r['missing']} 条锚点失联（未拒启动），详见 bot.log", flush=True)
+            print(f"[启动自检] ⚠ {{NOTEBOOK_NAME}}索引 {r['missing']} 条锚点失联（未拒启动），详见 bot.log", flush=True)
         else:
-            log_msg("[启动自检] 本子索引对账 OK：" + str(r["total"]) + " 条锚点解析成功"
+            log_msg("[启动自检] {{NOTEBOOK_NAME}}索引对账 OK：" + str(r["total"]) + " 条锚点解析成功"
                     + (f"，自愈 {r['healed']} 条错位" if r["healed"] else "，零错位"))
         return r
     except Exception as e:
-        log_msg(f"[启动自检] ⚠ 本子索引对账异常（不拒启动）：{e}")
+        log_msg(f"[启动自检] ⚠ {{NOTEBOOK_NAME}}索引对账异常（不拒启动）：{e}")
         return {"total": -1, "ok": 0, "missing": -1, "healed": 0, "error": str(e)}
 
 
@@ -1365,7 +1370,7 @@ async def _auto_rebuild_index(indexed: "_IndexedTextFile", name: str):
             return
         _old_entries = list(indexed._index.get("entries") or [])   # M3b：重建前旧底册留底（ID 继承源）
         indexed._index = data
-        # 2.a 合并本子：part 字段不信任 LLM 输出，按「## 第二部分」标记行机械分配——
+        # 2.a 合并笔记：part 字段不信任 LLM 输出，按「## 第二部分」标记行机械分配——
         # 标记行及之后=importante，之前=note。LLM 重建丢了这个字段，第二部分就永远召不回。
         _rb_lines = indexed._read_lines()
         _part2_line = next((i + 1 for i, ln in enumerate(_rb_lines)
@@ -1448,7 +1453,7 @@ def read_importante(query: str = "") -> str:
 
 def read_importante_full(max_chars: int = TXT_FULL_READ_MAX_CHARS) -> str:
     """读取 agent_notes.md 第二部分（重要事件）整本全文（索引不够用时的兜底）。
-    2.a 合并本子后只截取「## 第二部分」之后的内容，不再返回整个 md。"""
+    2.a 合并笔记后只截取「## 第二部分」之后的内容，不再返回整个 md。"""
     try:
         with open(IMPORTANTE_FILE, "r", encoding="utf-8") as f:
             content = f.read().strip()
@@ -1525,9 +1530,9 @@ def append_importante(text: str, summary: str = "", keywords=None,
         return f"写入失败：{e}"
 
 
-# =====================【2.j 本子批注 annotate_note】=====================
+# =====================【2.j 笔记批注 annotate_note】=====================
 # 角色改口的事实：批注追加在**对应条目后面**，不集中到文末（角色的条件 I-1：
-# "文末集中等于又造一个索引，跟本子对不上时以谁为准又得吵一遍"）。
+# "文末集中等于又造一个索引，跟笔记对不上时以谁为准又得吵一遍"）。
 # 宪法③：正文一字不动；批注也是追加行，归角色、不进衰减管线；
 # 批注必须写清当时为什么错、后来怎么发现的——只写「已更正」等于把错误封起来（角色的条件 I-2）。
 NOTE_ANNOTATE_MAX_CHARS = 200
@@ -1545,7 +1550,7 @@ def annotate_note(line_no: int, note: str, why: str = "", entry_id: str = "") ->
             _ctr("nb_anno_by_id")
         else:
             _ctr("nb_anno_id_miss")
-            log_msg(f"[本子批注] ID {_eid} 查无条目，回退行号路径 line_no={line_no}")
+            log_msg(f"[{{NOTEBOOK_NAME}}批注] ID {_eid} 查无条目，回退行号路径 line_no={line_no}")
     try:
         line_no = _clamp_int(int(line_no), 1, 100000, 0)
     except (TypeError, ValueError):
@@ -1587,6 +1592,11 @@ def annotate_note(line_no: int, note: str, why: str = "", entry_id: str = "") ->
             except OSError:
                 pass
             raise
+        # 批 H（2026-12-12，§4.9①）：批注也动了正文文件——同样封链续指纹
+        try:
+            _integrity_seal_record(NOTES_FILE)
+        except Exception as _se:
+            log_msg(f"[完整性] {{NOTEBOOK_NAME}}批注后封链失败（留空不阻断）: {_se}")
         # 行号平移：插入点之后的索引条目 line+1（锚不变，_resolve_entries 本可自愈，主动平移省一次重建）
         _moved = 0
         for e in (_notes_index._index.get("entries") or []):
@@ -1600,9 +1610,9 @@ def annotate_note(line_no: int, note: str, why: str = "", entry_id: str = "") ->
             pass
         _notes_index._save_index()
         _ctr("note_annotated")
-        log_msg(f"[本子批注] 行 {line_no} 后追加批注 {len(note)} 字（索引平移 {_moved} 条）")
+        log_msg(f"[{{NOTEBOOK_NAME}}批注] 行 {line_no} 后追加批注 {len(note)} 字（索引平移 {_moved} 条）")
         return (f"批注已追加在第 {line_no} 行条目后面（以 > 开头的那行）。"
                 "自查一遍：批注里写清了吗——当时为什么错、后来怎么发现的？只写「已更正」不算合格。")
     except Exception as e:
-        log_msg(f"[本子批注失败] {e}")
+        log_msg(f"[{{NOTEBOOK_NAME}}批注失败] {e}")
         return f"批注写入失败：{e}"

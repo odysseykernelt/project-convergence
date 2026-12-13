@@ -15,7 +15,7 @@ from .paths import PROJECT_ROOT
 
 __all__ = [
     # 时区 / 日志
-    "BJ_TZ", "LOG_FILE", "LOG_MAX_BYTES",
+    "BJ_TZ", "LOG_FILE", "LOG_MAX_BYTES", "DATA_ROOT",
     # 安全防护层
     "WHITELIST_QQS", "DEVELOPER_QQ", "ALLOWED_POST_TYPES", "ALLOWED_MESSAGE_TYPES",
     "BLOCKED_LOG_DIR", "BLOCKED_LOG_PATH",
@@ -81,6 +81,11 @@ def _load_dotenv() -> None:
 
 _load_dotenv()
 
+# 数据根目录：记忆、状态、日志、缓存全部落在这里。默认 = 代码目录；
+# 部署时可用环境变量或 .env 的 AGENT_DATA_DIR 指到别处——代码目录保持只读，备份/迁移只动这一个目录。
+DATA_ROOT = (os.environ.get("AGENT_DATA_DIR") or "").strip() or PROJECT_ROOT
+os.makedirs(DATA_ROOT, exist_ok=True)
+
 # 代理：只在 .env 里显式写下 AGENT_PROXY 时才启用（必须在任何联网 import 之前完成）。
 # 不在代码里硬编码 7890，避免和启动脚本「清空代理环境变量」的操作互相打架。
 _AGENT_PROXY = os.environ.get("AGENT_PROXY", "").strip()
@@ -98,7 +103,7 @@ os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 BJ_TZ = datetime.timezone(datetime.timedelta(hours=8))
 
 # =====================【日志文件】=====================
-LOG_FILE = "bot.log"
+LOG_FILE = os.path.join(DATA_ROOT, "bot.log")   # 运行日志落在数据根目录
 LOG_MAX_BYTES = 5 * 1024 * 1024          # 单文件上限，超过后轮转为 bot.log.1
 
 # =====================【安全防护层】=====================
@@ -242,11 +247,11 @@ VL_API_URL = os.environ.get("VL_API_URL", "")   # 视觉模型API地址（OpenAI
 # NapCat 目录（原 coc 内 __file__ 相对路径；按 paths.py 约定改锚 PROJECT_ROOT，值不变）
 NAPCAT_DIR = os.path.join(PROJECT_ROOT, "NapCat")
 
-# TTS 缓存目录（S2 拆分自 coc_pc_napcat.py；原 __file__ 相对路径改锚 PROJECT_ROOT，值不变）
-TTS_TEMP_DIR = os.path.join(PROJECT_ROOT, "tts_cache")
-# 搜索账本文件（S3 拆分自 coc_pc_napcat.py，webfetch.py 使用；同上改锚，值不变）
-SEARCH_HISTORY_FILE = os.path.join(PROJECT_ROOT, "search_history.jsonl")
-AGENT_MEMORY_DIR = os.path.join(PROJECT_ROOT, "agent_memory")  # S9 迁自 coc_pc_napcat.py：原 __file__ 相对路径改锚 PROJECT_ROOT，值不变
+# TTS 缓存目录（S2 拆分自 coc_pc_napcat.py；数据文件一律锚 DATA_ROOT）
+TTS_TEMP_DIR = os.path.join(DATA_ROOT, "tts_cache")
+# 搜索账本文件（S3 拆分自 coc_pc_napcat.py，webfetch.py 使用）
+SEARCH_HISTORY_FILE = os.path.join(DATA_ROOT, "search_history.jsonl")
+AGENT_MEMORY_DIR = os.path.join(DATA_ROOT, "agent_memory")  # S9 迁自 coc_pc_napcat.py
 # 来源撤销账本（S12 迁自 coc_pc_napcat.py：revoke_source/read_revoke_log 与 ops 的 _revoke_state_fragment 双消费，放公共 config 防分叉；值不变）
 REVOKE_LOG_FILE = os.path.join(AGENT_MEMORY_DIR, "revoke_log.jsonl")
 
@@ -258,7 +263,7 @@ QA_SUMMARY_KEEP = 60      # 压缩后保留的最近条数（30轮）
 
 # === 私人空间（窗 / 纸 / 门 / 画）（S4 拆分自 coc_pc_napcat.py，runtime/space.py 使用） ===
 # 窗=外部新事的追加记录（只记开发者）；纸=当下的想法（追加）；门=开关状态；画=p5.js 静态画作
-SPACE_DIR = os.path.join(PROJECT_ROOT, "agent_space")
+SPACE_DIR = os.path.join(DATA_ROOT, "agent_space")
 SPACE_WINDOW_FILE = os.path.join(SPACE_DIR, "window.jsonl")
 SPACE_PAPER_FILE = os.path.join(SPACE_DIR, "paper.jsonl")
 SPACE_DOOR_FILE = os.path.join(SPACE_DIR, "door.json")
@@ -298,12 +303,12 @@ SPACE_HEARTBEAT_STATE = os.path.join(SPACE_DIR, "heartbeat.json")
 # === E.P 游戏记忆（S5a 拆分自 coc_pc_napcat.py，runtime/ep_game.py 使用） ===
 GAME_PROFILE_ENABLED = True        # 总开关：False = 回退旧注入（每轮无条件注入存档索引）
 GAME_PROFILE_ACTIVE_DAYS = 3       # 游玩后 N 天内档案卡才注入（第 N 天一过自动摘下）
-GAME_LEDGER_FILE = os.path.join(PROJECT_ROOT, "agent_memory", "game_ledger.jsonl")
-GAME_CHECKPOINT_CATALOG = os.path.join(PROJECT_ROOT, "agent_memory", "game_checkpoint_catalog.json")
+GAME_LEDGER_FILE = os.path.join(AGENT_MEMORY_DIR, "game_ledger.jsonl")
+GAME_CHECKPOINT_CATALOG = os.path.join(AGENT_MEMORY_DIR, "game_checkpoint_catalog.json")
 
 # === 待机做梦（S5b 拆分自 coc_pc_napcat.py，runtime/probe.py 使用） ===
 DREAM_ENABLED = True                       # 总开关
-DREAM_FILE = os.path.join(PROJECT_ROOT, "dream1.txt")
+DREAM_FILE = os.path.join(DATA_ROOT, "dream1.txt")
 DREAM_NIGHT_START = 23                     # 深夜时段起始小时（含），北京时间
 DREAM_NIGHT_END = 7                        # 深夜时段结束小时（不含），北京时间
 DREAM_IDLE_MIN_GAP = 1800                  # 用户离开 ≥30 分钟才进入待机做梦

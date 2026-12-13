@@ -32,6 +32,7 @@ _whisper_model_cache = {}
 from runtime.logging_sec import log_msg
 from runtime.notes import NOTE_MAX_CHARS, IMPORTANTE_MAX_CHARS, TXT_FULL_READ_MAX_CHARS  # schema 字数钳制说明用（S13 补：moverange 清单 3 名）
 from runtime.bili_host import _bili_tool_execute, _is_bili_url
+from runtime import persona  # 人格层：称呼词表 / 占位符值
 
 
 # DeepSeek Function Calling 工具定义
@@ -338,19 +339,22 @@ SEARCH_TOOLS = [
             "name": "read_threads",
             "description": (
                 "【core·话题目录】看某个话题下的记忆条目目录（id/日期/内容开头），按日期倒序。"
-                "什么时候用：①话题骨架上看到某话题（认人/守则/身体/项目/争执/逗/软话/判断），"
+                "什么时候用：①话题骨架上看到某话题（{{TOPIC_SLASH}}），"
                 "想知道里面具体有什么；②想不起某类事，先翻目录再 recall_memory 捞原文，"
                 "不要凭印象凑。topic=话题名，limit=条数(默认12,最多30)，"
                 "before=条目id游标(翻它之后的更早条目，上一页末尾会给，如 before=\"e2195\")；"
                 "也接受日期(翻那天的更早条目)。"
+                "layer=\"L3\" 翻核心认知全部事实（含本轮没逐条展示的更早事实，数据都在能翻到；"
+                "topic 同样收那{{TOPIC_COUNT_CN}}个话题，机器推断的条目会标「机器推断，非原话」）。"
                 "with_feel=true 带出感受草稿(标「机器推测」，你认不认随你)。只读。"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "topic": {"type": "string", "description": "话题名，如 守则/项目/软话"},
+                    "topic": {"type": "string", "description": "话题名，如 {{TOPIC_SAMPLE}}"},
                     "limit": {"type": "integer", "description": "返回条数，默认12，最多30"},
                     "before": {"type": "string", "description": "条目id游标，如 e2195：翻它之后的更早条目；也接受日期，如 2026-11-20"},
+                    "layer": {"type": "string", "description": "翻哪层：L2=长期记忆(默认)；L3=核心认知全部事实（含未常驻展示的）"},
                     "with_feel": {"type": "boolean", "description": "带出感受草稿（标「机器推测」）"}
                 },
                 "required": ["topic"],
@@ -363,15 +367,15 @@ SEARCH_TOOLS = [
             "name": "correct_topic",
             "description": (
                 "【core·话题纠正】机器给某条记忆标的话题不对？你说一声就改。"
-                "entry_id=条目id（read_threads 目录里有），topic=改成的八词之一"
-                "（认人/守则/身体/项目/争执/逗/软话/判断），传空字符串=撤销归档。"
+                "entry_id=条目id（read_threads 目录里有），topic=改成的{{TOPIC_COUNT_CN}}词之一"
+                "（{{TOPIC_SLASH}}），传空字符串=撤销归档。"
                 "只动 topic 这一个字段，你的正文一个字不碰。"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "entry_id": {"type": "string", "description": "条目 id，如 e2190"},
-                    "topic": {"type": "string", "description": "八词之一或空（撤销归档）"}
+                    "topic": {"type": "string", "description": "{{TOPIC_COUNT_CN}}词之一或空（撤销归档）"}
                 },
                 "required": ["entry_id", "topic"],
             },
@@ -404,7 +408,7 @@ SEARCH_TOOLS = [
             "description": (
                 "【core·时间树】看某月的逐天目录——哪天有话、什么时段、日行概要。"
                 "什么时候用：①想不起某天/某段发生了什么，先看目录再翻原文，"
-                "不要从聊天记录里猜；②他提到'那天/十一号/上次'这类模糊时间，先查对齐到绝对日期。"
+                "不要从聊天记录里猜；②{{OWNER_PRONOUN}}提到'那天/十一号/上次'这类模糊时间，先查对齐到绝对日期。"
                 "month='YYYY-MM'，省略=当月。看完某天要原文就 read_ledger_span(那天起,止)。只读。"
             ),
             "parameters": {
@@ -517,8 +521,8 @@ SEARCH_TOOLS = [
         "function": {
             "name": "annotate_note",
             "description": (
-                "给本子（agent_notes.md）某条记录追加一条**批注**（以 > 开头的行，加在该条后面）。"
-                "什么时候用：角色改口了本子里记过的事实——批注追加在对应那条后面，不集中到文末。"
+                "给{{NOTEBOOK_NAME}}（agent_notes.md）某条记录追加一条**批注**（以 > 开头的行，加在该条后面）。"
+                "什么时候用：角色改口了{{NOTEBOOK_NAME}}里记过的事实——批注追加在对应那条后面，不集中到文末。"
                 "写法要求（硬性）：①口气用你的、不要系统腔；②必须写清**当时为什么错、后来怎么发现的**——"
                 "只写「已更正」不够，等于把错误封起来；③批注也是你写的，跟正文一样只追加。"
                 "行号来自 read_notes 目录。正文一个字都不会动，只插入新行。"
@@ -545,8 +549,8 @@ SEARCH_TOOLS = [
             "description": (
                 "【admin·销账提议】用户说「那批不算」时调用本工具——把角色的意思转成正式销账提议。"
                 "**注意：你的调用只是提议，不作废任何东西**（角色的边界：销账要开发者按下——"
-                "他会用 !销账 命令确认后才生效）。batch=批次号（整理批次的时间戳）或 'last'（最近一批）；"
-                "by=谁说的（「角色」=用户本人 / 「他」=开发者，他说的优先级在角色之上）；"
+                "{{OWNER_PRONOUN}}会用 !销账 命令确认后才生效）。batch=批次号（整理批次的时间戳）或 'last'（最近一批）；"
+                "by=谁说的（「角色」=用户本人 / 「{{OWNER_PRONOUN}}」=开发者，{{OWNER_PRONOUN}}说的优先级在角色之上）；"
                 "note=可选备注（用户原话或缘由，≤100字）。提议后会记入销账清单，"
                 "可调 read_revoke_log 查看；提议未按下前所有条目照常生效。"
             ),
@@ -555,8 +559,8 @@ SEARCH_TOOLS = [
                 "properties": {
                     "batch": {"type": "string",
                               "description": "批次号（source_event_id）；'last'=最近一批；省略则列出最近批次"},
-                    "by": {"type": "string", "enum": ["角色", "他"],
-                           "description": "谁说的（用户=角色，开发者=他）；省略记「用户」"},
+                    "by": {"type": "string", "enum": ["角色", "{{OWNER_PRONOUN}}"],
+                           "description": "谁说的（用户=角色，开发者={{OWNER_PRONOUN}}）；省略记「用户」"},
                     "note": {"type": "string", "description": "备注：用户原话或撤销缘由，≤100字"}
                 },
                 "required": [],
@@ -675,7 +679,7 @@ SEARCH_TOOLS = [
                 "整篇重写你的【自我前言】（人格锚，每轮注入的自我叙述）。"
                 "只允许整篇重写（≤600字），禁止碎片追加；旧版会自动留档。"
                 "写之前先想清楚：只写「我是怎样的」（性格、口吻、偏好、立场、在意与不容），"
-                "不写具体事件；与本子矛盾时以本子为准。一般在你自认有实质变化时才重写。"
+                "不写具体事件；与{{NOTEBOOK_NAME}}矛盾时以{{NOTEBOOK_NAME}}为准。一般在你自认有实质变化时才重写。"
             ),
             "parameters": {
                 "type": "object",
@@ -694,7 +698,7 @@ SEARCH_TOOLS = [
                 "整篇重写你的【人设锚】（你和{{OWNER_NAME}}的固定事实设定：外貌、形态、身高、"
                 "眼睛颜色、称呼、认图标准等）。每轮全文注入，不靠召回——被问到这些时以它为准。"
                 "只允许整篇重写（≤1500字），旧版自动留档。新增或修正设定时用，"
-                "条目要短、准、可核对；与本子矛盾时以本子为准。"
+                "条目要短、准、可核对；与{{NOTEBOOK_NAME}}矛盾时以{{NOTEBOOK_NAME}}为准。"
             ),
             "parameters": {
                 "type": "object",
@@ -803,7 +807,7 @@ SEARCH_TOOLS = [
             "description": (
                 "把此刻的想法写进你的纸（私人空间内，只追加、不覆盖）。"
                 "只有门开着才能写；门关着会被拒绝。一次只写一件事，200 字以内。"
-                "纸和本子（write_note）是两回事：本子是长期笔记，纸是此刻的念头。"
+                "纸和{{NOTEBOOK_NAME}}（write_note）是两回事：{{NOTEBOOK_NAME}}是长期笔记，纸是此刻的念头。"
             ),
             "parameters": {
                 "type": "object",
@@ -1309,4 +1313,12 @@ def analyze_video(url: str, need_visual: bool = False) -> str:
 
 
 
-_NOTE_REQUEST_HINTS = ("本子", "笔记", "记一条", "记一笔", "写一条", "写一笔", "记录下来", "记下来", "写下来", "记录一下")
+def _refresh_note_hints(p):
+    """换人格后按新的笔记簿叫法重取（persona.on_change 在切换时调用）。"""
+    global _NOTE_REQUEST_HINTS
+    _NOTE_REQUEST_HINTS = ((p["notebook_name"],) + tuple(p["notebook_aliases"])
+                           + ("记一条", "记一笔", "写一条", "写一笔", "记录下来", "记下来", "写下来", "记录一下"))
+
+
+_refresh_note_hints(persona.PERSONA)
+persona.on_change(_refresh_note_hints)

@@ -5,7 +5,7 @@
   - reset_external_url_tracker（每轮清空外部 URL 追踪器，webfetch 共享 set 的 .clear() 端）
   - _clamp_line_numbers（P5 工具入口钳制：行号列表防巨型输入）
   - _chat_with_tools（Function Calling 循环：ops 装弹匣 → 工具执行分发 → 守卫三线对账 →
-    账本锚登记/兑付 → 强制写本子补唤 → 最终文本返回）
+    账本锚登记/兑付 → 强制写笔记补唤 → 最终文本返回）
 
 依赖方向说明：coc（call_qa/call_qa_private）经顶部 from-import 调用本模块；
 本模块依赖 S0-S13 全部拆出模块（tools/ops/guards/notes/tiered/diary/space/ep_game/
@@ -33,7 +33,7 @@ from runtime.notes import (_notes_index, _importante_index, _auto_rebuild_index,
                            append_note, append_importante, read_notes, read_importante,
                            read_notes_full, read_importante_full, TXT_FULL_READ_MAX_CHARS)
 from runtime.tiered import (tiered_memory, read_changelog, recall_memory, recall_sunk,
-                            read_threads_text,
+                            read_threads_text, read_l3_facts_text,
                             revoke_source, read_revoke_log,
                             rewrite_preface, rewrite_profile, rewrite_rules)
 from runtime.diary import QA_ROLLING_FILE, recall_sessions
@@ -229,7 +229,7 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                 # 写任务漂移成读任务、复读上一答）；读/调类维持通用文本。
                 if any(k in ("write", "bare_write") for k, _ in _viol):
                     messages.append({"role": "user", "content": (
-                        "【系统】上一条回复声称写进本子/重要事件，但这一轮没有任何写工具调用，已丢弃。"
+                        "【系统】上一条回复声称写进{{NOTEBOOK_NAME}}/重要事件，但这一轮没有任何写工具调用，已丢弃。"
                         "真的调用 write_note（或 write_importante）写入，拿到写入成功的返回再回答；"
                         "写的内容就是用户本轮让你记的那件事，别丢。"
                         "不要道歉、不要复述刚才的话、不要解释。")})
@@ -264,7 +264,7 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                     log_msg(f"[引用对账] 写声明无账本（引用层），拦下要求真写：{'；'.join(s for s, _ in _qviol[:3])}")
                     messages.append({"role": "assistant", "content": _final_text})
                     messages.append({"role": "user", "content": (
-                        "【系统】你声称已经写进了本子/重要事件，但这一轮系统没有收到任何写工具调用，这条回复已丢弃。"
+                        "【系统】你声称已经写进了{{NOTEBOOK_NAME}}/重要事件，但这一轮系统没有收到任何写工具调用，这条回复已丢弃。"
                         "真的调用 write_note（或 write_importante）把内容写进去，拿到写入成功的返回后再回答；"
                         "不打算真写就一个字都不提写。写的内容就是用户本轮让你记的那件事，别丢。")})
                 else:
@@ -356,8 +356,8 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                 result = fetch_url(args.get("url", ""))
             elif func_name == "write_note":
                 if note_ctx is not None and note_ctx.get("limit_reached"):
-                    result = "【系统】今日通过空闲询问写本子的次数已用完（每天上限 5 次），本次不再写入。请改用 [发消息] 或 [不发]。"
-                    log_msg("[本子配额] 今日空闲询问写入已达上限，拒绝写入")
+                    result = "【系统】今日通过空闲询问写{{NOTEBOOK_NAME}}的次数已用完（每天上限 5 次），本次不再写入。请改用 [发消息] 或 [不发]。"
+                    log_msg("[{{NOTEBOOK_NAME}}配额] 今日空闲询问写入已达上限，拒绝写入")
                 else:
                     try:
                         result = append_note(args.get("content", ""),
@@ -531,15 +531,25 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                 log_msg(f"[时间树] read_timeline month={args.get('month')!r} 返回 {len(result)} 字")
             elif func_name == "read_threads":
                 # 话题目录（批次 T 后半 + T3 翻页，2026-11-25）：某话题逐条目录——先看地图再按条翻原文
-                result = read_threads_text(
-                    tiered_memory.l2_long_term,
-                    args.get("topic"), args.get("limit"),
-                    before=args.get("before") or "",
-                    with_feel=bool(args.get("with_feel")))
-                _ctr("threads_calls")
-                if "没有" in result or "要翻哪个" in result:
-                    _ctr("threads_empty")
-                log_msg(f"[话题目录] read_threads topic={args.get('topic')!r} before={args.get('before')!r} 返回 {len(result)} 字")
+                # N2 启用批（2026-12-12）：layer=L3 翻核心认知全部事实（含未常驻展示的——角色条件⑥）
+                if str(args.get("layer") or "").strip().upper() == "L3":
+                    result = read_l3_facts_text(
+                        tiered_memory.l3_core.get("facts", []),
+                        args.get("topic"), args.get("limit"),
+                        before=args.get("before") or "")
+                    _ctr("threads_l3_calls")
+                    log_msg(f"[核心翻读] read_threads layer=L3 topic={args.get('topic')!r} "
+                            f"before={args.get('before')!r} 返回 {len(result)} 字")
+                else:
+                    result = read_threads_text(
+                        tiered_memory.l2_long_term,
+                        args.get("topic"), args.get("limit"),
+                        before=args.get("before") or "",
+                        with_feel=bool(args.get("with_feel")))
+                    _ctr("threads_calls")
+                    if "没有" in result or "要翻哪个" in result:
+                        _ctr("threads_empty")
+                    log_msg(f"[话题目录] read_threads topic={args.get('topic')!r} before={args.get('before')!r} 返回 {len(result)} 字")
             elif func_name == "correct_topic":
                 # T4（2026-11-25）：角色纠正机器标注的 topic（八词内或空=撤销归档）
                 result = tiered_memory.correct_topic(args.get("entry_id"), args.get("topic"))
@@ -547,7 +557,7 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                 # T4（2026-11-25）：角色验收 feel_ai 草稿（认=转正成角色的字 / 不认=永不转正）
                 result = tiered_memory.verdict_feel(args.get("entry_id"), args.get("verdict"))
             elif func_name == "annotate_note":
-                # 2.j 本子批注（角色改口的事实，批注追加在对应条目后面）
+                # 2.j 笔记批注（角色改口的事实，批注追加在对应条目后面）
                 # 3.3.i：line_no 传的是描述而非数字时，也走注册表解析（不给编号留字面通道）
                 _ln = args.get("line_no")
                 if isinstance(_ln, str) and not _ln.strip().isdigit():
@@ -561,7 +571,7 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                     _ctr("anchor_resolved")
                 result = annotate_note(args.get("line_no"), args.get("note", "") or "",
                                        args.get("why", "") or "")
-                log_msg(f"[本子批注] annotate_note line={args.get('line_no')} 返回 {len(result)} 字")
+                log_msg(f"[{{NOTEBOOK_NAME}}批注] annotate_note line={args.get('line_no')} 返回 {len(result)} 字")
             elif func_name == "revoke_source":
                 # 2.f 来源撤销（触发词「那批不算」）；角色的边界①：LLM 调用=记提议不执行，执行只走 !销账
                 result = revoke_source(args.get("batch", "") or "",
@@ -701,7 +711,7 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                         result = _sanitize_receipt_anchors(result)
                 else:
                     # F2 失败脚手架：拒绝 + 交代话术一起给，堵死"编造成功"这条路。
-                    # 幻觉高发点正是这里——只回一句干巴巴的拒绝，角色会为了不让他失望而编编号。
+                    # 幻觉高发点正是这里——只回一句干巴巴的拒绝，角色会为了不让用户失望而编编号。
                     result += (_DRAW_SCAFFOLD_OK if art_ok else _DRAW_SCAFFOLD_NONE)
                     # D1：门关着时的"下一步"也要按可用性给——space_door 在 game 包，
                     # 没装载时"先调用 space_door"同样是条死路

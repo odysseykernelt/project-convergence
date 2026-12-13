@@ -132,7 +132,7 @@ def read_ledger_span(l0_path, from_str, to_str=None, limit=40):
                 except (json.JSONDecodeError, ValueError, TypeError, AttributeError):
                     continue
                 if ts_from <= ts <= ts_to:
-                    role = "角色" if str(obj.get("role")) == "assistant" else "他"
+                    role = "角色" if str(obj.get("role")) == "assistant" else "{{OWNER_PRONOUN}}"
                     rows.append((ts, role, str(obj.get("content") or "").replace("\n", "␤")))
     except OSError as e:
         return f"读取 L0 失败：{e}"

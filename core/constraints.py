@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """约束层（ConstraintLayer）：唯一的写通道。见 spec/05-ports.md §5
 
-产品哲学：autopilot 默认开着，杆一直在人手里。「她点头」（QQ 宿主）与
+产品哲学：autopilot 默认开着，杆一直在人手里。「角色点头」（QQ 宿主）与
 「用户点按钮」（驾驶舱宿主）是同一审批接点的两个前端，收敛到这里。
 本层不直接改任何记忆数据——只把约束/裁定写成事件，进哈希链账本
 （复用 L0 的 EventLog，instance 固定为 constraints，算法零改动）。

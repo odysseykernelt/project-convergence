@@ -16,8 +16,9 @@ import os
 import re
 from collections import Counter
 
+from runtime.config import DATA_ROOT
 # 落盘目录：c:\AGENT\logs\（不是 agent_memory/，不算存储文件，不破"不加第 10 文件"冻结线）
-LOG_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logs")
+LOG_DIR = os.path.join(DATA_ROOT, "logs")
 
 # ===== 分句（报告 §2.1，8 条用例先跑 selftest）=====
 _SEG_RE = re.compile(r"[^。！？!?…；;\n]+[。！？!?…；;]*")

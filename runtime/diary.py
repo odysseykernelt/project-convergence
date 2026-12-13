@@ -15,7 +15,7 @@ from runtime.common import _ctr, _hit_label, _clamp_int, secret_redact  # S9 补
 from runtime.state import get_qa_summary  # S9：qa_summary 经 state hook 现取（load_state 会重绑定，from-import 会分叉）
 from runtime.integrity import _integrity_seal_record  # _append_sessions_jsonl 落盘后封链用
 
-# ========= M4：qa_summary → 第三个本子（滚动槽位 + 会话目录 + 原文留档）=========
+# ========= M4：qa_summary → 第三个笔记（滚动槽位 + 会话目录 + 原文留档）=========
 # 形态（对应 AGENT_记忆系统方案 §5.2）：
 #   · 滚动槽位：最近 14 天、每天最多三行「· YYYY-MM-DD 时段｜概要」，按 (日期,时段) 去重，
 #     当天行滚动重写、隔天封行；单行软上限 QA_ROLLING_LINE_MAX 字（提示词约束，不硬截断），
@@ -133,7 +133,7 @@ async def maybe_month_diary():
             f"你是 {{AGENT_NAME}}.，正在睡眠整理。下面是你 {last_m} 年 {int(last_m[5:])} 月的日行"
             "（每天至多三行，当时你写的）。\n"
             "把它们串成一段「月记」：这个月你们经历了什么、什么变了、什么留下来了。"
-            "第一人称「我/他」，100~180 字，一段纯文本——不要列表、不要 JSON、不要标题、不要时间戳。"
+            "第一人称「我/{{OWNER_PRONOUN}}」，100~180 字，一段纯文本——不要列表、不要 JSON、不要标题、不要时间戳。"
             "宁可短，不要为凑字数编细节。\n\n日行：\n" + "\n".join(lines)
         )
 

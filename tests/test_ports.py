@@ -142,7 +142,7 @@ class TestProposalConstraint(Base):
         self.layer = ConstraintLayer(self.p("constraints.jsonl"), proposals=self.store)
 
     def test_proposal_lifecycle(self):
-        self.store.submit("block_rename", {"old": "认人", "new": "识人"},
+        self.store.submit("block_rename", {"old": "人物", "new": "识人"},
                           reason="合并两个近义块", actor="llm")
         pid = self.store.all()[0]["id"]
         self.assertEqual(self.store.get(pid)["status"], STATUS_PENDING)
@@ -153,12 +153,12 @@ class TestProposalConstraint(Base):
         self.assertEqual(st["status"], STATUS_APPROVED)
         self.assertEqual(st["decided_by"], "developer")
 
-        self.store.mark_executed(pid, {"from": "认人", "to": "识人"})
+        self.store.mark_executed(pid, {"from": "人物", "to": "识人"})
         self.assertEqual(self.store.get(pid)["status"], STATUS_EXECUTED)
         self.assertEqual(self.store.pending(), [])
 
     def test_invalid_proposal_still_accounted(self):
-        self.store.submit("block_rename", {"old": "认人"}, reason="缺 new")
+        self.store.submit("block_rename", {"old": "人物"}, reason="缺 new")
         self.store.mark_rejected(self.store.all()[0]["id"], "new 缺失")
         st = self.store.all()[0]
         self.assertEqual(st["status"], STATUS_REJECTED)
@@ -182,7 +182,7 @@ class TestProposalConstraint(Base):
             self.store.mark_executed(pid, {})
 
     def test_constraint_ledger_hash_chain(self):
-        self.layer.pin("认人", actor="developer", reason="永久保留")
+        self.layer.pin("人物", actor="developer", reason="永久保留")
         self.layer.slider("L3_BUDGET", 9000, actor="developer", old_value=8000)
         self.assertIsNone(self.layer.verify(), "约束账哈希链完整")
         kinds = [r["kind"] for r in self.layer.entries()]
@@ -199,11 +199,11 @@ class TestProposalConstraint(Base):
             bare.decide("prop_x", True, actor="developer")
 
     def test_tamper_detected(self):
-        self.layer.pin("认人", actor="developer")
+        self.layer.pin("人物", actor="developer")
         path = self.layer.eventlog.path
         with open(path, "r", encoding="utf-8") as f:
             lines = f.readlines()
-        lines[0] = lines[0].replace("认人", "别人")
+        lines[0] = lines[0].replace("人物", "别人")
         with open(path, "w", encoding="utf-8", newline="\n") as f:
             f.writelines(lines)
         self.assertIsNotNone(self.layer.verify())

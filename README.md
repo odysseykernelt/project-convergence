@@ -49,12 +49,12 @@ python -m unittest discover -s tests -v
 预期最后一行：
 
 ```
-Ran 82 tests in 0.xxs
+Ran 108 tests in 0.xxs
 
 OK
 ```
 
-只需要标准库：Python 3.8+，不需要 `pip install` 任何东西。
+只需要标准库：Python 3.8+，不需要 `pip install` 任何东西（检查参考运行时接线的少数用例在缺第三方依赖时自动跳过）。
 
 （可选）作为包安装：
 
@@ -62,6 +62,16 @@ OK
 pip install -e .
 python -c "from core import EventLog, SummaryStore, CoreSlot; print('ok')"
 ```
+
+## 人格层与数据目录（参考运行时）
+
+参考运行时里，「这个 Agent 是谁、怎么称呼用户、笔记叫什么、说话什么态度」都不写死在代码里。
+
+- **人格配置**：字段与中性缺省值集中在 `runtime/persona.py`。每个人格一个目录：`<数据根目录>/personas/<名字>/persona.json`。启动时用环境变量 `PERSONA` 选人格（缺省 `default`），或用 `PERSONA_DIR` 直接指向一个人格目录；配置里缺哪个字段就用缺省值补哪个，类型不对的字段也退回缺省值。可配置项：Agent 名字与一句话简介、部署者称呼与代词、笔记簿名称与别名、话题词表（短码 / 长名 / 种子词）、对部署者和对他人的态度、问候与戳一戳的兜底话术、核心认知缺省、认人的既定事实 `known_facts`。
+- **占位符约定**：代码里的字符串只写占位符，如 `{{AGENT_NAME}}`（被 `.format()` 或 f-string 折成 `{AGENT_NAME}` 也认）；只替换已登记的名字，其余花括号原样保留。占位符在三个出口统一填值：发给模型的请求（`llm.llm_post`）、发给用户的消息（`onebot._send_checked`）、运行日志（`logging_sec.log_msg`）。落盘的数据值不留占位符。已登记的占位符：`AGENT_NAME`、`AGENT_BRIEF`、`OWNER_NAME`、`OWNER_HANDLE`、`OWNER_PRONOUN`、`NOTEBOOK_NAME`、`KNOWN_FACTS`、`ATTITUDE_TO_OWNER`、`ATTITUDE_TO_OTHERS`、`GREETING_FALLBACK`、`TOPIC_SLASH`、`TOPIC_SAMPLE`、`TOPIC_CHOICE`、`TOPIC_COUNT_CN`。
+- **前端编辑接点**：人格配置的列出、读取、校验、保存、切换都收在 `runtime/persona.py`，不依赖传输层：`list_personas()`、`describe(name)`、`validate(data)`、`save(name, data, activate=None)`、`activate(name)`、`on_change(callback)`。导入时从人格取过词表快照的模块（话题目录、识别正则）在 `on_change` 里重新取值，所以切换不用重启。参考运行时把它接在 8081 命令接口上：`POST /persona`，请求体带 `op`（`list` / `get` / `save` / `activate`），鉴权与其余命令相同。`save` 里出现的字段整体替换，值为 `null` 表示删掉该字段、回到缺省值；保存的正是当前人格时立即生效。运行中切换只到本次进程结束，要固定下来在 `.env` 里设 `PERSONA`。切换只换配置层，不改写数据目录里已有的内容（按旧话题名归档的条目、核心认知文件里的身份句都保持原样）。
+- **数据目录**：记忆、状态、日志、缓存都落在同一个数据根目录，用环境变量或 `.env` 的 `AGENT_DATA_DIR` 指到别处，代码目录即可保持只读。首次部署运行 `python init_data.py [目录]`：按代码实际读写的清单建好占位（目录、笔记 md、各 JSON、各 JSONL、缺省人格的 `personas/default/persona.json`），只补缺、不覆盖已有文件。
+- **脱敏约定**：仓库里不放真实姓名、账号、号码、密钥和本机路径。部署者自己的内容只进两处——`.env`（账号与密钥，已被 `.gitignore` 排除）和人格目录里的 `persona.json`。
 
 ## 最小用法
 

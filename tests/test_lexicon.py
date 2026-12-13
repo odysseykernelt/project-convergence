@@ -2,7 +2,7 @@
 """词块自治验收：对应 spec/06-lexicon-autonomy.md 各节。
 
 运行：python -m unittest discover -s tests -v   （工作目录为项目根）
-注意：词块名一律用她起的长名（SEED_BLOCKS 第一列），短码只是 code 字段。
+注意：词块名一律用角色起的长名（SEED_BLOCKS 第一列），短码只是 code 字段。
 """
 import json
 import os
@@ -19,9 +19,9 @@ from core.lexicon import (COOLDOWN_MIN_INTERVAL_S, DRIFT_THRESHOLD,
 from core.proposals import (STATUS_EXECUTED, STATUS_PENDING, STATUS_REJECTED,
                             ProposalError, ProposalStore)
 
-REN = "认人"          # 现役长名，测试里改名用
-JUD = "我自己的判断"  # 现役长名，合并目标常客
-JOKE = "玩笑与逗"     # 带短码「逗」的那块
+REN = "认识的人与称呼"   # 现役长名，测试里改名用
+JUD = "自己的判断"       # 现役长名，合并目标常客
+JOKE = "玩笑与逗趣"       # 带短码「玩笑」的那块
 
 
 class Base(unittest.TestCase):
@@ -55,13 +55,13 @@ class TestTable(Base):
         self.assertEqual(self.table._data["schema_version"], LEXICON_SCHEMA_VERSION)
 
     def test_resolve_direct_alias_merged_unknown(self):
-        self.assertEqual(self.table.resolve("守则与边界"), "守则与边界")
+        self.assertEqual(self.table.resolve("约定与边界"), "约定与边界")
         self.assertIsNone(self.table.resolve("不存在"))
         self.table.rename(REN, "识人")
         self.assertEqual(self.table.resolve(REN), "识人", "旧名经别名链折到现名")
         self.table.merge("识人", JUD)
         self.assertEqual(self.table.resolve(REN), JUD,
-                         "别名链可跨改名+合并续接（认人→识人→判断）")
+                         "别名链可跨改名+合并续接（人物块→识人→判断）")
         self.assertIsNone(self.table.resolve("边界守则"))
 
     def test_create_over_cap_requires_merge_target(self):
@@ -76,7 +76,7 @@ class TestTable(Base):
     def test_create_under_cap_rejects_merge_target(self):
         self.table._data["blocks"] = self.table._data["blocks"][:3]
         with self.assertRaises(LexiconError):
-            self.table.create("新块", merge_target="守则与边界")
+            self.table.create("新块", merge_target="约定与边界")
 
     def test_name_shape_and_collisions(self):
         with self.assertRaises(LexiconError):
@@ -175,7 +175,7 @@ class TestAutonomy(Base):
         auto, store, layer = self.autonomy()
         st1 = auto.submit("block_rename", {"old": REN, "new": "识人"})
         layer.decide(st1["id"], True, actor="developer")
-        # 世界变了：认人先被并走
+        # 世界变了：REN 先被并走
         st2 = auto.submit("block_merge", {"src": REN, "dst": JUD}, reason="整理")
         layer.decide(st2["id"], True, actor="developer")
         auto.execute(st2["id"])

@@ -40,7 +40,7 @@
 
 ## §4 约束写入 ConstraintPort（写，唯一写通道）
 
-「她点头」（QQ 宿主）与「用户点按钮」（驾驶舱宿主）是同一审批接点的
+「角色点头」（QQ 宿主）与「用户点按钮」（驾驶舱宿主）是同一审批接点的
 两个前端，收敛到同一约束层（`core/constraints.py`，EventLog 背书哈希链）。
 
 - `pin(target, actor, reason)` / `veto(target, actor, reason)`：

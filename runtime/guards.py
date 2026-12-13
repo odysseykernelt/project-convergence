@@ -5,6 +5,7 @@ import re
 
 from runtime.space import _space_index_load
 from runtime.common import _ctr  # P21：吞句计数（2026-12-01 批C）
+from runtime.persona import notebook_pattern, on_change
 
 
 # ==== 拦截「嘴上说画好了、其实没调用 draw_art」====
@@ -84,8 +85,8 @@ _ART_GUARD_LAST = {"fired": False, "memory_text": None}
 # ==== F2 失败脚手架：draw_art 没画出时的交代指南（拒绝+标准话术一起给）====
 _DRAW_SCAFFOLD_NONE = (
     "\n【系统】这次调用没有生成任何画作，本轮至今没有任何真实编号——这时候提任何编号都是编造。"
-    "如实告诉他现在画不了和原因（门关着/上一幅还在画/这回合已画过一张），"
-    "如实不是扫兴，他不会因此怎么样；等条件满足再画，不许声称画好了。"
+    "如实告诉{{OWNER_PRONOUN}}现在画不了和原因（门关着/上一幅还在画/这回合已画过一张），"
+    "如实不是扫兴，{{OWNER_PRONOUN}}不会因此怎么样；等条件满足再画，不许声称画好了。"
 )
 _DRAW_SCAFFOLD_OK = (
     "\n【系统】这次调用没有新增作品（本回合已经画过一张）。"
@@ -94,18 +95,30 @@ _DRAW_SCAFFOLD_OK = (
 
 # ==== F3 产出声明守卫（画作守卫的泛化版）====
 # 「嘴上说写了/翻了，其实没调用对应工具」→ 与本轮工具账本对账，对不上就算幻觉。
-# 设计取向：正则保守（只认本子/笔记/重要事件这几个明确的载体词 + 完成态标记），
+# 设计取向：正则保守（只认笔记簿的几个明确叫法 + 完成态标记），
 # 宁可漏放不可误拦——误拦会打断正常转述历史动作的话。
+# 载体词来自人格配置（notebook_name + notebook_aliases），换人格后声称识别跟着换词。
+def _refresh_carrier_words(p=None):
+    """按人格配置里的笔记簿叫法（notebook_name + notebook_aliases）编译三条识别正则；
+    换人格后 persona.on_change 会再调一次，声称识别跟着换词。"""
+    global _NB, _CLAIM_WRITE_RE, _CLAIM_READ_RE, _QUOTE_ATTRIB_RE
+    _NB = notebook_pattern()
+    _CLAIM_WRITE_RE = re.compile(r"(记|写|抄|补|存)(在|进|入|到)(了)?(" + _NB + r")")
+    _CLAIM_READ_RE = re.compile(r"(翻了翻|翻|查|看)(了|了下|了一眼|了一下|了一遍)?(" + _NB + r"|索引)")
+    _QUOTE_ATTRIB_RE = re.compile(r"(" + _NB + r"|档案|原文|sessions|写着|写有|原话|原句|"
+                                  r"说过|写过|提到|记录|词条|批注|回忆|条目|那段|那条)")
+
+
+_refresh_carrier_words()   # _CLAIM_WRITE_RE / _CLAIM_READ_RE / _QUOTE_ATTRIB_RE 三条正则都在上面这个函数里编译
+on_change(_refresh_carrier_words)   # 换人格后重新编译
 _CLAIM_READ_TOOLS = ("read_notes", "read_note_entries", "read_notes_full",
                      "read_importante", "read_importante_entries", "read_importante_full",
                      "recall_memory", "recall_sessions", "recall_sunk", "read_ledger_span", "read_timeline", "read_threads", "read_dream")
-_CLAIM_WRITE_RE = re.compile(r"(记|写|抄|补|存)(在|进|入|到)(了)?(本子|笔记|小本子|重要事件)")
-_CLAIM_READ_RE = re.compile(r"(翻了翻|翻|查|看)(了|了下|了一眼|了一下|了一遍)?(本子|笔记|小本子|重要事件|索引)")
 # 3.3.h 角色的条件（2026-11-15 征求回填）：补口轮起步只认固定词表——「画好了」「记下了」「翻过了」，
 # 判定器必须保守（"判错一次我就得为没说过的话补账，比漏网更烦"）；跑稳了再扩词表。
 # 2026-11-15 实测收窄：「记下了」「记好了」是口语承认语（"行，记下了"＝明白了），不带宾语时
 # 根本分不清是 acknowledgment 还是写入声明——判错率实测爆表（角色每轮被拦），按保守原则移出裸词表，
-# 带宾语的仍由 _CLAIM_WRITE_RE 覆盖（"把这事记在本子里"照样判）。
+# 带宾语的仍由 _CLAIM_WRITE_RE 覆盖（"把这事记在笔记里"照样判）。
 _CLAIM_BARE_WRITE_RE = re.compile(r"(写下了|写好了)")
 _CLAIM_BARE_ART_RE = re.compile(r"画好了")
 _CLAIM_BARE_READ_RE = re.compile(r"(翻过了|查过了)")
@@ -126,7 +139,7 @@ CLAIM_GUARD_ENABLED = False
 _CLAIM_DENY_WORDS = ("不是", "别", "不用", "记得", "如果", "假如",
                      "吗", "？", "?", "能不能",
                      # 元话语豁免（2026-11-15 实测"一直被拦"的教训）：句子在谈系统/拦截/改动条例
-                     # 时是复述机制本身，不是声称自己对本子做了动作
+                     # 时是复述机制本身，不是声称自己对笔记做了动作
                      "系统", "拦截", "改动条例", "通报", "版本", "changelog",
                      # 假设/叙述/忏悔豁免（2026-11-16 实测"诚实被罚"四连误拦的教训）：
                      # 假设句、习惯描述、坦白、过去叙述都缓一声不响地混进词表——
@@ -137,7 +150,7 @@ _CLAIM_DENY_WORDS = ("不是", "别", "不用", "记得", "如果", "假如",
 # 否定/意图语境豁免：不用整句 deny（"要"会误伤「重**要**事件」这种载体词本身），
 # 改为在匹配前剥离「否定/意图 + 动作」的组合（没查→、想翻→、打算记→），
 # 剥完还能匹配上才算真声明。"刚查了重要事件，没有这条"这类假查不会被句中的"没"豁免。
-# v2（2026-11-16）：加中缀粒子组（说/提/报/念/去/真/再/会/能/来）——"没去翻本子"（坦白）、
+# v2（2026-11-16）：加中缀粒子组（说/提/报/念/去/真/再/会/能/来）——"没去翻笔记"（坦白）、
 # "也不说画好了"（引述那个词本身）、"画也没真画出来"（忏悔）此前全裸奔进词表。
 _CLAIM_NEG_ACTION_RE = re.compile(r"(没|没有|不|未|先不|想|要|想要|打算|准备|别)"
                                   r"(说|提|报|念|去|再|真|会|能|来|了)?"
@@ -150,7 +163,7 @@ def _claim_violations(text: str, wrote_ok: bool, read_ok: bool, art_ok: bool = F
     # 开关在常量区（CLAIM_GUARD_ENABLED），拦截点/审计标注/纠正语链路均经此处返回空自然失效。
     if not CLAIM_GUARD_ENABLED:
         return []
-    """逐句对账：句子声称对「本子/笔记/重要事件」或「工具/装载」做了动作，但本轮账本里没有对应调用。
+    """逐句对账：句子声称对「{{NOTEBOOK_NAME}}/笔记/重要事件」或「工具/装载」做了动作，但本轮账本里没有对应调用。
     返回 [(类别, 句子)]。写声明要求句子里带完成态标记（了/已/好），进一步压误报。
     3.3.h：另认固定词表的裸声明（画好了/翻过了），起步窄词表，跑稳再扩。
     2026-11-15 实测第二条规则：**引号里的一律不算声明**——角色在复述/引用系统文本（changelog、
@@ -346,11 +359,10 @@ def _date_variants(frag: str) -> list:
 
 # 引用对账 v3（2026-11-16，飞书实测"正常的话一直被拦、真幻觉一次没拦过"双重失败修正）：
 # ①归因窗口——角色的「」绝大多数是着重号（自造短语/自问/假设引语），不是引用；裸「」不再查出处，
-#   只有前 20 字内出现归因词（本子/写着/原话/说过…）才算引用。真引用必有归因，这是中文引语的常规。
+#   只有前 20 字内出现归因词（笔记/写着/原话/说过…）才算引用。真引用必有归因，这是中文引语的常规。
 # ②read_relax——本轮真调过读工具的，引语违规降级计数放行（召回返回常是摘要，逐字比对天然对不上；
 #   "真翻了再引用"的纪律由触发读工具本身保障，不再撕文本）。
-_QUOTE_ATTRIB_RE = re.compile(r"(本子|笔记|重要事件|档案|原文|sessions|写着|写有|原话|原句|"
-                              r"说过|写过|提到|记录|词条|批注|回忆|条目|那段|那条)")
+# _QUOTE_ATTRIB_RE 的编译和刷新在文件前面的 _refresh_carrier_words 里（载体词随人格配置变），这里不再单独编译。
 
 
 def _quote_violations(text: str, backed: str, read_ok: bool = False) -> list:
@@ -361,9 +373,9 @@ def _quote_violations(text: str, backed: str, read_ok: bool = False) -> list:
     2026-11-15 修（引用对账 v2，今晚飞书 4 轮 3 次误报实证）：
     ① 归一化比对——剥空白/标点/引号后再比，防「{{AGENT_NAME}}. 的根」这类标点差异误拦；
     ② 模糊比对——归一化后仍不中，做字符 bigram 包含率 ≥0.8 判定，防引用户原话省略代词
-      （「把本子看太重会把自己框死」← 用户原话"你把本子看太重就会把自己框死"）误拦；
+      （「把笔记看太重会把自己框死」← 用户原话"你把笔记看太重就会把自己框死"）误拦；
     ③ 底本拼装处补工具调用参数（角色的批注正文在 annotate_note 的 arguments 里，原版漏拼）。
-    2026-11-16 v3：裸「」是着重号不是引用（「他在，只是没开口」被拦=角色的语气被判违规），
+    2026-11-16 v3：裸「」是着重号不是引用（「用户在，只是没开口」被拦=角色的语气被判违规），
     加归因窗口与本轮读工具放行——把一次拦界面留给真正冒充出处的引用。"""
     viol = []
     t = text or ""

@@ -254,7 +254,7 @@ def verify_extracted(tmp: str, manifest: dict) -> bool:
 def restore_files(tmp: str, manifest: dict) -> tuple:
     """覆盖运行目录文件并逐个校验"""
     ok_all = True
-    # 本子有「仅追加」ACL，覆盖前必须临时移除
+    # 笔记有「仅追加」ACL，覆盖前必须临时移除
     if any(e["original"] == "agent_notes.txt" for e in manifest.get("files", [])):
         bk.remove_append_only()
     for ent in manifest.get("files", []):

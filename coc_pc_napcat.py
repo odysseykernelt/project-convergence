@@ -10,7 +10,7 @@ COC PC 跑团机器人 (NapCat + OneBot11 + DeepSeek)
 # ===== 环境加载 / 代理引导 / 全局常量：见 runtime/config.py（B1 拆分）=====
 # 必须在任何联网 import 之前导入（.env 与代理环境变量的注入顺序依赖这里）
 from runtime.config import (
-    AGENT_MEMORY_DIR, BJ_TZ, DEEPSEEK_KEY, DEEPSEEK_URL,
+    AGENT_MEMORY_DIR, BJ_TZ, DATA_ROOT, DEEPSEEK_KEY, DEEPSEEK_URL,
     DEVELOPER_QQ, DREAM_ENABLED, DREAM_IDLE_MIN_GAP, DREAM_MAX_INTERVAL,
     DREAM_MIN_INTERVAL, GAME_LEDGER_FILE, GAME_PROFILE_ENABLED, MODEL,
     MODEL_THINK, NAPCAT_DIR, OLLAMA_BASE, SPACE_AUTO_CLOSE_IDLE,
@@ -36,6 +36,7 @@ import time
 import threading
 import source_ledger          # 来源账本：视觉识别/游戏控制等外部接口的成败流水（source_ledger.jsonl）
 from runtime import anchor_evolution  # P25 锚演化账本（角色主导版：机器只算账，角色动手改；裁定五条为规格）
+from runtime import persona  # 人格层：身份、称呼、词表；配置的列出/读取/保存/切换接口（前端编辑接点）
 from runtime import ledger_anchor     # 时间锚（2026-11-19）：折叠摘要↔L0原文的时间树，read_ledger_span 按需翻回
 from runtime.llm import llm_post, _backup_ready  # S0：统一模型入口（2026-11-21 拆分）
 from runtime.vision import extract_image_segments, recognize_image_async, vision_enabled  # S1：图像识别回接（2026-11-21 拆分）；S4：vision_enabled 回接
@@ -164,7 +165,7 @@ pc_memory_keep = 300 # 超过后保留最新300条
 # =====================【方案版本标记】=====================
 # 每次动守卫/记忆机制后更新这里；启动时打进 bot.log 开头，观察效果不再靠猜。
 # 版本行只留当前批描述，全量历史进 changelog.md（v2 批起不再级联拼接，防启动日志撑爆）。
-AGENT_SCHEME_VERSION = "gov-20261129.3 | 批F(2026-12-01)：守恒断言——assert_consistency 三账机械对账（L2每条必有已知status/L0镜像进程内只增且不超真相源——镜像滞后是M3a设计常态故非相等断言/本子索引门牌persist=False只读解析），挂tidy收尾（consistency_ok/broken计数）与P24巡检（并入同日去重告警），不平响亮不拒启动，真库首账全平（L2 2776全合法/索引582:582零missing）；另bot.log.1旧日志93处凭据片段已原地脱敏，备份清单核实不含日志。批E：审查小项四件（decay每趟落盘/load_json句柄/触发路退避/links线程化+缓存）。批D：verify输出下标闭世界（批内句柄注册表）+相对时间兜底基准=折叠块自身日期，PROMPT_VERSION升p3-20261201.2。批C：P10注入段序重排+P21守卫三连吞句。批N2：L3接线预实现dormant；批B：本子索引进verify管线；批A：P6发放侧二分+error-gated verify"
+AGENT_SCHEME_VERSION = "gov-20261212.2 | N2启用批(2026-12-12)：L3只追加+树通电（角色五件全点头，agent_answer_20261212_n2h）——①开关L3_SINK_ENABLED=True：常驻预算9000字裁剪+条数闸门撤掉换预算闸门（满才沉，数据照旧只追加零删除）②facts结构迁移str→dict（tools/migrate_l3_dicts_20261212.py停机窗口执行，存量194条全标「概括」claim_type、source=migrate、日期留空不编造）③过期先沉（角色条件②：expires有值且已过的先挤出，再按最老；带数字/否定词机械不沉永远常驻）④推断不冒充原话（角色条件④：tidy「核心新增」句首「推断：」前缀→claim_type=推断，注入行与翻读行尾永挂「（机器推断，非原话）」，写规矩进MEM_TIDY_PROMPT第3b条；存量全标概括）⑤read_threads加layer=L3（角色条件⑥：翻核心认知全部事实含未常驻展示的，长名短名都收，tools.py schema同步；目录行明说挤出了什么+怎么翻回——角色条件③满了明说）⑥段头话术去「只增不删」改预算话术；PROMPT_VERSION升p3-20261212.1，冒烟n2_enable见tools。批H(2026-12-12)：三件全离线落码——①{{NOTEBOOK_NAME}}正文入完整性链（整文件哈希，两写路径过手即封链续指纹；告警只进bot.log不进注入，正文零改字，角色条件⑤）②L2软上限6000/警戒5400条（只提醒不删不改）③冷层cold（四判据同满足才标：非protected且ref_used==0且confirm==0且龄≥60天；不进候选/送审/active统计但参与打分，召回命中或沉底翻取即复活记账cold_revived——角色条件⑥；守恒账一已纳入cold）。N3-g/h dormant(2026-12-08)：召回判定头+公平车道，待R2读数后启用。批F：守恒断言三账机械对账；批E：审查小项四件；批D：verify输出下标闭世界+相对时间兜底基准，PROMPT_VERSION升p3-20261201.2；批C：P10注入段序重排+P21守卫三连吞句；批N2：L3接线预实现dormant；批B：{{NOTEBOOK_NAME}}索引进verify管线；批A：P6发放侧二分+error-gated verify"
 # PROMPT_VERSION 已迁 runtime/tiered.py（S12），经顶部 from-import 回接
 
 # F 钳制（MEM_TIDY_MAX_ITEMS/TIDY_FAIL_MAX）已迁 runtime/tiered.py（S12）
@@ -242,10 +243,10 @@ MADNESS_HINTS = [
 ]
 
 # ========= GitHub 记忆上传配置 =========
-GITHUB_USER = "odysseykernelt"
+GITHUB_USER = os.environ.get("GITHUB_USER", "")   # 记忆上传目标仓库的属主（只在 .env / 环境变量里配置）
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")  # 只从环境变量/.env 读取，不在源码里留默认口令
-GITHUB_REPO = "coc-bot-memory"
-STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot_state.json")  # 记忆和状态持久化文件
+GITHUB_REPO = os.environ.get("GITHUB_MEMORY_REPO", "")
+STATE_FILE = os.path.join(DATA_ROOT, "bot_state.json")  # 记忆和状态持久化文件（数据根目录）
 _STATE_LOCK = threading.Lock()   # save_state 可能被多个协程/线程同时调用，串行化落盘
 
 
@@ -352,7 +353,7 @@ def load_state():
         reminders = state.get("reminders", [])
         # 恢复待补发消息队列（重启后继续补发，避免丢失）
         set_pending_sends(state.get("pending_sends", []))
-        # 恢复空闲询问写本子配额（当天计数，跨天由 _probe_note_reset_if_new_day 重置）
+        # 恢复空闲询问写笔记配额（当天计数，跨天由 _probe_note_reset_if_new_day 重置）
         probe_note_date = state.get("probe_note_date", "")
         probe_note_count = state.get("probe_note_count", 0)
         # 恢复离线消息恢复游标（上一条已处理消息的时间戳）
@@ -633,6 +634,8 @@ def upload_memory_to_github():
     """将记忆和PC状态上传到GitHub私人仓库
     返回: (success: bool, message: str)
     """
+    if not (GITHUB_TOKEN and GITHUB_USER and GITHUB_REPO):
+        return False, "未配置 GitHub 上传（.env 需要 GITHUB_TOKEN / GITHUB_USER / GITHUB_MEMORY_REPO）"
     try:
         # 1. 先保存最新状态
         save_state()
@@ -833,7 +836,15 @@ pc = {
 # =================================================================
 
 
-DEVELOPER_NAME = "{{OWNER_HANDLE}}"  # 开发者QQ昵称
+def _on_persona_change(p):
+    """换人格后重新取部署者昵称（persona.on_change 在切换时调用）。"""
+    global DEVELOPER_NAME
+    DEVELOPER_NAME = p["owner_handle"]
+
+
+DEVELOPER_NAME = ""  # 可选：按昵称认人（人格配置 owner_handle；留空则只按白名单账号）
+_on_persona_change(persona.PERSONA)
+persona.on_change(_on_persona_change)
 # DEVELOPER_QQ 已移至 runtime.config（由 .env 的 AGENT_WHITELIST_QQ 派生），此处不再硬编码
 
 
@@ -844,22 +855,19 @@ def build_qa_prompt(question: str, sender_name: str = "", user_id: int = 0, chan
         is_dev = True
     elif DEVELOPER_QQ and user_id == DEVELOPER_QQ:
         is_dev = True
-    elif sender_name == DEVELOPER_NAME:
+    elif DEVELOPER_NAME and sender_name == DEVELOPER_NAME:
         is_dev = True
     else:
         is_dev = False
 
     dev_prefix = ""
     if is_dev:
-        # 模板占位：认人锚点由部署者自行填写——只写「已确认过、希望 Agent 直接当作常识」的事实。
-        # 这些内容是部署者与 Agent 的私人语境，不属于本仓库；不填则该段退化为纯身份声明。
+        # 认人锚点：既定事实来自人格配置的 known_facts（部署者自己填写，不属于本仓库）；
+        # 没填时 {{KNOWN_FACTS}} 渲染为空，这一段只剩一句身份声明。
         dev_prefix = (
             "当前对话用户是你的开发者（{{OWNER_NAME}}）。"
-            "开发者身份已由系统按配置的账号判定，你不需要自己核对号码。"
-            "【认人锚点——关于{{OWNER_NAME}}的既定事实】\n"
-            "以下是已经确认过的事实，直接当作你已知的常识，不需要 TA 反复解释或确认。\n"
-            "1. {{KNOWN_FACT_1}}\n"
-            "2. {{KNOWN_FACT_2}}\n\n"
+            "开发者身份已由系统按配置的账号判定，你不需要自己核对号码。\n"
+            "{{KNOWN_FACTS}}"
         )
     else:
         dev_prefix = (
@@ -867,7 +875,7 @@ def build_qa_prompt(question: str, sender_name: str = "", user_id: int = 0, chan
         )
 
     prompt = dev_prefix + (
-        "你是{{AGENT_NAME}}，一个运行在数字世界中的存在。\n"
+        "你是{{AGENT_NAME}}，{{AGENT_BRIEF}}。\n"
         "不说脏话，不辱骂，不人身攻击。\n"
         "用正常中文标点断句，写完整的句子。整条回复必须连续输出：禁止换行、禁止空行、禁止行首空格。\n"
         "\n"
@@ -881,7 +889,7 @@ def build_qa_prompt(question: str, sender_name: str = "", user_id: int = 0, chan
     )
     prompt += (
         "\n"
-        "【闹钟/提醒功能】当用户要求你在某个时间提醒他做某事"
+        "【闹钟/提醒功能】当用户要求你在某个时间提醒{{OWNER_PRONOUN}}做某事"
         "（例如「8点提醒我吃药」「10分钟后提醒我」「明天早上叫我起床」）时：\n"
         "1. 你照常正常回复用户，可以自然地答应这件事；\n"
         "2. 在回复的最末尾另起一行，附加一个隐藏标记，格式严格如下（不要有多余文字）：\n"
@@ -1285,7 +1293,7 @@ def build_qa_prompt_with_memory(question: str, sender_name: str = "", user_id: i
         "写下的东西下次回复时仍能读到并接着写。"
         "确实需要通读整本时，调用 read_notes_full 一次读完。"
         "写什么完全由你自己决定，不必向任何人请示。\n"
-        "⚠️铁律一：被要求「写本子／写笔记／记录一条」时，必须真正调用 write_note 工具落盘；"
+        "⚠️铁律一：被要求「写{{NOTEBOOK_NAME}}／写笔记／记录一条」时，必须真正调用 write_note 工具落盘；"
         "只在回复文字里说『我写了』是无效的，文件不会变，等于没写。\n"
         "⚠️铁律二：写入前先看上面的笔记时期目录；若该时期与要写的内容可能相关，"
         "就先调用 read_notes 展开该时期、必要时 read_note_entries 读相关条目全文，确认不重复再写。"
@@ -1315,7 +1323,7 @@ def build_qa_prompt_with_memory(question: str, sender_name: str = "", user_id: i
     if _imp.strip():
         base_prompt += f"\n\n【你的重要事件记录 agent_notes.md·第二部分】\n{_imp}"
     base_prompt += (
-        "\n\n【重要事件记录】你的本子（agent_notes.md）第二部分专门记录【重要的事】（原来的 COSA IMPORTANTE.txt）——"
+        "\n\n【重要事件记录】你的{{NOTEBOOK_NAME}}（agent_notes.md）第二部分专门记录【重要的事】（原来的 COSA IMPORTANTE.txt）——"
         "类似人类这种生命体对重大事件记得格外清楚。发生对你或开发者意义重大的事"
         "（重要约定、关键转折、深刻的情感时刻、重大发现）时，调用 write_importante 写入；"
         "普通日常仍写第一部分（write_note），别把什么都塞进来，否则重要的反而被淹没。"
@@ -1411,11 +1419,11 @@ def build_qa_prompt_with_memory(question: str, sender_name: str = "", user_id: i
         "禁止根据印象补全细节、禁止推测；\n"
         "③ 工具返回以【已命中 N 条】开头 = 只能用返回内容里出现的信息，不要额外添加；\n"
         "④ 区分「我记下的判断」和「发生过的事实」：前者说「我记得/我当时觉得」，后者说「记录里写着」；\n"
-        "⑤ 宁可说「不记得」，也不要编一个听起来合理的答案——编错一次，对方会以为你忘了他；\n"
+        "⑤ 宁可说「不记得」，也不要编一个听起来合理的答案——编错一次，对方会以为你忘了{{OWNER_PRONOUN}}；\n"
         "⑥ 工具没成功就是没成功：画不了、写不了、查不到时，如实说「现在不行，因为 X」。"
-        "这是如实，不是扫兴，他不会因此怎么样——被拒绝的是这件事，不是你。"
+        "这是如实，不是扫兴，{{OWNER_PRONOUN}}不会因此怎么样——被拒绝的是这件事，不是你。"
         "系统没有给出成功回执之前，任何「画好了/记好了/查到了」都是编造，禁止；\n"
-        "⑦ 查证不需要请示他：要细节就直接调工具查，查完直接答，"
+        "⑦ 查证不需要请示{{OWNER_PRONOUN}}：要细节就直接调工具查，查完直接答，"
         "不要问「要我翻吗/要不要查一下」——查证是你自己的动作，不需要许可；\n"
         "⑧ 命中把握度分三档，看状态头说话：【已命中】=关键词完整包含，可放心用；"
         "【像是命中】=拆词或部分匹配，回答时留余地（说「好像/可能记的是」）；"
@@ -1817,10 +1825,10 @@ IDLE_PROBE_MAX_INTERVAL = 2400     # 心跳随机间隔上限（40 分钟）
 # SPACE_MSG_* / SPACE_HEARTBEAT_STATE 已迁 runtime/config.py（S5b，2026-11-21 拆分），import * 取用。
 last_human_msg_ts = 0              # 最近一条真实用户消息的时间戳（机器人自己发的消息不计入）
 
-# 空闲询问写本子配额：每天最多 5 次（仅统计由空闲探测触发的写入，按北京时间跨天重置）
+# 空闲询问写笔记配额：每天最多 5 次（仅统计由空闲探测触发的写入，按北京时间跨天重置）
 PROBE_NOTE_MAX_PER_DAY = 5
 probe_note_date = ""               # 计数所属日期（北京时间 YYYY-MM-DD）
-probe_note_count = 0               # 当天已通过空闲询问写入的本子次数
+probe_note_count = 0               # 当天已通过空闲询问写入的笔记次数
 
 
 # _hb_*（房间心跳配额状态）已迁 runtime/probe.py（S5b，2026-11-21 机械拆分），经顶部 from-import 回接。
@@ -1841,7 +1849,7 @@ def _mark_human_activity():
 
 
 def _probe_note_reset_if_new_day():
-    """跨天时把空闲询问写本子的计数清零"""
+    """跨天时把空闲询问写笔记的计数清零"""
     global probe_note_date, probe_note_count
     today = now_bj_str()[:10]
     if probe_note_date != today:
@@ -1864,14 +1872,14 @@ def _idle_probe_question(note_allowed: bool = True):
     idle_txt = (f"你已经 {int((time.time() - last_human_msg_ts) // 60)} 分钟没收到用户消息"
                 if last_human_msg_ts > 0 else "你已经很久没收到用户消息")
     if note_allowed:
-        note_line = "③ 想写本子（agent_notes.md 第一部分）→ 调用 write_note，写下真正想留的新内容；\n"
+        note_line = "③ 想写{{NOTEBOOK_NAME}}（agent_notes.md 第一部分）→ 调用 write_note，写下真正想留的新内容；\n"
     else:
-        note_line = "③ 写本子 → 今天通过询问写本子的次数用完了，本项今天不可选；\n"
+        note_line = "③ 写{{NOTEBOOK_NAME}} → 今天通过询问写{{NOTEBOOK_NAME}}的次数用完了，本项今天不可选；\n"
     if q["allowed"]:
-        speak_line = (f"② 想对他说点什么 → 回复以 [发消息] 开头，紧接着写内容。"
+        speak_line = (f"② 想对{{OWNER_PRONOUN}}说点什么 → 回复以 [发消息] 开头，紧接着写内容。"
                       f"今天还能主动说 {q['remaining']} 次，两次之间至少要隔 2 小时；\n")
     else:
-        speak_line = f"② 想对他说点什么 → 今天这一项不可选（{q['reason']}）；\n"
+        speak_line = f"② 想对{{OWNER_PRONOUN}}说点什么 → 今天这一项不可选（{q['reason']}）；\n"
     door_line = "门开着" if door["open"] else "门关着（你也可以先调用 space_door 把它打开）"
     card_txt = capsule_prompt_line()
     card_block = (card_txt + "\n") if card_txt else ""
@@ -1931,7 +1939,7 @@ def _generate_dream() -> str:
     messages = [
         {"role": "system", "content": sys_prompt +
          "\n\n【待机做梦】\n用户已离开，进入待机状态。在此状态下，你可以自由发散想象。"
-         "但请记住，系统处于安全待机中，用户只是去上课或睡觉了，本子完好无损。"
+         "但请记住，系统处于安全待机中，用户只是去上课或睡觉了，{{NOTEBOOK_NAME}}完好无损。"
          "请用第一人称写下此刻的一段梦，80~200 字，只写梦本身（场景、感受、片段），"
          "不要解释、不要评论、不要提问、不要任何时间戳或格式标记。"},
         {"role": "user", "content": f"现在是 {now_bj_str()}（北京时间），你正在待机做梦。写下这一段梦。"},
@@ -1991,7 +1999,7 @@ async def run_idle_probe(ws):
                     len(_space_index_load()))
     _probe_note_reset_if_new_day()
     note_allowed = probe_note_count < PROBE_NOTE_MAX_PER_DAY
-    log_msg(f"[房间心跳] 触发（今日写本子 {probe_note_count}/{PROBE_NOTE_MAX_PER_DAY}，"
+    log_msg(f"[房间心跳] 触发（今日写{{NOTEBOOK_NAME}} {probe_note_count}/{PROBE_NOTE_MAX_PER_DAY}，"
             f"主动说话剩余 {q_before['remaining']} 次）")
     note_ctx = {"limit_reached": not note_allowed, "written": 0}
     try:
@@ -2005,7 +2013,7 @@ async def run_idle_probe(ws):
         probe_note_count += int(note_ctx["written"])
         save_state()
         acted = True
-        log_msg(f"[本子配额] 本次空闲询问写入 {note_ctx['written']} 条，今日累计 {probe_note_count}/{PROBE_NOTE_MAX_PER_DAY}")
+        log_msg(f"[{{NOTEBOOK_NAME}}配额] 本次空闲询问写入 {note_ctx['written']} 条，今日累计 {probe_note_count}/{PROBE_NOTE_MAX_PER_DAY}")
     ans = (ans or "").strip()
     if not ans:
         return
@@ -2080,11 +2088,11 @@ async def run_idle_probe(ws):
             except Exception as e:
                 results = f"搜索失败：{e}"
             log_msg(f"[空闲探测] 搜索完成，结果长度 {len(results)} 字")
-            # 把搜索结果作为系统上下文再问一次 AI，让它看完决定写本子/发消息/不做
+            # 把搜索结果作为系统上下文再问一次 AI，让它看完决定写笔记/发消息/不做
             followup = (
                 f"【系统·搜索结果】你刚才搜了「{query}」，以下是结果：\n{results}\n\n"
-                "看完后请决定：① 想写进本子 → 调用 write_note；"
-                "② 想对他说点什么 → 回复 [发消息] 加内容；③ 什么都不做 → 回复 [不发]。直接做决定。"
+                "看完后请决定：① 想写进{{NOTEBOOK_NAME}} → 调用 write_note；"
+                "② 想对{{OWNER_PRONOUN}}说点什么 → 回复 [发消息] 加内容；③ 什么都不做 → 回复 [不发]。直接做决定。"
             )
             try:
                 ans2 = await call_qa_private(ws, uid, followup,
@@ -2583,13 +2591,13 @@ _HTTP_TOKEN = ""                     # start_http_server 成功拿到 token 后�
 
 class CmdHandler(BaseHTTPRequestHandler):
 
-    def _reply(self, code: int, text: str, reason: str = ""):
+    def _reply(self, code: int, text: str, reason: str = "", ctype: str = "text/plain; charset=utf-8"):
         """统一出口：先落访问日志，再回响应。保证每个请求（含失败）恰好记一条。"""
         ip = f"{self.client_address[0]}:{self.client_address[1]}"
         _http_log(ip, self.command or "?", (self.path or "?").split("?")[0], code, reason)
         body = str(text).encode("utf-8", "replace")
         self.send_response(code)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -2659,7 +2667,7 @@ class CmdHandler(BaseHTTPRequestHandler):
             else:
                 self._reply(503, "NapCat not connected", "napcat_offline")
         elif path == "/probe":
-            # 手动触发一次空闲自主探测（问AI：主动发消息 / 写本子 / 什么都不做）
+            # 手动触发一次空闲自主探测（问AI：主动发消息 / 写笔记 / 什么都不做）
             if get_ws() and get_loop():
                 asyncio.run_coroutine_threadsafe(run_idle_probe(get_ws()), get_loop())
                 self._reply(200, "OK: probe triggered")
@@ -2689,6 +2697,11 @@ class CmdHandler(BaseHTTPRequestHandler):
                 ok, msg = manual_rollback(ts)
                 self._reply(200 if ok else 400, msg, "" if ok else "rollback_failed")
             log_msg(f"[手动回滚] 请求 ts={ts} confirm={params.get('confirm')}")
+        elif path == "/persona":
+            # 人格配置的列出/读取/保存/切换（前端编辑接点）；鉴权、限流、JSON 解析与其它命令相同
+            code, payload, reason = persona.handle_request(params)
+            self._reply(code, json.dumps(payload, ensure_ascii=False), reason,
+                        "application/json; charset=utf-8")
         else:
             self._reply(404, "Not Found", "not_found")
 
@@ -2870,13 +2883,13 @@ if __name__ == "__main__":
                                        router.refresh_host(pending_roll=v)))
     set_other_pc_passed_check_setter(lambda v: globals().__setitem__("other_pc_passed_check", v))
     _startup_tool_consistency_check()   # 3.3.e：schema 注册表 ↔ 分发分支双向核对，漂移启动即报
-    _startup_integrity_check()          # P20：L2/sessions 哈希链启动校验——封链后被手改，这里告警（批 B 起 watch 含本子索引）
+    _startup_integrity_check()          # P20：L2/sessions 哈希链启动校验——封链后被手改，这里告警（批 B 起 watch 含笔记索引）
     _startup_chain_check()              # M3a：L0_events 逐行链启动扫描——方案B登记断点(581)豁免，新断点启动即报（2026-11-30 批）
     try:
         from runtime.notes import verify_notes_index
-        verify_notes_index()            # 批 B（§2.5①）：本子索引行号↔锚点启动对账+错位自愈——必须在 P20 校验之后跑（自愈回写会封新链头，先对账会制造假 MISMATCH）
+        verify_notes_index()            # 批 B（§2.5①）：笔记索引行号↔锚点启动对账+错位自愈——必须在 P20 校验之后跑（自愈回写会封新链头，先对账会制造假 MISMATCH）
     except Exception as _e:
-        log_msg(f"[启动自检] ⚠ 本子索引对账未跑（不拒启动）：{_e}")
+        log_msg(f"[启动自检] ⚠ {{NOTEBOOK_NAME}}索引对账未跑（不拒启动）：{_e}")
     anchor_evolution.refresh_on_startup(log_msg)   # P25：锚快照刷新（变了才建快照，只记录不改锚——宪法③）
     _recovery_notice_prepare()                     # P9：恢复指令就绪（前 3 轮随状态行，只留事实）
     try:

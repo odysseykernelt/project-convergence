@@ -87,7 +87,8 @@ def manual_rollback(timestamp: str, delay: float = 3.0) -> tuple:
 _HTTP_TOKEN_DIR = os.path.join(os.path.expanduser("~"), ".agent")
 _HTTP_TOKEN_FILE = os.path.join(_HTTP_TOKEN_DIR, "http_token")
 _HTTP_TOKEN_ONCE = os.path.join(_HTTP_TOKEN_DIR, "http_token.once")   # 「已生成过一次」标记
-HTTP_ACCESS_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent_http.log")
+from runtime.config import DATA_ROOT  # 数据根目录（访问日志属于运行数据）
+HTTP_ACCESS_LOG = os.path.join(DATA_ROOT, "agent_http.log")
 _HTTP_LOG_LOCK = threading.Lock()
 _HTTP_RATE_LOCK = threading.Lock()
 _HTTP_RATE = {}                      # ip -> deque[请求时间戳]

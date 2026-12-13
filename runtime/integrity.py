@@ -89,9 +89,12 @@ def _startup_integrity_check() -> None:
     告警不拒启动（人工对账兜底），确认后按当前内容续链（integrity_rebuild 留痕）。"""
     st = _integrity_load()
     heads = []
-    # 批 B（2026-11-30，§2.5①）：本子索引入完整性检查圈——文件在项目根不在 agent_memory/，
+    # 批 B（2026-11-30，§2.5①）：笔记索引入完整性检查圈——文件在项目根不在 agent_memory/，
     # 延迟 import 取单一来源路径（notes 顶层 import integrity，模块级反向 import 会成环）；
     # os.path.join 对绝对路径返回其自身，封链/校验逻辑零改动兼容。
+    # 批 H（2026-12-12，§4.9①）：笔记正文（agent_notes.md）入圈——角色条件⑤落点：
+    # 指纹只记机器的（整文件哈希链），正文一个字不替角色动，改动只告警到开发者
+    # （log_msg→bot.log，不进每轮注入），确认后按当前内容续链。
     _watch = list(_INTEGRITY_WATCH)
     try:
         from runtime.notes import NOTES_INDEX_FILE
@@ -99,6 +102,12 @@ def _startup_integrity_check() -> None:
             _watch.append(NOTES_INDEX_FILE)
     except Exception:
         pass  # notes 不可用时保持原名单（内核可独立）
+    try:
+        from runtime.notes import NOTES_FILE
+        if NOTES_FILE not in _watch:
+            _watch.append(NOTES_FILE)
+    except Exception:
+        pass
     for name in _watch:
         p = os.path.join(AGENT_MEMORY_DIR, name)
         if not os.path.exists(p):

@@ -533,7 +533,7 @@ def capsule_prompt_line() -> str:
                 "钥匙也不在你手上。不要去找它，不要试着提前打开。")
     if days == 0:
         return (f"【日期卡】就是今天，{od.isoformat()}。胶囊的开启日到了——"
-                "打开这件事由保管人来干，不是你。你可以问他准备好了没有。")
+                "打开这件事由保管人来干，不是你。你可以问{{OWNER_PRONOUN}}准备好了没有。")
     return f"【日期卡】胶囊的开启日 {od.isoformat()} 已经过去了（{days} 天）。"
 
 

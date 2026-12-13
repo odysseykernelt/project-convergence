@@ -26,6 +26,7 @@ import subprocess
 
 from runtime.logging_sec import log_msg
 from runtime.config import BOT_QQ, NAPCAT_DIR
+from runtime.persona import render_obj
 from runtime.state import get_ws, get_pending_sends, request_save_state
 
 
@@ -274,6 +275,7 @@ async def _send_checked(ws, action: str, params: dict, timeout: float = 12.0):
     """发送 OneBot API 并校验返回，返回 (是否成功, 失败原因, 是否超时)。
     超时时可能消息已送达，调用方据此决定是否重试。"""
     global _send_fail_streak
+    params = render_obj(params)   # 人格占位符在出口填值；入补发队列的仍是调用方给的原始 params
     resp = await call_api(ws, action, params, timeout=timeout)
     if resp is None:
         ok, reason, is_timeout = False, "timeout", True

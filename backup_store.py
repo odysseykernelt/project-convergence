@@ -3,14 +3,14 @@
 {{AGENT_NAME}} 本地备份模块
 ====================
 职责：
-  1. 把【本子 / 重要事件 / 摘要状态 / 来源账本】复制到运行目录之外的备份文件夹；
+  1. 把【笔记 / 重要事件 / 摘要状态 / 来源账本】复制到运行目录之外的备份文件夹；
   2. 按「原文件名_YYYYMMDD_HHMMSS」打包成 AES-256 加密的 7z；
   3. 尝试复制到外接可移动存储介质，没有介质时弹窗提醒；
   4. 只保留最近 10 个版本的备份包；
-  5. 提供 agent_notes.txt「仅允许追加」的 ACL 开关（指向 2026-11-14 合并前的旧文件；现用本子
+  5. 提供 agent_notes.txt「仅允许追加」的 ACL 开关（指向 2026-11-14 合并前的旧文件；现用笔记
      agent_notes.md 是插行写入——批注插行、新笔记插到第一部分末尾——不适用该 ACL）。
 
-2026-11-30 清单补全：此前清单停在 11-20，一直在备份合并前的旧文件，漏了本子正主
+2026-11-30 清单补全：此前清单停在 11-20，一直在备份合并前的旧文件，漏了笔记正主
 （agent_notes.md 与索引）、L0 镜像、改动条例、销账清单和锚演化账。新增 BACKUP_DIRS：
 整个目录打成一个 zip 进包，恢复时解回原位（restore_store.restore_files）。
 
@@ -50,7 +50,7 @@ EXTERNAL_MARKER = ".agent_backup_target"   # 外接介质标记文件（首次�
 
 # 备份清单：原文件名 → 说明
 BACKUP_FILES = [
-    ("agent_notes.txt", "本子（{{AGENT_NAME}} 私人笔记）"),
+    ("agent_notes.txt", "笔记（{{AGENT_NAME}} 私人笔记）"),
     ("COSA IMPORTANTE.txt", "重要事件记录"),
     ("bot_state.json", "摘要与状态（含 qa_summary）"),
     ("source_ledger.jsonl", "来源账本"),
@@ -71,8 +71,8 @@ BACKUP_FILES = [
     ("agent_memory\\game_checkpoint_catalog.json", "游戏存档目录"),
     ("dream1.txt", "梦境记录"),
     # ---- 2026-11-30 补入：此前清单停在 11-20 ----
-    ("agent_notes.md", "本子正主（2026-11-14 两本合一后的第一人称原产层；此前只备了合并前的旧文件）"),
-    ("agent_notes.index.json", "本子索引（条目带稳定 ID nb_，批注的 ID 寻址靠它）"),
+    ("agent_notes.md", "笔记正主（2026-11-14 两本合一后的第一人称原产层；此前只备了合并前的旧文件）"),
+    ("agent_notes.index.json", "笔记索引（条目带稳定 ID nb_，批注的 ID 寻址靠它）"),
     ("agent_memory\\L0_events.jsonl", "L0 镜像（带 ID + 哈希链，M3a）"),
     ("agent_memory\\changelog.md", "改动条例（机器侧账本）"),
     ("agent_memory\\revoke_log.jsonl", "销账清单（来源撤销留痕）"),
@@ -168,7 +168,7 @@ def _acl_user() -> str:
 
 
 def apply_append_only(path: str = NOTES_FILE) -> tuple:
-    """给本子加「拒绝写入数据(WD)」ACL：普通覆盖/追加都会被拒，只有以 FILE_APPEND_DATA 打开才能追加"""
+    """给笔记加「拒绝写入数据(WD)」ACL：普通覆盖/追加都会被拒，只有以 FILE_APPEND_DATA 打开才能追加"""
     user = _acl_user()
     if not user or not os.path.exists(path):
         return False, "用户或文件不存在"

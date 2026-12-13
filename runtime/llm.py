@@ -20,6 +20,7 @@ from .config import (
     LOCAL_LLM_URL, NET_ONLINE_TTL, NET_PROBE_TIMEOUT, NET_PROBE_URL,
 )          # GEMINI_*/DEEPSEEK_*/NET_*/LOCAL_*/BACKUP_APIS
 from .logging_sec import log_msg
+from .persona import render_obj
 
 _NET_STATE = {"online": None, "checked_at": 0.0, "reason": ""}
 _LLM_FALLBACK_LOG_TS = 0.0
@@ -312,6 +313,7 @@ def llm_post(payload: dict, timeout: float = 80) -> dict:
     → 备用接口（OpenAI 兼容）→ 本地 Qwen（Ollama）。
     返回 OpenAI 格式的 json（choices[0].message.content）。"""
     global _LLM_FALLBACK_LOG_TS, _LLM_LAST_LOCAL
+    payload = render_obj(payload)   # 人格占位符统一在发给模型的出口填值
     errs = []
     if _net_probe():
         saw_http = False

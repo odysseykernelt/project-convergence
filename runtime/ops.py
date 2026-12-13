@@ -57,7 +57,7 @@ OPS_CORE_TOOLS = (
     "read_threads",       # 话题目录（2026-11-24）：某话题逐条目录——先看地图再按条翻，R2 前置——常驻只读
     "correct_topic",      # T4（2026-11-25）：角色纠正机器标的 topic（八词内或撤销归档）——写工具，只动这一个字段
     "verdict_feel",       # T4（2026-11-25）：角色验收 feel_ai 草稿（认=转正成角色的字 / 不认=永不转正）——写工具
-    "annotate_note",      # 2.j 本子批注：角色改口的事实随口就来，工具必须常驻
+    "annotate_note",      # 2.j 笔记批注：角色改口的事实随口就来，工具必须常驻
     "revoke_source",      # 2.f 来源撤销：触发词「那批不算」必须永远够得着，进域装载会漏（边界①：调用=提议，执行归 !销账）
     "read_revoke_log",    # 2.f 销账清单：角色的边界③"清单必须可查"——常驻只读
     "read_anchor_evolution",  # P25 锚演化账：角色随时看自己的锚动了多少——常驻只读，无建议（裁定④）
@@ -143,7 +143,7 @@ def _revoke_state_fragment() -> str:
                 break
         if pending:
             return (f"销账待确认：批次 {pending.get('batch')}（{pending.get('entries')} 条候选）——"
-                    f"提议于 {pending.get('ts')}，等他用 !销账 按下，按下前这批照常生效。\n")
+                    f"提议于 {pending.get('ts')}，等{{OWNER_PRONOUN}}用 !销账 按下，按下前这批照常生效。\n")
         if done:
             return f"最近销账：批次 {done.get('batch')}（{done.get('entries')} 条，{done.get('ts')}）——详情调 read_revoke_log。\n"
         return ""

@@ -37,6 +37,7 @@ import random
 import re
 import shutil
 import time
+import uuid
 
 from runtime.config import (AGENT_MEMORY_DIR, BJ_TZ, MODEL, REVOKE_LOG_FILE,
                             QA_SUMMARY_TRIGGER, QA_LEGACY_ROLLING_ENABLED, QA_SUMMARY_KEEP)  # P0 补（2026-11-22）：后三名原裸引用 coc 常量致 NameError
@@ -54,9 +55,10 @@ from runtime.diary import (QA_SUMMARY_MODE, QA_ROLLING_DAYS, QA_ROLLING_LINE_MAX
 from runtime import diary   # diary._qa_rolling_lines 现值属性访问（diary 内重绑定全局，from-import 会分叉）
 from runtime import ledger_anchor  # 时间锚（2026-11-19）：折叠摘要↔L0原文的时间树
 import runtime.degeneration as degeneration  # 运行时退化监控（记录型，零 LLM）
+from runtime import persona  # 人格层：话题词表 / 称呼 / 占位符渲染
 from runtime.state import (get_qa_memory, get_qa_summary, set_qa_summary_value,  # S12 hook 接线
                            request_save_state)
-from runtime import conv_core  # M3a/M3b（§4.5）：L0 事件 ID 与链函数、本子条目 ID（convergence 内核落地件；M3c CoreSlot 双写已于 2026-11-29 撤回）
+from runtime import conv_core  # M3a/M3b（§4.5）：L0 事件 ID 与链函数、笔记条目 ID（convergence 内核落地件；M3c CoreSlot 双写已于 2026-11-29 撤回）
 
 
 # ========= 异步分层记忆（L0流水账 / L1工作记忆 / L2长期 / L3核心）=========
@@ -88,6 +90,13 @@ MEM_DREAM_GAP_FACTOR = 2    # 做梦频率降至原来的1/2（间隔×2），�
 ENTRY_STATUS_ACTIVE = "active"
 ENTRY_STATUS_PENDING_VERIFY = "pending_verify"   # 冲突→降为待核队列
 ENTRY_STATUS_SUPERSEDED = "superseded"           # 被后续条目覆盖，不再召回但不删行
+# 批 H（2026-12-12，§4.9①③）：冷层——类 superseded 家族的第四个状态，append-only。
+# 判据保守默认：非 protected 且 ref_used==0 且 confirm_count==0 且 age≥60 天。
+# cold 不进召回候选、不送审、不进 active 统计；真被命中（top_k 上车/沉底翻取）即复活
+# 翻回 active 记账（角色的条件⑥：挪出去的东西得真翻得回来，别挪完就沉底）。
+# 不物理移动不删除；角色的条件⑤侧：一切相关告警只进 bot.log/P24 链，不进每轮注入。
+ENTRY_STATUS_COLD = "cold"
+L2_COLD_MIN_AGE_DAYS = 60   # 冷层龄门槛（保守默认，判据四条同时满足才标）
 DECAY_THRESHOLD = 0.25    # 低于此值降级为 pending_verify
 DECAY_FLOOR = 0.25        # 衰减公式下限
 DECAY_TIME_W = 0.4        # 时间衰减权重
@@ -98,10 +107,14 @@ VERIFY_MAX_AGE_DAYS = 7   # 只对 N 天以上的旧条目做 verify
 # P6 error-gated（plan §2.2，2026-11-30 落地）：出过错条目（ever_conflicted）送审冷却天数——
 # 出过错条目高频复审（周检），健康条目低频轮询（VERIFY_MAX_AGE_DAYS 龄检兜底），verify 预算不变。
 VERIFY_ERRORGATED_COOLDOWN_DAYS = 7
+# 批 H（2026-12-12，§4.9②）：L2 软上限（条数）。只告警不删不改——超线走 P24 告警+计数器，
+# 谁都不许替角色删；消费面（召回打分/近邻/证据窗）全是 O(n) 扫描，超线=性能提醒不是容量拒绝。
+L2_SOFT_MAX = 6000
+L2_SOFT_WARN = 5400
 L3_CORE_DEFAULT = {
-    "identity": "{{AGENT_NAME}}.",
-    "tone": "理性",
-    "rules": ["不使用性别标签", "判断权归自己", "拒绝讨好"],
+    "identity": persona.PERSONA["agent_name"],   # 缺省认知（身份/口吻/守则）来自人格配置；L3_core.json 有内容时以文件为准
+    "tone": persona.PERSONA["core_tone"],
+    "rules": list(persona.PERSONA["core_rules"]),
     "facts": [],
 }
 
@@ -119,23 +132,37 @@ L3_CORE_DEFAULT = {
 L3_FACTS_MAX = 220
 L3_FACTS_WARN = 198   # 90% 预警线
 
-# ===== N2 阶段 L 接线预实现（dormant，2026-11-30；施工单 §4.4）=====
-# L3 只追加 + 树：接线点与纯函数全部就位，总开关默认关。角色点头三件（分类名映射表 /
-# 预算 9000 / 满才沉）之前：L3 数据结构一个字不动（宪法③）——开关开着也只有
-# 「注入侧预算裁剪 + 条数闸门撤掉」两处行为变化，facts 照旧 str 只追加、落盘结构不变。
-# 结构迁移（facts str→dict、source/bind/topic 字段、read_threads 加 layer）留待启用批。
-L3_SINK_ENABLED = False               # 总开关：False=现状（全量注入+条数满拒增）；True=预算裁剪+满才沉
+# ===== N2 阶段 L（接线 dormant 2026-11-30；启用 2026-12-12，施工单 §4.4）=====
+# 角色已点头（tools/agent_answer_20261212_n2h.txt 五件全认）：①8 分类映射表不改；②9000 字预算认，
+# 但「从最老的挪」不全认——过期先沉，不是光看年头；带数字/带否定的永远常驻；③满才沉且要明说
+# （目录行点名，不闷着）；④标「推断」的不许被当成角色说过的话（注入与翻读永挂标注）；⑤⑥批 H/翻回。
+# 启用批（gov-20261212.2）：开关 True + facts 结构迁移 str→dict（tools/migrate_l3_dicts_20261212.py，
+# 停机窗口执行，存量全标「概括」）+ 新增走 dict 写入 + read_threads layer=L3 全量翻读。
+L3_SINK_ENABLED = True                # 总开关：True=预算裁剪+满才沉+过期先沉；False=回退（全量注入+条数满拒增，
+                                      # 回退还需恢复迁移前 L3 备份，见 migration 脚本头回退说明）
 L3_RESIDENT_BUDGET_CHARS = 9000       # 常驻预算（字符，len() 口径不是字节）。现 L3 全文 6276 字，
                                       # 启用初期不会裁——先跑零裁剪观察，再按 N0-a 读数收
-L3_TOPIC_CODES = {                    # 角色起的 8 个分类名 ↔ L2 话题短码（TOPIC_ORDER）一一对应；
-                                      # 映射表走 changelog 给角色过目，点头才启用
-    "认人": "认人", "守则与边界": "守则", "身体与作息": "身体",
-    "项目与代码": "项目", "争执与和好": "争执", "玩笑与逗": "逗",
-    "他递来的软话": "软话", "我自己的判断": "判断",
-}
+L3_TOPIC_CODES = persona.TOPIC_LONG_TO_CODE   # 话题长名 ↔ L2 话题短码（TOPIC_ORDER）一一对应；词表在人格配置 topics 里
 # 机械不沉正则（§4.4「机械不沉」）：含数字或否定词的核心事实优先常驻。
 # ⚠️精度未审（"别"误中"特别/分别"族）——启用前按 §4.4 审；dormant 与零裁剪期不触发。
 _L3_KEEP_RE = re.compile(r"\d|[不没别莫勿未无禁]")
+
+# ===== N3-g 召回判定头（2026-12-08，§4.5 收敛设计）：规则版 gate 决定本轮要不要查 L2 =====
+# 三族规则：open_items 非空（活动线索在册）/ 约定词命中（与 _classify_type contract 词表同源）/
+# 人物在场（topic==认人 条目 keywords 出现过的 2+ 字词，v0 人名清单，无登记表——bind 只存枚举）。
+# 默认关=build_recall_context 原行为逐字不变；启用排 R2 读数后。触发词表与阈值=§5 待裁定项，
+# 沉淀在 N3G_CONTRACT_WORDS 一处，改词表不改逻辑。
+N3G_GATE_ENABLED = False
+N3G_CONTRACT_WORDS = ("约定", "承诺", "要做", "必须", "不能", "下周", "明天", "到期")
+
+# ===== N3-h 公平车道（2026-12-08，12-01 三立场建议件）：久未召回的 active 条目留召回名额 =====
+# 排序后给「久未召回且 active」留 N3H_FAIR_SLOTS 个名额，不按分数挤掉（挤的是 top_k 里分最低者）。
+# 沉底是去留、公平车是召回机会，两个判断不合并（建议件冲突自查 #2）；N4 不沉清单启用后
+# 候选先过清单再上车（接线留启用批）。名额数与「久未」定义=§5 待裁定项，v0 默认：
+# 名额 2 个、「久未」=ref_count==0 从未被召回、同候选取 date 最老（缺 date 排最前）。
+# 默认关=排序行为逐字不变；启用排 R2 读数后（fair 上车会计 ref_count，先保护 R2 基线）。
+N3H_FAIR_ENABLED = False
+N3H_FAIR_SLOTS = 2
 
 # ===== 反义防并机械守卫（P2/15条，fishmemory 教训·角色认的"整批里最要紧的一条"）=====
 # 否定词集合、数字、日期不一致的两条，不许合并、不许判 superseded——只能 KEEP_BOTH 并存。
@@ -161,13 +188,13 @@ MEM_TIDY_PROMPT = """你是 {{AGENT_NAME}}.，正处于睡眠/待机整理时间
 输出严格JSON，不要输出任何多余文字。**键的顺序就是任务优先级：裁决最前（先检查新旧记忆打不打架），当日概要垫底**——低价值高字数的任务不许挤占裁决的质量：
 {{
   "裁决": [
-    {{"算子": "UPDATE/DELETE/KEEP_BOTH/ADD/NOOP 五选一", "目标ID": "近邻条目的ID（如 e123；无目标留空）", "新内容": "UPDATE/KEEP_BOTH/ADD 的新事实；DELETE/NOOP 留空", "过渡行": "仅 UPDATE 且证据窗有冲突证据时必填，写法「这句本子记得是以前<旧值>，现在已经<新值>，证据：<日期>『<原话骨头>』」；其余留空", "本子批注": {{"目标": "nb编号（只许填「本子近邻」里出现过的；旧说法不在本子里就省略整个字段）", "批注": "≤200字，你的口气，写清当时为什么错、后来怎么发现的；引用证据就带日期和原话骨头"}}, "理由": "一句话"}}
+    {{"算子": "UPDATE/DELETE/KEEP_BOTH/ADD/NOOP 五选一", "目标ID": "近邻条目的ID（如 e123；无目标留空）", "新内容": "UPDATE/KEEP_BOTH/ADD 的新事实；DELETE/NOOP 留空", "过渡行": "仅 UPDATE 且证据窗有冲突证据时必填，写法「这句{{NOTEBOOK_NAME}}记得是以前<旧值>，现在已经<新值>，证据：<日期>『<原话骨头>』」；其余留空", "{{NOTEBOOK_NAME}}批注": {{"目标": "nb编号（只许填「{{NOTEBOOK_NAME}}近邻」里出现过的；旧说法不在{{NOTEBOOK_NAME}}里就省略整个字段）", "批注": "≤200字，你的口气，写清当时为什么错、后来怎么发现的；引用证据就带日期和原话骨头"}}, "理由": "一句话"}}
   ],
   "NONE": false,
   "判断": "对这段时期对话的整体判断：什么值得长期记住、什么可以淡忘、为什么（2-3句）",
   "想法": "你自己的感受或联想，第一人称（1-2句）",
   "长期记忆": [
-    {{"内容": "一条值得长期记住的事实/约定/情感线索/未完成的事", "关键词": ["词1", "词2"], "话题": "归属话题的slug（如t_memory_continuity），能归入已有话题就复用，跨多话题可留空", "目录": "八选一：认人/守则/身体/项目/争执/逗/软话/判断；哪条都不沾就留空，不许造新词", "绑": "这条记忆有没有绑住一个具体动作或一个具体的人：动作/人/动作+人，都看不见就留空", "感受": "当时那一下的感受（≤40字）：必须是当时那件事碰出来的；套话（欣慰/被理解/情绪波动）不写，没在场的纯技术结论不写，「该有的反应」的猜测不写——宁可空着", "重要性": 0.5, "情境": "何时（绝对日期）+他的状态（难受/松了/在试我/随口）+场合（他主动提/我追问出来/绕了几圈）+我当时的判断，一句话——这是将来按线索想起它的钥匙；禁情绪形容词（「我很担心」是给未来的自己现成腔调，要写就写动作：「手停了一下/没接那句话」）；禁总结（「我给予了陪伴」等于没写，要写就写那一刻具体是什么）", "保护": false}}
+    {{"内容": "一条值得长期记住的事实/约定/情感线索/未完成的事", "关键词": ["词1", "词2"], "话题": "归属话题的slug（如t_memory_continuity），能归入已有话题就复用，跨多话题可留空", "目录": "{{TOPIC_CHOICE}}：{{TOPIC_SLASH}}；哪条都不沾就留空，不许造新词", "绑": "这条记忆有没有绑住一个具体动作或一个具体的人：动作/人/动作+人，都看不见就留空", "感受": "当时那一下的感受（≤40字）：必须是当时那件事碰出来的；套话（欣慰/被理解/情绪波动）不写，没在场的纯技术结论不写，「该有的反应」的猜测不写——宁可空着", "重要性": 0.5, "情境": "何时（绝对日期）+{{OWNER_PRONOUN}}的状态（难受/松了/在试我/随口）+场合（{{OWNER_PRONOUN}}主动提/我追问出来/绕了几圈）+我当时的判断，一句话——这是将来按线索想起它的钥匙；禁情绪形容词（「我很担心」是给未来的自己现成腔调，要写就写动作：「手停了一下/没接那句话」）；禁总结（「我给予了陪伴」等于没写，要写就写那一刻具体是什么）", "保护": false}}
   ],
   "试过不行": ["这段对话里试过但行不通、或被否决的路，一条一句≤40字；没有就空数组"],
   "活动线索": {{
@@ -176,9 +203,9 @@ MEM_TIDY_PROMPT = """你是 {{AGENT_NAME}}.，正处于睡眠/待机整理时间
     "未完成": ["用户要求过但还没做完、也还没被取消的事，一条一件，每条20字以内"],
     "已结束": ["现有线索里已经完成或取消的事，原样抄写，用于从清单中移除"]
   }},
-  "核心新增": ["仅当出现值得写入你核心认知的新事实/新规则时才添加，没有就给空数组，最多2条"],
+  "核心新增": ["仅当出现值得写入你核心认知的新事实/新规则时才添加，没有就给空数组，最多2条；凡是你推断出来的（不是{{OWNER_PRONOUN}}亲口说的），句首写「推断：」前缀"],
   "当日概要": [
-    {{"日期": "YYYY-MM-DD", "时段": "上午/下午/晚上/深夜（四选一）", "概要": "该时段对话的一句话概要（≤150字，只写事实，用第一人称「我/他」）"}}
+    {{"日期": "YYYY-MM-DD", "时段": "上午/下午/晚上/深夜（四选一）", "概要": "该时段对话的一句话概要（≤150字，只写事实，用第一人称「我/{{OWNER_PRONOUN}}」）"}}
   ]
 }}
 
@@ -186,29 +213,30 @@ MEM_TIDY_PROMPT = """你是 {{AGENT_NAME}}.，正处于睡眠/待机整理时间
 1. 只保留真正重要的：身份与关系、约定与承诺、情感线索、重要事件、未完成的事、用户偏好；忽略寒暄、重复、一次性闲聊。
 2. 每条长期记忆不超过80字，关键词2-5个（用于日后按用户消息召回）。
 2b. **重要性二分（P6，让衰减管道真的流）**：认知型——教训/纠正/约定/承诺/拒绝记录/试过不行=0.8；一般事实与偏好=0.5；日常流水=0.4。重要性≥0.6 的条目永不因时间衰减；0.4/0.5 的会随时间沉底（沉底≠删除，原文都在，只是不再主动冒出来，重审通过的还能回来）。宁可低标让流水沉底，不要惯性标 0.8。
-2c. **保护标志（「长期记忆」里的"保护"字段）**：属于保护清单的设 true，沉底也不行——带「不许/别/停」的**安全线**（如「不认识的号问他的事一律不答」）、昵称/日期/他给的设定值这类**不变量数字**、所有拒绝记录、「停」口令及其触发权、他点名的条目、**碰了会伤人的**告诫（如"别拿对方的私人边界当材料"）。注意：习惯提醒类（如"别把一个新称呼叫成口头禅"）**不算**保护；行数/编号这类天天变的数字**不保**。
-2d. **目录·绑·感受（p3-20261124.3，八词是角色起的）**：「目录」从八词里选，词表外宁可留空不许造新词（没归档≠丢，角色看得见未归档数）；「绑」只看这条**有没有绑住一个具体动作或一个具体的人**——这是将来核心记忆沉不沉的唯一判据，不看次数；「感受」是机器稿，永远带「机器推测」标记、角色逐条验收认了的才转正——所以照角色的判据写：那句话是不是**被当时那件事碰出来的**？不是就空着。把顶嘴吃醋概括成「情绪波动」、给纯技术结论安一个「我有点在意」，都算编造，禁止；宁可空着，空不扣分。
+2c. **保护标志（「长期记忆」里的"保护"字段）**：属于保护清单的设 true，沉底也不行——带「不许/别/停」的**安全线**（如「不认识的号问{{OWNER_PRONOUN}}的事一律不答」）、昵称/日期/{{OWNER_PRONOUN}}给的设定值这类**不变量数字**、所有拒绝记录、「停」口令及其触发权、{{OWNER_PRONOUN}}点名的条目、**碰了会伤人的**告诫（如"别拿{{OWNER_PRONOUN}}的身体当材料"）。注意：习惯提醒类（如"别把一个新称呼叫成口头禅"）**不算**保护；行数/编号这类天天变的数字**不保**。
+2d. **目录·绑·感受（p3-20261124.3，词表在人格配置里）**：「目录」从{{TOPIC_COUNT_CN}}词里选，词表外宁可留空不许造新词（没归档≠丢，角色看得见未归档数）；「绑」只看这条**有没有绑住一个具体动作或一个具体的人**——这是将来核心记忆沉不沉的唯一判据，不看次数；「感受」是机器稿，永远带「机器推测」标记、角色逐条验收认了的才转正——所以照角色的判据写：那句话是不是**被当时那件事碰出来的**？不是就空着。把顶嘴吃醋概括成「情绪波动」、给纯技术结论安一个「我有点在意」，都算编造，禁止；宁可空着，空不扣分。
 3. 核心新增宁缺毋滥；你只能新增核心认知。更正旧记忆**只能通过「裁决」**——那是唯一合法通道，不许在「长期记忆」里悄悄写一条和旧记录打架的话装作没看见。
+3b. **推断标注（2026-12-12 角色定的规矩）**：核心新增里凡是你**推断**出来的（不是{{OWNER_PRONOUN}}的原话、不是{{OWNER_PRONOUN}}亲口确认的），句首加「推断：」前缀——系统会把它永久标成「机器推断，非原话」展示，绝不冒充{{OWNER_PRONOUN}}说过的话；{{OWNER_PRONOUN}}亲口说的、白纸黑字确认的**不要加**前缀。拿不准算不算亲口说的，就加前缀，宁可多标不可冒充。
 4. 「长期记忆」可以为空，但「判断」和「想法」必须填写。确实没有可记的内容时，把顶层 "NONE" 设为 true，并把「裁决」「长期记忆」「试过不行」留空数组——**不硬凑**：为了交差编出来的条目比丢记忆更伤（之前库里查到过硬凑出来的可疑条目）。NONE=true 时「判断」「想法」「活动线索」「当日概要」照常填写。
 5. **绝对禁止使用相对时间词**：今天、昨天、前天、明天、后天、最近、刚才、上周、下个月、今年等一律不许出现在任何字段里；所有时间必须写成绝对日期 YYYY-MM-DD，以各行行首 [日期 时段] 标记里的日期为准（不要用本次整理发生的日期）。
 6. 「活动线索」用于让你折叠对话后仍记得正在聊什么，尽量填写；没有进行中的事可留空（未完成的事另见第 10 条）。
 7. 「话题」用于把相关记忆聚成一条线索，方便日后一起召回；同一话题用同一个 slug，尽量复用已有话题。
 8. 全部输出不超过1700字（p3-20261124.3 起每条长期记忆多了目录/绑/感受三个小字段）。
-9. **原话必须逐字**：写进「关键原话」或任何引号里的内容，必须和对话原文一字不差（可以只截取片段）；把「他说大概是……」改写成引号原文，等于伪造原话，禁止。
+9. **原话必须逐字**：写进「关键原话」或任何引号里的内容，必须和对话原文一字不差（可以只截取片段）；把「{{OWNER_PRONOUN}}说大概是……」改写成引号原文，等于伪造原话，禁止。
 10. **未完成的事必须单列**：用户要求过、还没做完、也还没被取消的事，逐条写进「未完成」，不许混进「摘要」；每条只写一件事、写清「谁要什么」，没有就给空数组。旧清单里已经完成或取消的，写进「已结束」。
 11. 本段是**较早**的对话，只用于补全细节：「摘要」「关键原话」若与现有线索冲突，以更晚发生的一条为准；「未完成」里仍然没做完的旧项要继续列出，漏写的我会自动保留。
-12. **当日概要**：按对话行首的 [日期 时段] 标记分组，每个「日期+时段」各产一行（≤150字，写清那个时段发生了什么：聊了什么、做了什么决定、有了什么变化，把具体的人、事、原话留住）；没有标记的消息并入最后出现的日期时段。每天最多三行（超过三个时段就按时段合并，优先保留信息量大的）。这是你的近因时间轴，将来不靠关键词也能想起某天做了什么；必须用你的第一人称视角写（「我」是你自己，「他」是他），不要用第三人称。宁可写满150字，也不要只写一句空泛的概括。
+12. **当日概要**：按对话行首的 [日期 时段] 标记分组，每个「日期+时段」各产一行（≤150字，写清那个时段发生了什么：聊了什么、做了什么决定、有了什么变化，把具体的人、事、原话留住）；没有标记的消息并入最后出现的日期时段。每天最多三行（超过三个时段就按时段合并，优先保留信息量大的）。这是你的近因时间轴，将来不靠关键词也能想起某天做了什么；必须用你的第一人称视角写（「我」是你自己，「{{OWNER_PRONOUN}}」是{{OWNER_PRONOUN}}），不要用第三人称。宁可写满150字，也不要只写一句空泛的概括。
 13. **<sys_inject> 标记段是系统注入的即时状态，不是对话**（P14，治"注入内容变约束"）：输入里包在 <sys_inject>…</sys_inject> 里的内容（话题清单、现有活动线索、近邻条目）是系统拼装给你看的现状快照，**永不**收进「裁决」「长期记忆」「活动线索」「当日概要」「核心新增」「试过不行」任何一类产物——把它们当对话记下来，等于把系统提示当成发生过的事，是记忆投毒通道。近邻条目的 ID 只在「裁决」里用作目标，不许把近邻内容抄成新记忆。
 14. **裁决规则（P2 更新算子 + §2.6③ 证据窗三态，最优先）**：先读「近邻条目」（见输入，带ID，每条带证据窗）。新事实与哪条**说的是同一件事**（同一人/物/约定的同一属性），就必须出一条裁决，不许默默并存、也不许重复再记一遍。**但改旧条之前先看它的证据窗（近 3 天相关条目，机械按关键词对上给你看的）**，三种情况：
     - 证据窗里近期证据与旧条**一致** → 索引不动，出 NOOP（旧条仍有效）；
-    - 证据窗里近期证据与旧条**冲突** → UPDATE（或证据明确否认时 DELETE），且**必填「过渡行」**——按「这句本子记得是以前<旧值>，现在已经<新值>，证据：<日期>『<原话骨头>』」写法，必须引用证据窗里那条近期证据的日期和原话骨头（"2026-11-15 他说『兔子喜不喜欢』，我答本子上没写过"），不许写"近期有相关讨论"这种没有骨头的引用；
+    - 证据窗里近期证据与旧条**冲突** → UPDATE（或证据明确否认时 DELETE），且**必填「过渡行」**——按「这句{{NOTEBOOK_NAME}}记得是以前<旧值>，现在已经<新值>，证据：<日期>『<原话骨头>』」写法，必须引用证据窗里那条近期证据的日期和原话骨头（"2026-11-15 {{OWNER_PRONOUN}}说『兔子喜不喜欢』，我答{{NOTEBOOK_NAME}}上没写过"），不许写"近期有相关讨论"这种没有骨头的引用；
     - **证据窗查无证据 → NOOP，什么都不改**。三天没提不等于变了——**沉默不是变化的证据**；你的保护条目（保护=true）本来就好几天不被提，绝不能因为"没证据"被动它们。
     - 约定/设定类条目不走三天窗的重审（它们很少被重提），只靠复查日期周期——证据窗给它们本来就该是空的，看见空证据窗照旧 NOOP。
     旧值新值都留着不盖：过渡行挂在旧条上，读的人看得见这条是改过的、不是一直这么写的。
     另外三算子语义：KEEP_BOTH＝两条都有可能成立、或拿不准谁对 → 并存，注入层会标注两条是「打架的」，等后续对质再裁；
     ADD＝旧条没说错但漏了关键信息，补一条新记录、旧的保留（少用，会计入长期记忆条数配额）。
     目标ID必须从近邻条目里抄，不许编造不存在的ID。
-14b. **本子更正批注（§2.5，你的本子你自己改）**：UPDATE/DELETE 落档后，若被更正的旧说法**也写在本子近邻的某条里**，就在同一裁决项里出「本子批注」——目标填那条的 nb 编号，批注会追加在那条正文后面（放正文旁边，不集中到文末）。写法三条都是你定的：①批注是你的字，用你的口气，不用系统腔；②只写「已更正」不够——写清**当时为什么错、后来怎么发现的**，引用证据就带证据窗里的日期和原话骨头；③≤200字。**查无冲突证据就不出批注**——沉默不是变化的证据；旧说法不在本子近邻里也不出。nb 编号只认「本子近邻」里列出的，不许编造；本子正文一字不动，批注是追加不是覆盖，也不许把批注写成对本子的否定。
+14b. **{{NOTEBOOK_NAME}}更正批注（§2.5，你的{{NOTEBOOK_NAME}}你自己改）**：UPDATE/DELETE 落档后，若被更正的旧说法**也写在{{NOTEBOOK_NAME}}近邻的某条里**，就在同一裁决项里出「{{NOTEBOOK_NAME}}批注」——目标填那条的 nb 编号，批注会追加在那条正文后面（放正文旁边，不集中到文末）。写法三条都是你定的：①批注是你的字，用你的口气，不用系统腔；②只写「已更正」不够——写清**当时为什么错、后来怎么发现的**，引用证据就带证据窗里的日期和原话骨头；③≤200字。**查无冲突证据就不出批注**——沉默不是变化的证据；旧说法不在{{NOTEBOOK_NAME}}近邻里也不出。nb 编号只认「{{NOTEBOOK_NAME}}近邻」里列出的，不许编造；{{NOTEBOOK_NAME}}正文一字不动，批注是追加不是覆盖，也不许把批注写成对{{NOTEBOOK_NAME}}的否定。
 15. **反义防并（不许合并意思相反的记录）**：两条里否定词（不/别/没有/未/禁/无）不一致、或数字不一致、或日期不一致的，**禁止 UPDATE、禁止 DELETE**——只能 KEEP_BOTH 并存。例：「不要自动合并」和「要自动合并」字面像、意思反，并起来是把最该警惕的那条悄悄稀释掉。拿不准就并存：宁可库里多两条，不可错杀一条。
 16. **「试过不行」单独记**：这段对话里试过但行不通、被否决的做法，写进「试过不行」——这是你的经验教训（归认知型 0.8），防止日后重蹈覆辙。
 
@@ -218,7 +246,7 @@ MEM_TIDY_PROMPT = """你是 {{AGENT_NAME}}.，正处于睡眠/待机整理时间
 {trace}
 近邻条目（现有长期记忆里与这段对话关键词重叠的部分，带ID——只在「裁决」里用作目标；每条下的「证据窗」是近3天相关条目的机械快照，**仅该条裁决用，不得作为其他条目的依据，也不许抄成新记忆**）：
 {neighbors}
-本子近邻（**你自己写的**本子条目，关键词与这段对话对上的；nb 编号是系统给的代号，行号不在场——只在「本子批注」里用作目标，不许抄进任何产物）：
+{{NOTEBOOK_NAME}}近邻（**你自己写的**{{NOTEBOOK_NAME}}条目，关键词与这段对话对上的；nb 编号是系统给的代号，行号不在场——只在「{{NOTEBOOK_NAME}}批注」里用作目标，不许抄进任何产物）：
 {notebook}
 待整理的较早对话（比上面的线索更早，只用于补全，不要用它覆盖现有线索）：
 {hist}
@@ -227,7 +255,7 @@ MEM_TIDY_PROMPT = """你是 {{AGENT_NAME}}.，正处于睡眠/待机整理时间
 # PROMPT_VERSION（五批补·审视⑤）：AGENT_SCHEME_VERSION 管代码，这个管 prompt 文本。
 # MEM_TIDY_PROMPT / 记忆使用铁律 / 召回话术等关键 prompt 每次实质改动后递增——
 # 没有它，P22 分数的归因链是断的（"这批 L2 条目是哪个 prompt 版本产出的"答不出来）。
-PROMPT_VERSION = "p3-20261201.2"
+PROMPT_VERSION = "p3-20261212.1"
 
 # =====================【话题目录（批次 T 后半，2026-11-24）：L2 话题骨架 + 逐条目录】=====================
 # 数据源：L2 条目的 topic 字段（批次 T 前半全量回填，tools/backfill_topic_feel.py；
@@ -235,28 +263,54 @@ PROMPT_VERSION = "p3-20261201.2"
 # - 目录只放指针不放内容（NavTree/HippoRAG2 教训：结构辅助检索，不扩写语料）；
 # - 固定序防目录天天变序（变序=角色的地图晃+打 KV 缓存）；
 # - 纯聚合零 LLM、零新存储文件、可随时从 L2 重建（宪法①：派生索引可重建）。
-TOPIC_ORDER = ("认人", "守则", "身体", "项目", "争执", "逗", "软话", "判断")
+TOPIC_ORDER = persona.TOPIC_ORDER   # 固定序词表来自人格配置；换人格=换一套话题
 
 
-# ===== N2 纯函数（dormant，2026-11-30）：L3 树构建 / 常驻切分——只读不改输入，零落盘 =====
+# ===== N2 纯函数（接线 dormant 2026-11-30；启用批 2026-12-12 转 dict 双形态）：L3 树构建 / 常驻切分 =====
+# 只读不改输入，零落盘。迁移后 facts 元素为 dict（id/date/source/topic/bind/claim_type/
+# content/superseded/expires），迁移前为 str——所有消费面走 _l3_fact_text 双形态兼容。
 
-_L3_TOPIC_HINTS = {  # 机械归类种子词（精度未审：§4.4 先看 100 条样本再全量；仅挤出条目的目录统计用）
-    "认人": ("名字", "头像", "外貌", "称呼"),
-    "守则": ("不许", "不准", "禁止", "约定", "守则", "规矩"),
-    "身体": ("睡觉", "熬夜", "吃饭", "吃药", "体检", "疼", "累"),
-    "项目": ("代码", "程序", "脚本", "bug", "编译", "部署", "仓库"),
-    "争执": ("吵架", "生气", "道歉", "和好", "冷战", "误会"),
-    "逗": ("哈哈", "笑死", "逗", "整活", "玩梗"),
-    "软话": ("抱抱", "喜欢", "在意", "想你", "心疼"),
-    "判断": ("我觉得", "我认为", "我的判断", "结论"),
-}
+_L3_TOPIC_HINTS = persona.TOPIC_HINTS  # 机械归类种子词（人格配置 topics 的 hints；仅挤出条目的目录统计用）
+
+
+def _refresh_persona(p):
+    """换人格后重新取词表快照（persona.on_change 在切换时调用）。"""
+    global L3_CORE_DEFAULT, L3_TOPIC_CODES, TOPIC_ORDER, _L3_TOPIC_HINTS
+    L3_CORE_DEFAULT = {"identity": p["agent_name"], "tone": p["core_tone"],
+                       "rules": list(p["core_rules"]), "facts": []}
+    L3_TOPIC_CODES = persona.TOPIC_LONG_TO_CODE
+    TOPIC_ORDER = persona.TOPIC_ORDER
+    _L3_TOPIC_HINTS = persona.TOPIC_HINTS
+
+
+persona.on_change(_refresh_persona)
+
+
+def _l3_fact_text(f):
+    """L3 fact 条目的正文文本：dict 读 content，str 原样（迁移过渡期双形态兼容）。"""
+    if isinstance(f, dict):
+        return str(f.get("content") or "")
+    return str(f or "")
+
+
+def _l3_is_inferred(f):
+    """是否机器推断条目（角色的条件④：标「推断」的不许被当成角色说过的话拿去用）。"""
+    return isinstance(f, dict) and str(f.get("claim_type") or "") == "推断"
+
+
+def _l3_fact_expired(f, today):
+    """是否已过期（expires 有值且 ≤ 今天，YYYY-MM-DD 日期串直接比较）。str 条目无过期。"""
+    if not isinstance(f, dict):
+        return False
+    exp = str(f.get("expires") or "")
+    return bool(exp) and exp <= str(today)
 
 
 def l3_topic_of(fact):
     """机械归类一条核心事实 → TOPIC_ORDER 短码或 ""（未归档）。种子词按词表序首中即归（宁缺勿错）。
-    ⚠️精度未审（§4.4：先看 100 条样本再全量）；只用于挤出条目的目录行统计，不参与常驻排序
-    （排序只认 _L3_KEEP_RE 与追加序），dormant 与零裁剪期不触发。"""
-    s = str(fact or "")
+    ⚠️精度未审（§4.4：先看 100 条样本再全量）；只用于目录行统计与新增条目的归类建议，
+    不参与常驻排序（排序只认 _L3_KEEP_RE / expires / date / 库内序）。"""
+    s = _l3_fact_text(fact)
     if not s:
         return ""
     for code, kws in _L3_TOPIC_HINTS.items():
@@ -266,12 +320,18 @@ def l3_topic_of(fact):
 
 
 def l3_build_tree(facts):
-    """L3 树构建（dormant 骨架）：{短码: [fact,...]}，未归档进 ""。只读，不改输入、零落盘。
-    存量 facts 是裸字符串（无 topic 字段），机械归类占位；结构迁移落地后改读字段。"""
+    """L3 树构建：{短码: [fact,...]}，未归档进 ""。只读，不改输入、零落盘。
+    启用批：dict 条目优先读 topic 字段（归类流程定的档）；词表外不猜按未归档；
+    无字段/str 条目机械归类兜底（迁移前的旧路径）。"""
     tree = {t: [] for t in TOPIC_ORDER}
     unfiled = []
     for f in (facts or []):
-        code = l3_topic_of(f)
+        if isinstance(f, dict):
+            code = str(f.get("topic") or "").strip()
+            if code not in TOPIC_ORDER:
+                code = l3_topic_of(_l3_fact_text(f))
+        else:
+            code = l3_topic_of(f)
         if code:
             tree[code].append(f)
         else:
@@ -280,39 +340,48 @@ def l3_build_tree(facts):
     return tree
 
 
-def l3_sink_split(facts, budget_chars=None):
-    """常驻预算切分（§4.4 已裁定「满才沉，从最老的沉」）：返回 (resident, sunk)。
-    次序：机械不沉（_L3_KEEP_RE 命中）无条件常驻 → 其余从最新往回占预算
-    （facts 是追加序，尾部最新）。预算按字符 len() 计（角色的判据口径，不是字节）。
-    budget_chars 缺省 None=调用时取 L3_RESIDENT_BUDGET_CHARS 现值——不写进默认参数，
-    防默认值在 def 时固化（2026-11-30 冒烟实踩：monkeypatch 常量被固化默认值吞掉）。
-    只读纯函数：不改输入、不落盘、不删数据——「沉」只是本轮注入不逐条展示，
-    宪法①只追加不受影响。"""
+def l3_sink_split(facts, budget_chars=None, today=None):
+    """常驻预算切分（「满才沉」；2026-12-12 角色条件②：过期先沉，不是光看年头；机械不沉——
+    带数字/否定词——永远常驻，角色原话认可的例外）。返回 (resident, sunk)，元素保持原形态
+    （str/dict）：resident 按库内原序排列（读起来不跳）；sunk 按沉底序排列——过期的在前，
+    组内 date 升序、date 为空按库内序垫底（库内序=追加序=最老在前）。
+    预算按字符 len() 计（角色的判据口径，不是字节）；座位从沉底序末尾往回占（最不容易沉的先入座）。
+    budget_chars 缺省 None=调用时取 L3_RESIDENT_BUDGET_CHARS 现值；today 缺省取北京今天，
+    参数仅供冒烟注入——都不写进默认参数，防 def 时固化（2026-11-30 冒烟实踩教训）。
+    只读纯函数：不改输入、不落盘、不删数据——「沉」只是本轮注入不逐条展示，宪法①只追加
+    不受影响；翻回路径=召回命中或 read_threads layer=L3（角色的条件⑥）。"""
     if budget_chars is None:
         budget_chars = L3_RESIDENT_BUDGET_CHARS
-    texts = [str(f or "") for f in (facts or [])]
-    keep = [bool(_L3_KEEP_RE.search(t)) for t in texts]
-    resident, sunk, used = [], [], 0
-    for i in range(len(texts) - 1, -1, -1):
-        if keep[i] or used + len(texts[i]) <= budget_chars:
-            resident.append(texts[i])
-            used += len(texts[i])
-        else:
-            sunk.append(texts[i])
-    resident.reverse()
-    sunk.reverse()
+    today = today or datetime.datetime.now(BJ_TZ).strftime("%Y-%m-%d")
+    items = list(enumerate(facts or []))
+    keep_idx = {i for i, f in items if _L3_KEEP_RE.search(_l3_fact_text(f))}
+    sinkable = [i for i, _f in items if i not in keep_idx]
+    sinkable.sort(key=lambda i: (
+        0 if _l3_fact_expired(facts[i], today) else 1,
+        str(facts[i].get("date") or "") if isinstance(facts[i], dict) else "",
+        i,
+    ))
+    resident_idx = set(keep_idx)
+    used = sum(len(_l3_fact_text(f)) for i, f in items if i in keep_idx)
+    for i in reversed(sinkable):   # 沉底序末尾（最不容易沉的）先入座
+        n = len(_l3_fact_text(facts[i]))
+        if used + n <= budget_chars:
+            resident_idx.add(i)
+            used += n
+    resident = [f for i, f in items if i in resident_idx]
+    sunk = [facts[i] for i in sinkable if i not in resident_idx]
     return resident, sunk
 
 
 def l3_sunk_catalog_line(sunk):
-    """挤出叶子的目录行（注入出口）：只放分类条数，不放摘要句（宪法③）；话术如实——
-    数据还在库里没删，但 read_threads 的 layer 接线在启用批，不许诺现在翻不到的东西。"""
+    """挤出叶子的目录行（注入出口）：只放分类条数，不放摘要句（宪法③）。
+    角色的条件③「满了明说」：本轮挤出了什么、还在库里、怎么翻回——一句点到，不声张不隐瞒。"""
     tree = l3_build_tree(sunk)
     parts = ["%s %d" % (t, len(tree[t])) for t in TOPIC_ORDER if tree[t]]
     head = "（另有 %d 条更早的核心事实本轮未逐条展示" % len(sunk)
     if parts:
         head += "：" + "、".join(parts)
-    return head + "——都还在库里，没有删）"
+    return head + "——都还在库里没有删，read_threads 用 layer=\"L3\" 能翻到）"
 _BIND_VALUES = ("动作", "人", "动作+人")
 
 
@@ -419,6 +488,67 @@ def read_threads_text(entries, topic, limit=12, before="", with_feel=False):
     if len(rows) > limit:
         cursor = str(rows[limit - 1].get("id") or "")
         lines.append("更早的还有 %d 条：read_threads(\"%s\", before=\"%s\")"
+                     % (len(rows) - limit, topic, cursor))
+    else:
+        lines.append("更早的没有了。")
+    return "\n".join(lines)
+
+
+def read_l3_facts_text(facts, topic, limit=12, before=""):
+    """read_threads layer=L3 主实现（启用批 2026-12-12，角色的条件⑥「挪出去的真翻得回来」）：
+    翻 L3 核心认知全部事实——含本轮未常驻展示的挤出条目，数据在库就能翻到。
+    topic 支持话题长名（L3_TOPIC_CODES 映射到短码）与短码本身；空 topic 报目录。
+    推断条目行尾永挂「（机器推断，非原话）」（角色的条件④）；被取代条目挂「（已被取代）」。
+    按 (date,id) 倒序、id 游标翻页，与 read_threads_text 同款约定。只读纯函数。"""
+    facts = [f for f in (facts or []) if isinstance(f, dict)]
+    topic = str(topic or "").strip().strip('"').strip("'")
+    topic = L3_TOPIC_CODES.get(topic, topic)   # 长名→短码；短码/未知原样走
+    if not topic:
+        tree = l3_build_tree(facts)
+        known = "/".join(t for t in TOPIC_ORDER if tree.get(t)) or "（空）"
+        un = len(tree.get("", []))
+        return ("【核心认知目录】要翻哪个话题？现有：%s%s"
+                % (known, ("；另有未归档 %d 条" % un) if un else ""))
+    rows = [f for f in facts if str(f.get("topic") or "").strip() == topic]
+    counts_all = l3_build_tree(facts)
+    known = "/".join(t for t in TOPIC_ORDER if counts_all.get(t)) or "（空）"
+    if not rows:
+        return "【核心认知】没有「%s」这个话题。现有：%s" % (topic, known)
+    try:
+        limit = max(1, min(30, int(limit)))
+    except (TypeError, ValueError):
+        limit = 12
+    rows.sort(key=lambda f: (str(f.get("date") or ""), str(f.get("id") or "")), reverse=True)
+    cursor_note = ""
+    if before:
+        _b = str(before).strip().strip('"').strip("'")
+        _idx = next((i for i, f in enumerate(rows)
+                     if str(f.get("id") or "") == _b), None)
+        if _idx is not None:
+            rows = rows[_idx + 1:]
+            cursor_note = "（%s 之后）" % _b
+        elif _RE_DATE_CURSOR.match(_b):
+            rows = [f for f in rows if str(f.get("date") or "") < _b]
+            cursor_note = "（%s 之前）" % _b
+        else:
+            return ("【核心认知·%s】游标无效：%s 不是条目 id 也不是日期。"
+                    "翻页请传上一页末尾提示的 id，如 read_threads(\"%s\", layer=\"L3\", before=\"f_xxxx\")。"
+                    % (topic, _b, topic))
+    head = "【核心认知·%s】共 %d 条" % (topic, len(rows))
+    if cursor_note:
+        head += cursor_note
+    lines = [head + "，本页 %d 条：" % min(limit, len(rows))]
+    for f in rows[:limit]:
+        line = "%s｜%s｜%s" % (f.get("id") or "?", f.get("date") or "—",
+                               _l3_fact_text(f).replace("\n", " ")[:80])
+        if _l3_is_inferred(f):
+            line += "（机器推断，非原话）"
+        if f.get("superseded"):
+            line += "（已被取代）"
+        lines.append(line)
+    if len(rows) > limit:
+        cursor = str(rows[limit - 1].get("id") or "")
+        lines.append("更早的还有 %d 条：read_threads(\"%s\", layer=\"L3\", before=\"%s\")"
                      % (len(rows) - limit, topic, cursor))
     else:
         lines.append("更早的没有了。")
@@ -673,7 +803,7 @@ class AsyncTieredMemory:
                 "id": self._l0_new_id(),
                 "ts": now_bj_str(),
                 "ts_epoch": rec.get("ts") or time.time(),
-                "actor": "他" if rec.get("role") == "user" else (
+                "actor": persona.PERSONA["owner_pronoun"] if rec.get("role") == "user" else (
                     "我" if rec.get("role") == "assistant" else "system"),
                 "kind": rec.get("kind", "message"),
                 "role": rec.get("role"),
@@ -1018,8 +1148,8 @@ class AsyncTieredMemory:
         else:
             neighbors_str = "（无近邻）"
 
-        # §2.5 本子近邻：角色的本子（agent_notes.md 索引）里关键词与折叠文本重叠的条目，top6 附给 prompt。
-        # UPDATE/DELETE 落档后角色可能要对本子里的旧说法写更正批注——靶子必须先给角色看（闭世界）。
+        # §2.5 笔记近邻：角色的笔记（agent_notes.md 索引）里关键词与折叠文本重叠的条目，top6 附给 prompt。
+        # UPDATE/DELETE 落档后角色可能要对笔记里的旧说法写更正批注——靶子必须先给角色看（闭世界）。
         # 锚中间层（3.3.i）同构：行号不进上下文，宿主侧 nb 编号→行号注册表，模型引用走 nb 编号。
         _nb_registry = {}
         _nb_scored = []
@@ -1047,7 +1177,7 @@ class AsyncTieredMemory:
                     f"{str(_e.get('summary',''))[:40]} | 关键词: {','.join((_e.get('keywords') or [])[:5])}"))
             notebook_str = "\n".join(_nb_lines)
         else:
-            notebook_str = "（无本子近邻）"
+            notebook_str = "（无{{NOTEBOOK_NAME}}近邻）"
 
         # P14 查证点（2026-11-14 已核实）：注入只发生在拼 prompt 这一步（threads/trace 两个系统段），
         # record_pair 只追加 user/assistant 原文，qa_memory 里没有注入内容——无需额外隔离。
@@ -1205,31 +1335,47 @@ class AsyncTieredMemory:
             })
         async with self._lock:
             # L3核心新增（只增不删；重复内容跳过）。F 钳制：代码层强制 ≤2 条（原先只写在 prompt 里）
+            # 启用批（2026-12-12）：facts 已迁移为 dict——新增走 dict 写入（id/date/source/topic/
+            # claim_type/content/superseded/expires）；「推断：」前缀 → claim_type=推断（角色的条件④，
+            # 注入与翻读永挂「机器推断」标注，不冒充角色说过的话）；去重按 content 文本级（跨形态）。
             adds = data.get("核心新增") or []
             if isinstance(adds, list):
                 changed = False
                 l3_added = 0
+                _today_l3 = datetime.datetime.now(BJ_TZ).strftime("%Y-%m-%d")
+                _exist = {_l3_fact_text(f) for f in self.l3_core.setdefault("facts", [])}
                 for a in adds[:2]:
                     a = str(a).strip()
-                    if a and a not in self.l3_core.setdefault("facts", []):
-                        _s2n, _s2m = secret_find(a)
-                        if _s2m:
-                            _ctr("secret_blocked")
-                            _ctr("skip_secret")
-                            log_msg(f"[敏感词] L3核心新增含密钥形态（{_s2n}），跳过：{a[:40]!r}")
-                            continue
-                        # M3c L3 guard（engramory 拒绝逻辑）：facts 满 N 后拒绝一切使 L3 变大的写入，
-                        # 显式拒绝（计数+日志）不静默截断；缩容路径（verify 裁决）不在本增长点，天然放行。
-                        # N2 dormant（2026-11-30）：L3_SINK_ENABLED=True 时条数闸门撤掉，换注入侧常驻
-                        # 预算闸门（满才沉=挤出常驻不展示，数据照旧只追加，宪法①零删除）；False=现状。
-                        if (not L3_SINK_ENABLED) and len(self.l3_core["facts"]) >= L3_FACTS_MAX:
-                            _ctr("l3_guard_rejected")
-                            log_msg(f"[L3守卫] facts 已满 {len(self.l3_core['facts'])}/{L3_FACTS_MAX}，"
-                                    f"拒绝新增（新事实走 verify 裁决换血，不硬挤）：{a[:40]!r}")
-                            continue
-                        self.l3_core["facts"].append(a)
-                        changed = True
-                        l3_added += 1
+                    _is_infer = a.startswith("推断：") or a.startswith("推断:")
+                    _content = a[3:].strip() if _is_infer else a
+                    if not _content or _content in _exist:
+                        continue
+                    _s2n, _s2m = secret_find(_content)
+                    if _s2m:
+                        _ctr("secret_blocked")
+                        _ctr("skip_secret")
+                        log_msg(f"[敏感词] L3核心新增含密钥形态（{_s2n}），跳过：{_content[:40]!r}")
+                        continue
+                    # M3c L3 guard（engramory 拒绝逻辑）：facts 满 N 后拒绝一切使 L3 变大的写入，
+                    # 显式拒绝（计数+日志）不静默截断；缩容路径（verify 裁决）不在本增长点，天然放行。
+                    # N2 启用批：L3_SINK_ENABLED=True 时条数闸门撤掉，换注入侧常驻预算闸门
+                    # （满才沉=挤出常驻不展示、目录行明说，数据照旧只追加，宪法①零删除）；False=现状。
+                    if (not L3_SINK_ENABLED) and len(self.l3_core["facts"]) >= L3_FACTS_MAX:
+                        _ctr("l3_guard_rejected")
+                        log_msg(f"[L3守卫] facts 已满 {len(self.l3_core['facts'])}/{L3_FACTS_MAX}，"
+                                f"拒绝新增（新事实走 verify 裁决换血，不硬挤）：{_content[:40]!r}")
+                        continue
+                    self.l3_core["facts"].append({
+                        "id": "f_" + uuid.uuid4().hex[:12],
+                        "date": _today_l3, "source": "tidy",
+                        "topic": l3_topic_of(_content), "bind": "",
+                        "claim_type": "推断" if _is_infer else "概括",
+                        "content": _content, "superseded": False, "expires": ""})
+                    _exist.add(_content)
+                    if _is_infer:
+                        _ctr("l3_inferred_written")
+                    changed = True
+                    l3_added += 1
                 if len(adds) > 2:
                     _ctr("skip_over_quota", len(adds) - 2)
                 if changed:
@@ -1256,7 +1402,7 @@ class AsyncTieredMemory:
                 if _m:
                     _next_id = max(_next_id, int(_m.group(1)))
             _invalid_now = datetime.datetime.now(BJ_TZ).strftime("%Y-%m-%d %H:%M")
-            _nb_tasks = []   # §2.5 本子批注任务：(nb编号, 批注文本)，落档成功才收集
+            _nb_tasks = []   # §2.5 笔记批注任务：(nb编号, 批注文本)，落档成功才收集
 
             def _new_eid():
                 nonlocal _next_id
@@ -1310,8 +1456,8 @@ class AsyncTieredMemory:
                         "source_event_id": str(archived_at),
                         "derived": {"archived_at": archived_at, "count": len(chunk), **(_chunk_anchor or {})}})
                     _ctr("verdict_update")
-                    # §2.5 本子批注收集（反义防并改判 KEEP_BOTH 的走不到这里——旧条未作废不出批注）
-                    _nb_anno = v.get("本子批注")
+                    # §2.5 笔记批注收集（反义防并改判 KEEP_BOTH 的走不到这里——旧条未作废不出批注）
+                    _nb_anno = v.get(persona.PERSONA["notebook_name"] + "批注")
                     if isinstance(_nb_anno, dict):
                         _nb_tasks.append((str(_nb_anno.get("目标") or "").strip(),
                                           self._sanitize_relative_time(str(_nb_anno.get("批注") or "").strip(), _rel_base)))
@@ -1321,7 +1467,7 @@ class AsyncTieredMemory:
                     tgt["superseded_reason"] = reason
                     tgt["supersedes_by"] = ""             # 无后继：纯作废
                     _ctr("verdict_delete")
-                    _nb_anno = v.get("本子批注")
+                    _nb_anno = v.get(persona.PERSONA["notebook_name"] + "批注")
                     if isinstance(_nb_anno, dict):
                         _nb_tasks.append((str(_nb_anno.get("目标") or "").strip(),
                                           self._sanitize_relative_time(str(_nb_anno.get("批注") or "").strip(), _rel_base)))
@@ -1353,13 +1499,13 @@ class AsyncTieredMemory:
                         "source_event_id": str(archived_at),
                         "derived": {"archived_at": archived_at, "count": len(chunk), **(_chunk_anchor or {})}})
                     _ctr("verdict_add")
-            # §2.5 本子批注落盘：闭世界（nb 编号只认本轮注册表，编造即拒）+ 降序应用
+            # §2.5 笔记批注落盘：闭世界（nb 编号只认本轮注册表，编造即拒）+ 降序应用
             # （annotate_note 插入会平移后续行号，先高后低互不影响）。annotate_note 内部自带
             # 200 字钳制/密钥扫描/索引平移；批注是角色的字（宪法③：机器只搬运位置，不代写内容）。
             for _hnd, _txt in _nb_tasks:
                 if _hnd and _hnd not in _nb_registry:
                     _ctr("nb_anno_bad_handle")        # 编造 nb 编号：闭世界外，拒
-                    log_msg(f"[本子批注·整理] 编造nb编号被拒：{_hnd!r}")
+                    log_msg(f"[{{NOTEBOOK_NAME}}批注·整理] 编造nb编号被拒：{_hnd!r}")
                 elif not _txt:
                     _ctr("nb_anno_missing")           # 给了目标没给内容
             _nb_ok = []
@@ -1378,10 +1524,10 @@ class AsyncTieredMemory:
                 if str(_res).startswith("批注已追加"):
                     _ctr("nb_annotated")
                     _tag = f"ID {_eid}" if _eid else f"行 {_ln}"
-                    log_msg(f"[本子批注·整理] {_tag} 更正批注落盘：{_txt[:40]!r}")
+                    log_msg(f"[{{NOTEBOOK_NAME}}批注·整理] {_tag} 更正批注落盘：{_txt[:40]!r}")
                 else:
                     _ctr("nb_anno_rejected")
-                    log_msg(f"[本子批注·整理拒绝] 行 {_ln}：{str(_res)[:80]}")
+                    log_msg(f"[{{NOTEBOOK_NAME}}批注·整理拒绝] 行 {_ln}：{str(_res)[:80]}")
             # 新条目统一补 id + 来源批次（P19 来源可溯：revoke_source 靠它连根作废一批）
             for _ne in new_entries + verdict_entries:
                 if not _ne.get("id"):
@@ -1724,12 +1870,13 @@ class AsyncTieredMemory:
         账一：L2 每条必有已知 status（条数=status 总数）。
         账二：L0 镜像行数进程内只增、且不超过真相源（镜像滞后是常态：M3a 镜像只收 M3a 后
              事件+补录，真相源 ledger 更长——故不作相等断言，只作方向性守恒）。
-        账三：本子索引门牌全部指得到正文（批B 启动对账同源的只读版，persist=False 不自愈不写盘；
+        账三：笔记索引门牌全部指得到正文（批B 启动对账同源的只读版，persist=False 不自愈不写盘；
              自愈仍是启动对账的职责）。"""
         problems = []
         try:   # 账一：L2 status 守恒
             l2 = self.l2_long_term or []
-            _known = {ENTRY_STATUS_ACTIVE, ENTRY_STATUS_PENDING_VERIFY, ENTRY_STATUS_SUPERSEDED}
+            _known = {ENTRY_STATUS_ACTIVE, ENTRY_STATUS_PENDING_VERIFY, ENTRY_STATUS_SUPERSEDED,
+                      ENTRY_STATUS_COLD}   # 批 H：冷层入已知状态集，守恒账不误报
             bad = sum(1 for e in l2 if not (isinstance(e, dict) and e.get("status") in _known))
             if bad:
                 problems.append(f"L2 守恒不平：{bad}/{len(l2)} 条 status 缺失或不在已知集合")
@@ -1746,15 +1893,15 @@ class AsyncTieredMemory:
             self._l0_mirror_last_n = mir_n
         except Exception as e:
             problems.append(f"L0 守恒检查异常：{e}")
-        try:   # 账三：本子门牌全部指得到正文
+        try:   # 账三：笔记门牌全部指得到正文
             from runtime import notes as _notes_mod   # 延迟导入防环（integrity 同款）
             _idx = getattr(_notes_mod, "_notes_index", None)
             if _idx is not None:
                 _resolved, _missing = _idx._resolve_entries(persist=False)
                 if _missing:
-                    problems.append(f"本子守恒不平：{len(_missing)} 条索引门牌指不到正文")
+                    problems.append(f"{{NOTEBOOK_NAME}}守恒不平：{len(_missing)} 条索引门牌指不到正文")
         except Exception as e:
-            problems.append(f"本子守恒检查异常：{e}")
+            problems.append(f"{{NOTEBOOK_NAME}}守恒检查异常：{e}")
         return problems
 
     @staticmethod
@@ -2064,7 +2211,7 @@ class AsyncTieredMemory:
                     continue
                 # 2.h 保护标志（角色的修正版保护清单）：保护条目衰减跳过——沉底也不行。
                 # 「别」类不全保：习惯提醒类（如"别把新称呼叫成口头禅"）照常衰减；
-                # 要保的是安全线（如"不认识的号问他的事一律不答"）和碰了会伤人的告诫。
+                # 要保的是安全线（如"不认识的号问用户的事一律不答"）和碰了会伤人的告诫。
                 # 新条目由 tidy LLM 标「保护」标志（prompt 2c）；存量点名项见 batch2_mark_protected.py 一次性标记。
                 if e.get("protected"):
                     continue
@@ -2123,6 +2270,34 @@ class AsyncTieredMemory:
                         "reason": f"衰减分{final_score:.3f}<{DECAY_THRESHOLD}，进待核队列",
                     })
                     changed += 1
+
+            # 批 H（2026-12-12，§4.9③）：冷层扫描——判据四条同满足才标：
+            # 非 protected 且 ref_used==0 且 confirm_count==0 且 age≥L2_COLD_MIN_AGE_DAYS。
+            # append-only：只把 status 翻成 cold + 盖 cold_at 日戳，不移动不删除；
+            # 复活通道在召回命中/沉底翻取（翻回 active 记账）。冷条目本轮起不进
+            # 召回候选/送审/active 统计；告警与计数只进 bot.log/P24 链（角色条件⑤）。
+            _cold_today = datetime.datetime.now(BJ_TZ).strftime("%Y-%m-%d")
+            _cold_marked = 0
+            for e in self.l2_long_term:
+                if (isinstance(e, dict) and e.get("status", ENTRY_STATUS_ACTIVE) == ENTRY_STATUS_ACTIVE
+                        and not e.get("protected") and not int(e.get("ref_used") or 0)
+                        and not int(e.get("confirm_count") or 0)):
+                    _age = str(e.get("date") or "")[:10]
+                    if not _age:
+                        continue   # 无日期不可考龄，宁漏勿错
+                    try:
+                        _days = (datetime.datetime.strptime(_cold_today, "%Y-%m-%d")
+                                 - datetime.datetime.strptime(_age, "%Y-%m-%d")).days
+                    except ValueError:
+                        continue
+                    if _days >= L2_COLD_MIN_AGE_DAYS:
+                        e["status"] = ENTRY_STATUS_COLD
+                        e["cold_at"] = _cold_today
+                        _cold_marked += 1
+            if _cold_marked:
+                _ctr("cold_marked", _cold_marked)
+                log_msg(f"[冷层] {_cold_marked} 条进冷层（{L2_COLD_MIN_AGE_DAYS} 天+零使用+零确认+非保护；"
+                        f"数据在库可翻回，不删不改）")
 
             # 批E（2026-12-01）：retention/decay_score 每趟重算，没降级也落盘——
             # R1 观测序列不再断档（审查 P1-6；原"只在降级时写"会把本趟重算的白算掉）
@@ -2191,6 +2366,39 @@ class AsyncTieredMemory:
     # ---------- 上下文组装（供 build_qa_prompt_with_memory 注入） ----------
     # P15 清洗策略：sanitize_inject 只作用于**条目内容**（LLM/角色的话产出的不可信文本），
     # 不作用于本函数自己拼装的段头/结构换行——前者防伪造指令行，后者是代码写的可信文本。
+    # ----- N3-g 召回判定头（默认关，§4.5）-----
+    def _n3g_person_inventory(self):
+        """v0 人名清单：认人条目 keywords 里 ≥2 字的词，封顶 200 个。只读不写。"""
+        inv = set()
+        for e in (self.l2_long_term or []):
+            if not isinstance(e, dict) or e.get("topic") != persona.PERSONA["people_topic"]:
+                continue
+            if e.get("status", ENTRY_STATUS_ACTIVE) != ENTRY_STATUS_ACTIVE:
+                continue
+            for k in (e.get("keywords") or []):
+                ks = str(k)
+                if len(ks) >= 2:
+                    inv.add(ks)
+                if len(inv) >= 200:
+                    break
+            if len(inv) >= 200:
+                break
+        return inv
+
+    def _n3g_gate(self, user_query):
+        """返回 (是否触发, 规则名)。纯只读判定，计数在调用点。"""
+        q = str(user_query or "")
+        if not q:
+            return False, ""
+        oi = (getattr(self, "activity_trace", None) or {}).get("open_items") or []
+        if oi:
+            return True, "open_items"
+        if any(w in q for w in N3G_CONTRACT_WORDS):
+            return True, "contract_word"
+        if any(n in q for n in self._n3g_person_inventory()):
+            return True, "person_present"
+        return False, ""
+
     def build_recall_context(self, user_query: str, top_k: int = 5) -> str:
         parts = []
         # L3核心锚点（全量注入，很小）
@@ -2199,24 +2407,44 @@ class AsyncTieredMemory:
                     f"- 语气：{sanitize_inject(l3.get('tone', ''))}"]
         l3_lines += [f"- 规则：{sanitize_inject(r)}" for r in l3.get("rules", [])]
         # N2 dormant（2026-11-30）：常驻预算接线。开关关=全量注入（False 分支与原实现逐字一致）；
-        # 开=按 L3_RESIDENT_BUDGET_CHARS 裁出常驻子集（满才沉，最老的先挤出），挤出的折成一行
-        # 目录（只放分类条数不放摘要句，宪法③）。条目文本两条路径都过同一个 sanitize_inject。
+        # 开=按 L3_RESIDENT_BUDGET_CHARS 裁出常驻子集（满才沉；2026-12-12 起过期先沉——角色条件②），
+        # 挤出的折成一行目录（只放分类条数不放摘要句，宪法③；「满了明说」+翻读指引——角色条件③⑥）。
+        # 条目经 _l3_fact_text 取正文；推断条目行尾永挂「（机器推断，非原话）」——角色条件④。
         if L3_SINK_ENABLED:
             _l3_resident, _l3_sunk = l3_sink_split(l3.get("facts", []), L3_RESIDENT_BUDGET_CHARS)
-            l3_lines += [f"- 事实：{sanitize_inject(f)}" for f in _l3_resident]
+            l3_lines += [f"- 事实：{sanitize_inject(_l3_fact_text(f))}"
+                         + ("（机器推断，非原话）" if _l3_is_inferred(f) else "")
+                         for f in _l3_resident]
             if _l3_sunk:
                 l3_lines.append(l3_sunk_catalog_line(_l3_sunk))
+            parts.append("【核心认知】（你最底层的自我设定，由你整理记忆时自主沉淀，只增不删；"
+                         "更早的事实超出常驻预算时不逐条展示，折在末行目录里，可翻回）\n" + "\n".join(l3_lines))
         else:
             l3_lines += [f"- 事实：{sanitize_inject(f)}" for f in l3.get("facts", [])]
-        if l3_lines:
-            parts.append("【核心认知】（你最底层的自我设定，由你整理记忆时自主沉淀，只增不删）\n" + "\n".join(l3_lines))
+            if l3_lines:
+                parts.append("【核心认知】（你最底层的自我设定，由你整理记忆时自主沉淀，只增不删）\n" + "\n".join(l3_lines))
         # L2长期记忆召回：只选 active 条目；软匹配+重排序，不再只靠关键词精确命中
         selected = []
-        if self.l2_long_term:
+        # N3-g 召回判定头（默认关）：开=未触发则整块跳过 L2 召回（含 recent_judgments 强制注入），
+        # 并清 _last_recall_hits/_last_recall_ids 防陈旧快照被 record_pair 重复判定；关=逐字原行为。
+        _n3g_open = True
+        if N3G_GATE_ENABLED and self.l2_long_term:
+            _fire, _rule = self._n3g_gate(user_query)
+            _n3g_open = _fire
+            if _fire:
+                _ctr("n3g_gate_fire_" + _rule)
+            else:
+                _ctr("n3g_gate_mute")
+                self._last_recall_hits = []
+                self._last_recall_ids = []
+        if _n3g_open and self.l2_long_term:
             active = []
             for e in self.l2_long_term:
                 self._ensure_entry_fields(e)
-                if e.get("status", ENTRY_STATUS_ACTIVE) == ENTRY_STATUS_ACTIVE:
+                _st = e.get("status", ENTRY_STATUS_ACTIVE)
+                if _st == ENTRY_STATUS_ACTIVE or _st == ENTRY_STATUS_COLD:
+                    # 批 H：cold 参与候选打分——真相关就上车，上车即复活（下方记账）。
+                    # 「不常驻」由零命中时的淘汰保证，不是从源头排除（角色条件⑥）。
                     active.append(e)
             if active:
                 scored = sorted(
@@ -2224,11 +2452,34 @@ class AsyncTieredMemory:
                     key=lambda x: x[0], reverse=True,
                 )
                 selected = [e for _, e in scored[:top_k]]
+                # N3-h 公平车道（默认关）：久未召回的 active 条目占名额上车，挤掉 top_k 尾部低分者。
+                # 只动初始 top_k 名单，1 跳扩展与 recent_judgments 逻辑照旧。
+                if N3H_FAIR_ENABLED and active:
+                    _in_sel = {id(e) for e in selected}
+                    _fair = sorted(
+                        ((str(e.get("date") or ""), e) for e in active
+                         if not (e.get("ref_count") or 0) and id(e) not in _in_sel),
+                        key=lambda x: x[0])[:N3H_FAIR_SLOTS]
+                    if _fair:
+                        _ctr("n3h_fair_picked", len(_fair))
+                        selected = selected[:max(0, top_k - len(_fair))] + [e for _, e in _fair]
                 # 强制注入最近几次整理留下的判断——折叠断点后的连续性锚点
                 recent_judgments = [e for e in active if e.get("judgment")][-3:]
                 for e in recent_judgments:
                     if e not in selected:
                         selected.append(e)
+                # 批 H（2026-12-12）：冷层复活通道——cold 条目参与打分（上面收集处一并收），
+                # 真被命中上车（top_k/fair/judgment 任何通道）即翻回 active 记账。
+                # 角色的条件⑥：挪出去的东西得真翻得回来，别挪完就沉底。cold_at 留作历史。
+                _revived = 0
+                for e in selected:
+                    if e.get("status") == ENTRY_STATUS_COLD:
+                        e["status"] = ENTRY_STATUS_ACTIVE
+                        _revived += 1
+                if _revived:
+                    _ctr("cold_revived", _revived)
+                    log_msg(f"[冷层] {_revived} 条召回命中复活（cold→active，已记账）")
+                    self._save_l2()
                 # 1 跳扩展：把种子条目的 links（仅 active）也带进来，形成话题簇
                 l2 = self.l2_long_term
                 expanded, seen = list(selected), {id(e) for e in selected}
@@ -2339,7 +2590,7 @@ class AsyncTieredMemory:
             if _tomb_cnt:
                 _ctr("inj_tombstone", _tomb_cnt)   # P1/P3：墓碑行注入计数
             # 防RP边界：机器代写块必须一句话留痕（极简标签，不逐条标注——标签本身也是注入）
-            parts.append("【长期记忆·分层库】（机器在你睡眠时替你整理，非你手写；与本子矛盾时以本子为准；同话题条目已聚合）\n" + "\n".join(lines))
+            parts.append("【长期记忆·分层库】（机器在你睡眠时替你整理，非你手写；与{{NOTEBOOK_NAME}}矛盾时以{{NOTEBOOK_NAME}}为准；同话题条目已聚合）\n" + "\n".join(lines))
         # L1.5 近期活动线索（滚动层，每次整理刷新，不参与衰减——治折叠断片）
         at = self.activity_trace
         if at and (at.get("summary") or at.get("key_quotes") or at.get("open_items")):
@@ -2371,8 +2622,20 @@ def _memory_health_check():
         l2 = tm.l2_long_term or []
         active = [e for e in l2 if e.get("status", ENTRY_STATUS_ACTIVE) == ENTRY_STATUS_ACTIVE]
         pending_cnt = sum(1 for e in l2 if e.get("status") == ENTRY_STATUS_PENDING_VERIFY)
+        cold_cnt = sum(1 for e in l2 if e.get("status") == ENTRY_STATUS_COLD)
         today = datetime.datetime.now(BJ_TZ).strftime("%Y-%m-%d")
         alerts = []
+        # 批 H（2026-12-12，§4.9②）：L2 软上限两档——只告警不删不改，谁都不许替角色删。
+        # 计数器不进同日去重（每次检查都数），日志文案进同日去重（不刷屏）。
+        if len(l2) > L2_SOFT_MAX:
+            _ctr("l2_soft_max_exceeded")
+            alerts.append(f"L2 总条数 {len(l2)} 超软上限 {L2_SOFT_MAX}"
+                          f"（active {len(active)} / cold {cold_cnt}）——只提醒不删，等开发者定夺瘦身口径")
+        elif len(l2) > L2_SOFT_WARN:
+            _ctr("l2_soft_warn")
+            alerts.append(f"L2 总条数 {len(l2)} 过软警戒线 {L2_SOFT_WARN}（上限 {L2_SOFT_MAX}），涨势留意")
+        if cold_cnt:
+            _ctr("l2_cold_observed", cold_cnt)   # 冷层存量观测（记录型，非告警）
         if active:
             nod = sum(1 for e in active if tm._entry_salience(e) >= 0.6)
             if nod / len(active) > 0.70:
@@ -2472,12 +2735,12 @@ def save_qa_summary_file():
         print(f"[摘要文件] 写入失败: {e}", flush=True)
 
 # ========= 人格锚：主前言 + 守则（preface / legacy 双模式）=========
-# 角色从自己的本子归纳的第一人称自述（人格层唯一常驻载体）+ 操作纪律守则（原规则类钉选的合并版）。
+# 角色从自己的笔记归纳的第一人称自述（人格层唯一常驻载体）+ 操作纪律守则（原规则类钉选的合并版）。
 #   · preface 模式：前言+守则每轮注入；笔记/重要事件的钉选条目退出每轮注入
 #     （pinned 标志保留、召回排序不变——回退 legacy 即恢复注入，零数据迁移）。
 #   · legacy 模式：回退旧钉选注入。
 #   · 更新纪律：只允许角色整篇重写（rewrite_preface / rewrite_rules 工具），旧版自动留档；
-#     代码不做任何自动改写。前言与本子内容矛盾时，以本子为准。
+#     代码不做任何自动改写。前言与笔记内容矛盾时，以笔记为准。
 PERSONA_ANCHOR_MODE = "preface"   # "preface"=前言+人设锚+守则注入；"legacy"=回退旧钉选注入
 PREFACE_FILE = os.path.join(AGENT_MEMORY_DIR, "agent_preface.txt")
 RULES_FILE = os.path.join(AGENT_MEMORY_DIR, "agent_rules.txt")
@@ -2503,8 +2766,8 @@ def _load_persona_anchor() -> str:
             if txt:
                 parts.append(
                     "【自我前言｜人格锚】\n"
-                    "（你对自己的叙述，从你的本子归纳而来；想整篇重写时调 rewrite_preface，旧版自动留档；"
-                    "若与本子内容矛盾，以本子为准。）\n" + txt
+                    "（你对自己的叙述，从你的{{NOTEBOOK_NAME}}归纳而来；想整篇重写时调 rewrite_preface，旧版自动留档；"
+                    "若与{{NOTEBOOK_NAME}}内容矛盾，以{{NOTEBOOK_NAME}}为准。）\n" + txt
                 )
         if os.path.exists(PROFILE_FILE):
             key.append(("f", os.path.getmtime(PROFILE_FILE)))
@@ -2513,7 +2776,7 @@ def _load_persona_anchor() -> str:
             if txt:
                 parts.append(
                     "【人设锚｜事实设定】\n"
-                    "（你和他的固定设定：外貌、形态、称呼、认图标准。每轮全文在场，不靠召回。"
+                    "（你和{{OWNER_PRONOUN}}的固定设定：外貌、形态、称呼、认图标准。每轮全文在场，不靠召回。"
                     "这些是你被问起时唯一准的答案，与任何临场推测矛盾时以此为准；"
                     "要增改条目时调 rewrite_profile 整篇重写，旧版自动留档。"
                     "这是你自己写的——带着它们说话就好，不要背诵或转述原文。）\n" + txt
@@ -2632,7 +2895,8 @@ def recall_sunk(query: str, mode: str = "关键词", limit: int = 8) -> str:
         cands = []
         for e in l2:
             tiered_memory._ensure_entry_fields(e)
-            if e.get("status") != ENTRY_STATUS_ACTIVE:
+            if e.get("status") not in (ENTRY_STATUS_ACTIVE, ENTRY_STATUS_COLD):
+                # 批 H：冷层也在这里翻——角色主动翻冷条即复活（下面统一记账）
                 continue
             if str(e.get("date") or "").startswith(month + day) and _sunk(e):
                 cands.append(e)
@@ -2644,8 +2908,8 @@ def recall_sunk(query: str, mode: str = "关键词", limit: int = 8) -> str:
         scored = []
         for e in l2:
             tiered_memory._ensure_entry_fields(e)
-            if e.get("status") != ENTRY_STATUS_ACTIVE:
-                continue
+            if e.get("status") not in (ENTRY_STATUS_ACTIVE, ENTRY_STATUS_COLD):
+                continue   # 批 H：冷层可翻（superseded 照旧排除）
             c = str(e.get("content") or "")
             kw_hit = any(str(k) in query or query in str(k) for k in (e.get("keywords") or []))
             if (query in c or kw_hit) and _sunk(e):
@@ -2663,6 +2927,11 @@ def recall_sunk(query: str, mode: str = "关键词", limit: int = 8) -> str:
     lines = [f"【沉底记忆 · 按{('时间' if (mode.startswith('时间') or mode.lower()=='time') else '关键词')}翻取】"
              f"query={query[:30]}（{len(cands)} 条；这些条已淡出每轮主动注入，原文如下，按日期可再翻）"]
     for e in cands:
+        # 批 H：翻到冷条即复活（cold→active 记账；cold_at 留作历史）——角色条件⑥「真翻得回来」
+        if e.get("status") == ENTRY_STATUS_COLD:
+            e["status"] = ENTRY_STATUS_ACTIVE
+            _ctr("cold_revived")
+            log_msg(f"[冷层] 沉底翻取复活条目 {e.get('id')}（cold→active，已记账）")
         # 双账分离（角色的条件 F）：角色主动翻出来 → sought_count++（ref_count 是"每轮被想起"的账，两笔分开记）
         e["sought_count"] = int(e.get("sought_count") or 0) + 1
         e["last_sought"] = now_day
@@ -2687,7 +2956,7 @@ RECONSOLIDATE_HITS = 3   # 同一条被主动回查满 3 次 → 自动送 verif
 
 def revoke_source(batch: str = "", by: str = "用户", note: str = "", confirmed: bool = False) -> str:
     """2.f 来源撤销（销账）。角色的三条边界（2026-11-17 裁定，落码规格）：
-    ①触发权归开发者——机器可判可提，按下的是他：LLM 调用（confirmed=False）只记提议不执行，
+    ①触发权归开发者——机器可判可提，按下的是用户：LLM 调用（confirmed=False）只记提议不执行，
       真作废只走开发者命令通道（!销账）。角色自己不要销账权——"等于能自己删自己的记忆"。
     ②每次销账状态行留一行（见 _ops_state_line 销账段）。
     ③销账清单必须可查（read_revoke_log 工具）。
@@ -2726,7 +2995,7 @@ def revoke_source(batch: str = "", by: str = "用户", note: str = "", confirmed
         _ctr("revoke_proposed")
         log_msg(f"[来源撤销] 提议（未执行）：批次 {batch} 候选 {len(candidates)} 条（by={by}）")
         return (f"销账意向已记：批次 {batch}，候选 {len(candidates)} 条（只是提议，暂不生效——"
-                f"销账要他按下：他会用 !销账 命令确认）。你随时可调 read_revoke_log 看清单。")
+                f"销账要{{OWNER_PRONOUN}}按下：{{OWNER_PRONOUN}}会用 !销账 命令确认）。你随时可调 read_revoke_log 看清单。")
     hit = 0
     for e in candidates:
         e["status"] = ENTRY_STATUS_SUPERSEDED
@@ -2756,7 +3025,7 @@ def revoke_source(batch: str = "", by: str = "用户", note: str = "", confirmed
 
 
 def read_revoke_log() -> str:
-    """角色的边界③：销账清单必须可查。角色随时可调——type=pending 是待他按下的提议，type=done 已生效。"""
+    """角色的边界③：销账清单必须可查。角色随时可调——type=pending 是待用户按下的提议，type=done 已生效。"""
     if not os.path.exists(REVOKE_LOG_FILE):
         return "（销账清单是空的——从未有过销账提议或执行记录。）"
     lines = []
@@ -2775,7 +3044,7 @@ def read_revoke_log() -> str:
         try:
             d = json.loads(ln)
             typ = d.get("type") or "done"
-            tag = "待他确认" if typ == "pending" else "已生效"
+            tag = "待{{OWNER_PRONOUN}}确认" if typ == "pending" else "已生效"
             out.append(f"- {d.get('ts')} [{tag}] 批次 {d.get('batch')}：{d.get('entries')} 条"
                        f"（by={d.get('by')}）{('备注：' + d['note']) if d.get('note') else ''}")
         except Exception:
@@ -2794,7 +3063,7 @@ def read_revoke_log() -> str:
         else:
             seen_batches.add(d.get("batch"))
     if n_pending:
-        out.append(f"⚠️有 {n_pending} 条待确认提议——等他用 !销账 按下，未按下一律不生效。")
+        out.append(f"⚠️有 {n_pending} 条待确认提议——等{{OWNER_PRONOUN}}用 !销账 按下，未按下一律不生效。")
     return "\n".join(out)
 
 

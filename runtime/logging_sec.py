@@ -16,6 +16,7 @@ import threading
 
 from .config import (BJ_TZ, LOG_FILE, LOG_MAX_BYTES, BLOCKED_LOG_PATH,
                      WHITELIST_QQS, ALLOWED_POST_TYPES, ALLOWED_MESSAGE_TYPES)
+from .persona import render
 
 __all__ = ["log_msg", "log_blocked", "pass_security_gate"]
 
@@ -38,7 +39,7 @@ def log_msg(msg: str):
     """写入日志文件（时间为北京时间）；超过上限自动轮转，避免无限增长"""
     global _LOG_WRITE_COUNT
     ts = datetime.datetime.now(BJ_TZ).strftime("%Y-%m-%d %H:%M:%S")
-    line = f"[{ts}] {_mask_secrets(str(msg))}"
+    line = f"[{ts}] {_mask_secrets(render(str(msg)))}"
     print(line, flush=True)
     try:
         with _LOG_LOCK:

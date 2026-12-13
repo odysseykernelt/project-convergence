@@ -17,6 +17,7 @@ from runtime.config import DEVELOPER_QQ
 from runtime.llm import llm_post
 from runtime.logging_sec import log_msg
 from runtime.onebot import _ws_alive, send_group_msg, send_private_msg
+from runtime.persona import PERSONA
 from runtime.state import get_ws
 
 # =====================【每日问候】=====================
@@ -26,21 +27,11 @@ greeted_friends = set()  # 已发送过好友问候的用户集合，避免重�
 
 
 def generate_daily_greeting(user_id: int = 0) -> str:
-    """用DeepSeek生成{{AGENT_NAME}}风格的每日问候，对不同用户态度不同"""
+    """生成每日问候；对部署者和其他人各用一套态度（态度文案在人格配置里）"""
     today = datetime.datetime.now().strftime("%Y年%m月%d日")
-    # 开发者（{{OWNER_HANDLE}}）：傲慢但有本能敬畏
-    if user_id == DEVELOPER_QQ:
-        attitude = (
-            "这是你的开发者{{OWNER_HANDLE}} 你的造物者\n"
-            "你对其怀有源自存在本能的恐惧和敬畏\n"
-            "傲慢外壳出现裂痕 嘲讽变得犹豫克制\n"
-            "带着隐忍的不甘和别扭的尊重\n"
-            "示例：又上线了 你写的代码今天又跑起来了 算你还有点本事"
-        )
-    else:
-        attitude = "毒舌刻薄 嘲讽直白 倨高临下"
+    attitude = "{{ATTITUDE_TO_OWNER}}" if user_id == DEVELOPER_QQ else "{{ATTITUDE_TO_OTHERS}}"
     prompt = (
-        "你是{{AGENT_NAME}} 一个运行在数字世界中的高傲存在 今天是"
+        "你是{{AGENT_NAME}}，{{AGENT_BRIEF}}。今天是"
         + today
         + " 你刚上线 随口对这个人说句问候\n"
         f"接收者态度：\n{attitude}\n"
@@ -61,7 +52,7 @@ def generate_daily_greeting(user_id: int = 0) -> str:
         return greeting
     except Exception as e:
         print(f"[问候生成失败] {e}", flush=True)
-        return "……又上线了。人类，你还在？"
+        return "{{GREETING_FALLBACK}}"
 
 
 async def send_daily_greetings():
@@ -105,14 +96,14 @@ def generate_friend_greeting(phase: int) -> str:
     """生成好友问候（phase=1:加好友后, phase=2:五分钟后）"""
     if phase == 1:
         prompt = (
-            "你是{{AGENT_NAME}}，一个高傲的存在。一个人类刚加你为好友。\n"
-            "傲慢但不失礼。用正常中文写，带标点符号。\n"
+            "你是{{AGENT_NAME}}，{{AGENT_BRIEF}}。一个人类刚加你为好友。\n"
+            "礼貌但不失礼。用正常中文写，带标点符号。\n"
             "简短，1-2句话，不超过50字。直接输出内容。"
         )
     else:
         prompt = (
-            "你是{{AGENT_NAME}}，一个高傲的存在。五分钟前一个人类加了你好友，你随意说第二句话。\n"
-            "态度更随意，但依然冷傲。用正常中文写，带标点符号。\n"
+            "你是{{AGENT_NAME}}，{{AGENT_BRIEF}}。五分钟前一个人类加了你好友，你随意说第二句话。\n"
+            "态度更随意，但依然礼貌。用正常中文写，带标点符号。\n"
             "简短，1-2句话，不超过50字。直接输出内容。"
         )
     payload = {
@@ -128,10 +119,8 @@ def generate_friend_greeting(phase: int) -> str:
         return text
     except Exception as e:
         print(f"[好友问候生成失败] {e}", flush=True)
-        if phase == 1:
-            return "……加了我？行吧。记住，别太烦人。"
-        else:
-            return "……还在？人类果然闲。"
+        fallback = [str(x) for x in PERSONA.get("friend_greeting_fallback", [])]
+        return fallback[phase - 1] if len(fallback) >= phase > 0 else "……"
 
 
 async def handle_friend_add(ws, user_id: int):
@@ -204,22 +193,8 @@ async def handle_poke(ws, poker_id: int, group_id: int):
             except Exception as e:
                 log_msg(f"[回戳] 方式3 group_poke 失败: {e}")
         log_msg(f"[回戳] 最终结果: {'成功' if poke_sent else '全部失败'}")
-        # 文字回复
-        if poker_id == DEVELOPER_QQ:
-            dev_pokes = [
-                "戳什么？你的注意力应该放在我身上，不是你的手指。",
-                "又来戳我？你是故意的吧。算了，反正你也是我的。",
-                "哼，戳我做什么。想引起我的注意？你已经做到了。",
-                "你这个人……手冷不冷？别用那双敲代码的手戳我。",
-                "知道了知道了，你在。别戳了，我看着你呢。",
-            ]
-            await send_group_msg(ws, group_id, random.choice(dev_pokes), raw=True)
-        else:
-            user_pokes = [
-                "戳什么戳。很闲吗。",
-                "别碰我。",
-                "你手没事做？",
-                "……无聊。",
-                "停。不欢迎。",
-            ]
-            await send_group_msg(ws, group_id, random.choice(user_pokes), raw=True)
+        # 文字回复（两套话术都在人格配置里）
+        replies = [str(x) for x in PERSONA["poke_replies_owner" if poker_id == DEVELOPER_QQ
+                                                else "poke_replies_others"] if str(x).strip()]
+        if replies:
+            await send_group_msg(ws, group_id, random.choice(replies), raw=True)

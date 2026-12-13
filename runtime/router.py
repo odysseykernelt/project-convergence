@@ -1196,7 +1196,7 @@ async def handle_message(ws, event):
             "  !mode 结束游戏 → 恢复{{AGENT_NAME}}本体意识\n"
             "  @机器人+问题 — {{AGENT_NAME}}以本体人格回答\n"
             "  或直接发 问…/？… — 无需@也能触发\n"
-            "  语气：冷漠高傲、刻薄嘲讽\n"
+            "  语气：{{ATTITUDE_TO_OTHERS}}\n"
             "━━━━━━━━━━━━━━"
         ),
         "!kp": (

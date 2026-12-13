@@ -27,7 +27,11 @@ import json
 import threading
 import datetime
 
-LEDGER_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "source_ledger.jsonl")
+try:
+    from runtime.config import DATA_ROOT   # 经 runtime 使用时落在数据根目录
+except ImportError:                        # 当独立脚本运行时落在脚本目录
+    DATA_ROOT = os.path.dirname(os.path.abspath(__file__))
+LEDGER_FILE = os.path.join(DATA_ROOT, "source_ledger.jsonl")
 
 MAX_CONTENT = 600          # content 落盘截断
 MAX_ERROR = 400            # error 落盘截断
