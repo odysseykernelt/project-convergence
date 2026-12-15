@@ -1,16 +1,19 @@
 # project-convergence
 
-给 QQ 机器人做的一套长期记忆系统，让 agent 能长期记住一个人、一件事。
+[English](README_EN.md)
 
-**成熟能跑的部分是 `runtime/` + `coc_pc_napcat.py`**——一个在日常使用的完整 QQ 机器人（NapCat + OneBot + DeepSeek）：事件留档、分层记忆、笔记、召回、定期整理、人格锚，都在这套里。
+给 Agent 做的一套长期记忆系统：让它能长期记住一个人、一件事——说过什么、定了什么规矩、哪些事还没做完。
 
-`core/` 是从它里面抽出来的**独立内核**：不依赖 QQ、不依赖模型、只用 Python 标准库，配 6 篇规范（`spec/`）和 126 个测试用例。想自己搭一个类似的系统，可以直接复用这一层。
+两部分：
+
+- **`runtime/` + `coc_pc_napcat.py`**：成熟能跑的完整 Agent，日常在实际使用。记忆系统加对话链路：事件留档、分层记忆、笔记、召回、定期整理、人格锚，都在这套里。
+- **`core/`**：从上面这套里抽出来的**独立记忆内核**。不绑宿主、不调模型、只用 Python 标准库，配 6 篇规范（`spec/`）和 126 个测试用例。想给自己的 Agent 配一套这样的记忆，可以直接复用这一层。
 
 ## 目录
 
 | 路径 | 是什么 | 状态 |
 |---|---|---|
-| `coc_pc_napcat.py` + `runtime/` | 完整的 QQ 机器人：记忆系统 + 聊天链路 | **成熟，日常在跑** |
+| `coc_pc_napcat.py` + `runtime/` | 完整 Agent：记忆系统 + 对话链路 | **成熟，日常在跑** |
 | `core/` | 记忆内核：事件账（L0）、摘要（L1）、核心槽（L3）、salience、提案/约束账、词块自治 | 可独立复用；产品化接点已备好，尚未接宿主 |
 | `spec/` | 内核规范 6 篇 | 与代码冲突时以规范为准 |
 | `tests/` | 126 个验收用例 | 全绿 |
@@ -24,7 +27,7 @@
 python -m unittest discover -s tests -v
 ```
 
-预期 `Ran 126 tests ... OK`。只依赖标准库，Python 3.8+，不用装任何包（少数接参考运行时的用例缺第三方依赖时自动跳过）。
+预期 `Ran 126 tests ... OK`。只依赖标准库，Python 3.8+，不用装任何包（少数接参考实现的用例缺第三方依赖时自动跳过）。
 
 ## 内核怎么用（core）
 
@@ -39,9 +42,9 @@ print(log.verify())    # None = 哈希链完整，没人改过
 
 规则细节看 [`spec/README.md`](spec/README.md)。
 
-## 部署机器人（runtime）
+## 部署参考实现（runtime）
 
-1. 装好 NapCat（QQ 协议端），配好 WebSocket。
+1. 准备一个消息通道：协议端加 WebSocket，模板见 `.env.example`。
 2. 复制 `.env.example` 为 `.env`，填模型 API key 和通道配置。
 3. `python init_data.py` 建数据目录。
 4. `python coc_pc_napcat.py` 启动。
@@ -52,8 +55,8 @@ print(log.verify())    # None = 哈希链完整，没人改过
 
 - `core` 的 L2（按需检索层）还没做。
 - 不承诺性能、规模、并发、多实例租约。
-- 包名 `core` 是临时占位，正式发布前会改成 `convergence`。
-- 直接跑 `coc_pc_napcat.py` 需要先配 `.env` 和 NapCat，缺了起不来是正常的。
+- 包名 `core` 是临时占位，正式发布前会改名。
+- 直接跑 `coc_pc_napcat.py` 需要先配 `.env` 和消息通道，缺了起不来是正常的。
 
 ## License
 
