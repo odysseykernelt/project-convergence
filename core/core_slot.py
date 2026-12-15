@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """CoreSlot（L3）：容量受限、整篇读写、rewrite-only。见 spec/03-core-slot.md
 
 M0 只实现 rewrite-only；update-in-place 与 commit 留待 M2。

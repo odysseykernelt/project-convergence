@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """
 COC PC 跑团机器人 (NapCat + OneBot11 + DeepSeek)
 链路: QQ <-> NapCat(OneBot-v11) <-> 本Python后端 <-> DeepSeek API
@@ -35,7 +38,7 @@ import datetime
 import time
 import threading
 import source_ledger          # 来源账本：视觉识别/游戏控制等外部接口的成败流水（source_ledger.jsonl）
-from runtime import anchor_evolution  # P25 锚演化账本（角色主导版：机器只算账，角色动手改；裁定五条为规格）
+from runtime import anchor_evolution  # P25 锚演化账本（机器只算账，由使用方确认修改）
 from runtime import persona  # 人格层：身份、称呼、词表；配置的列出/读取/保存/切换接口（前端编辑接点）
 from runtime import ledger_anchor     # 时间锚（2026-11-19）：折叠摘要↔L0原文的时间树，read_ledger_span 按需翻回
 from runtime.llm import llm_post, _backup_ready  # S0：统一模型入口（2026-11-21 拆分）
@@ -165,7 +168,7 @@ pc_memory_keep = 300 # 超过后保留最新300条
 # =====================【方案版本标记】=====================
 # 每次动守卫/记忆机制后更新这里；启动时打进 bot.log 开头，观察效果不再靠猜。
 # 版本行只留当前批描述，全量历史进 changelog.md（v2 批起不再级联拼接，防启动日志撑爆）。
-AGENT_SCHEME_VERSION = "gov-20261212.2 | N2启用批(2026-12-12)：L3只追加+树通电（角色五件全点头，agent_answer_20261212_n2h）——①开关L3_SINK_ENABLED=True：常驻预算9000字裁剪+条数闸门撤掉换预算闸门（满才沉，数据照旧只追加零删除）②facts结构迁移str→dict（tools/migrate_l3_dicts_20261212.py停机窗口执行，存量194条全标「概括」claim_type、source=migrate、日期留空不编造）③过期先沉（角色条件②：expires有值且已过的先挤出，再按最老；带数字/否定词机械不沉永远常驻）④推断不冒充原话（角色条件④：tidy「核心新增」句首「推断：」前缀→claim_type=推断，注入行与翻读行尾永挂「（机器推断，非原话）」，写规矩进MEM_TIDY_PROMPT第3b条；存量全标概括）⑤read_threads加layer=L3（角色条件⑥：翻核心认知全部事实含未常驻展示的，长名短名都收，tools.py schema同步；目录行明说挤出了什么+怎么翻回——角色条件③满了明说）⑥段头话术去「只增不删」改预算话术；PROMPT_VERSION升p3-20261212.1，冒烟n2_enable见tools。批H(2026-12-12)：三件全离线落码——①{{NOTEBOOK_NAME}}正文入完整性链（整文件哈希，两写路径过手即封链续指纹；告警只进bot.log不进注入，正文零改字，角色条件⑤）②L2软上限6000/警戒5400条（只提醒不删不改）③冷层cold（四判据同满足才标：非protected且ref_used==0且confirm==0且龄≥60天；不进候选/送审/active统计但参与打分，召回命中或沉底翻取即复活记账cold_revived——角色条件⑥；守恒账一已纳入cold）。N3-g/h dormant(2026-12-08)：召回判定头+公平车道，待R2读数后启用。批F：守恒断言三账机械对账；批E：审查小项四件；批D：verify输出下标闭世界+相对时间兜底基准，PROMPT_VERSION升p3-20261201.2；批C：P10注入段序重排+P21守卫三连吞句；批N2：L3接线预实现dormant；批B：{{NOTEBOOK_NAME}}索引进verify管线；批A：P6发放侧二分+error-gated verify"
+AGENT_SCHEME_VERSION = "gov-20261212.3 | L3 只追加 + 预算裁剪 + 推断标注 + 冷层"
 # PROMPT_VERSION 已迁 runtime/tiered.py（S12），经顶部 from-import 回接
 
 # F 钳制（MEM_TIDY_MAX_ITEMS/TIDY_FAIL_MAX）已迁 runtime/tiered.py（S12）

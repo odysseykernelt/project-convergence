@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """运行时退化监控（记录型，零 LLM）—— runtime-degeneration-monitoring.md §4.1/§4.2 落码。
 
 定位：P24 家族的运行侧急诊灯。三种退化形态（周期重复/无周期洗牌/短语池重排）在生成文本里

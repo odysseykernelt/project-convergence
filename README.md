@@ -35,8 +35,6 @@
 | `tests/test_ports.py` | 五接点 26 个用例（对应 spec/05） |
 | `tests/test_lexicon.py` | 词块自治 19 个用例（对应 spec/06） |
 | `spec/` | 内核规范（与实现冲突时以规范为准） |
-| `memory-framework-vision.md` | 为什么这样设计 |
-| `memory-framework-prototype-scope.md` | 「什么时候算雏形」的三条硬条件 |
 | `runtime/`、`coc_pc_napcat.py`、`source_ledger.py` | AGENT（第一个租户）的脱敏参考快照，不是内核，不能直接跑：需要 `.env`（模型 API、NapCat/QQ 通道等，见 `.env.example` 模板）、NapCat 运行时与状态数据 |
 
 ## 快速开始
@@ -100,7 +98,7 @@ print(log.read_all()[-1]["kind"])
 ## 已知边界（别当成 bug 报）
 
 - **没有 L2**：按需检索留给下一个里程碑。
-- **不承诺**性能、规模、并发、多实例租约、可视化（见 `memory-framework-prototype-scope.md` §5）。
+- **不承诺**性能、规模、并发、多实例租约、可视化。
 - **还没发布**：包名与导入名 `core` 是临时占位；正式发布前会改成 `convergence`，避免占用这么通用的顶层名。
 - **仓库里的 AGENT 快照是脱敏参考**，缺依赖、缺状态文件，跑不起来是正常的。
 - 多实例隔离靠记录的 `instance` 字段，没有租约或锁。
@@ -111,4 +109,4 @@ print(log.read_all()[-1]["kind"])
 
 ## License
 
-MIT，见 [LICENSE](LICENSE)。
+MPL-2.0，见 [LICENSE](LICENSE)。

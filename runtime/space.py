@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """runtime.space —— 私人空间（窗 / 纸 / 门 / 画）+ 时间胶囊日期卡。
 
 自 coc_pc_napcat.py 机械搬移（S4 批，2026-11-21），函数体逐行一致，仅新增：

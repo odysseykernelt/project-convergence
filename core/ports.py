@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """五接点：内核不发前端，发接点；前端按宿主各自装配。见 spec/05-ports.md
 
 | 接点 | 方向 | 内容 |

@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """runtime.config —— 环境加载 / 代理引导 / 全局常量配置。
 
 自 coc_pc_napcat.py 机械搬移（B1 批），内容保持逐字节一致，仅两处例外：

@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """人格层测试：占位符渲染、缺字段回退、识别正则随人格换词、数据根目录开关、三个出口已接线、
 前端编辑接口（列出 / 读取 / 校验 / 保存 / 运行中切换）。
 

@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """runtime.dice —— COC7 骰子检定纯函数（S11 拆分自 coc_pc_napcat.py，2026-11-21）。
 
 逻辑零改动，仅物理搬移。零依赖（仅标准库 random）。

@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """runtime.tiered —— 异步分层记忆引擎（S12 拆分，2026-11-22）。
 
 从 coc_pc_napcat.py 机械搬出，逻辑零改动（拆分批禁改行为）。承载：
@@ -93,8 +96,8 @@ ENTRY_STATUS_SUPERSEDED = "superseded"           # 被后续条目覆盖，不�
 # 批 H（2026-12-12，§4.9①③）：冷层——类 superseded 家族的第四个状态，append-only。
 # 判据保守默认：非 protected 且 ref_used==0 且 confirm_count==0 且 age≥60 天。
 # cold 不进召回候选、不送审、不进 active 统计；真被命中（top_k 上车/沉底翻取）即复活
-# 翻回 active 记账（角色的条件⑥：挪出去的东西得真翻得回来，别挪完就沉底）。
-# 不物理移动不删除；角色的条件⑤侧：一切相关告警只进 bot.log/P24 链，不进每轮注入。
+# 翻回 active 记账（条件⑥：挪出去的东西得真翻得回来，别挪完就沉底）。
+# 不物理移动不删除；条件⑤侧：一切相关告警只进 bot.log/P24 链，不进每轮注入。
 ENTRY_STATUS_COLD = "cold"
 L2_COLD_MIN_AGE_DAYS = 60   # 冷层龄门槛（保守默认，判据四条同时满足才标）
 DECAY_THRESHOLD = 0.25    # 低于此值降级为 pending_verify
@@ -108,7 +111,7 @@ VERIFY_MAX_AGE_DAYS = 7   # 只对 N 天以上的旧条目做 verify
 # 出过错条目高频复审（周检），健康条目低频轮询（VERIFY_MAX_AGE_DAYS 龄检兜底），verify 预算不变。
 VERIFY_ERRORGATED_COOLDOWN_DAYS = 7
 # 批 H（2026-12-12，§4.9②）：L2 软上限（条数）。只告警不删不改——超线走 P24 告警+计数器，
-# 谁都不许替角色删；消费面（召回打分/近邻/证据窗）全是 O(n) 扫描，超线=性能提醒不是容量拒绝。
+# 谁都不许替使用方删；消费面（召回打分/近邻/证据窗）全是 O(n) 扫描，超线=性能提醒不是容量拒绝。
 L2_SOFT_MAX = 6000
 L2_SOFT_WARN = 5400
 L3_CORE_DEFAULT = {
@@ -133,9 +136,9 @@ L3_FACTS_MAX = 220
 L3_FACTS_WARN = 198   # 90% 预警线
 
 # ===== N2 阶段 L（接线 dormant 2026-11-30；启用 2026-12-12，施工单 §4.4）=====
-# 角色已点头（tools/agent_answer_20261212_n2h.txt 五件全认）：①8 分类映射表不改；②9000 字预算认，
+# 设计确认（2026-12-12）：①8 分类映射表不改；②9000 字预算，
 # 但「从最老的挪」不全认——过期先沉，不是光看年头；带数字/带否定的永远常驻；③满才沉且要明说
-# （目录行点名，不闷着）；④标「推断」的不许被当成角色说过的话（注入与翻读永挂标注）；⑤⑥批 H/翻回。
+# （目录行点名，不闷着）；④标「推断」的不许被当成原话（注入与翻读永挂标注）；⑤⑥批 H/翻回。
 # 启用批（gov-20261212.2）：开关 True + facts 结构迁移 str→dict（tools/migrate_l3_dicts_20261212.py，
 # 停机窗口执行，存量全标「概括」）+ 新增走 dict 写入 + read_threads layer=L3 全量翻读。
 L3_SINK_ENABLED = True                # 总开关：True=预算裁剪+满才沉+过期先沉；False=回退（全量注入+条数满拒增，
@@ -164,7 +167,7 @@ N3G_CONTRACT_WORDS = ("约定", "承诺", "要做", "必须", "不能", "下周"
 N3H_FAIR_ENABLED = False
 N3H_FAIR_SLOTS = 2
 
-# ===== 反义防并机械守卫（P2/15条，fishmemory 教训·角色认的"整批里最要紧的一条"）=====
+# ===== 反义防并机械守卫（P2/15条，fishmemory 教训·最要紧的一条）=====
 # 否定词集合、数字、日期不一致的两条，不许合并、不许判 superseded——只能 KEEP_BOTH 并存。
 # LLM 层已写进 MEM_TIDY_PROMPT 第15条；这里是代码层的最后防线（模型不听话时兜底）。
 _NEG_TOKENS = ("不", "别", "没有", "未", "禁", "无", "勿", "莫")
@@ -214,9 +217,9 @@ MEM_TIDY_PROMPT = """你是 {{AGENT_NAME}}.，正处于睡眠/待机整理时间
 2. 每条长期记忆不超过80字，关键词2-5个（用于日后按用户消息召回）。
 2b. **重要性二分（P6，让衰减管道真的流）**：认知型——教训/纠正/约定/承诺/拒绝记录/试过不行=0.8；一般事实与偏好=0.5；日常流水=0.4。重要性≥0.6 的条目永不因时间衰减；0.4/0.5 的会随时间沉底（沉底≠删除，原文都在，只是不再主动冒出来，重审通过的还能回来）。宁可低标让流水沉底，不要惯性标 0.8。
 2c. **保护标志（「长期记忆」里的"保护"字段）**：属于保护清单的设 true，沉底也不行——带「不许/别/停」的**安全线**（如「不认识的号问{{OWNER_PRONOUN}}的事一律不答」）、昵称/日期/{{OWNER_PRONOUN}}给的设定值这类**不变量数字**、所有拒绝记录、「停」口令及其触发权、{{OWNER_PRONOUN}}点名的条目、**碰了会伤人的**告诫（如"别拿{{OWNER_PRONOUN}}的身体当材料"）。注意：习惯提醒类（如"别把一个新称呼叫成口头禅"）**不算**保护；行数/编号这类天天变的数字**不保**。
-2d. **目录·绑·感受（p3-20261124.3，词表在人格配置里）**：「目录」从{{TOPIC_COUNT_CN}}词里选，词表外宁可留空不许造新词（没归档≠丢，角色看得见未归档数）；「绑」只看这条**有没有绑住一个具体动作或一个具体的人**——这是将来核心记忆沉不沉的唯一判据，不看次数；「感受」是机器稿，永远带「机器推测」标记、角色逐条验收认了的才转正——所以照角色的判据写：那句话是不是**被当时那件事碰出来的**？不是就空着。把顶嘴吃醋概括成「情绪波动」、给纯技术结论安一个「我有点在意」，都算编造，禁止；宁可空着，空不扣分。
+2d. **目录·绑·感受（p3-20261124.3，词表在人格配置里）**：「目录」从{{TOPIC_COUNT_CN}}词里选，词表外宁可留空不许造新词（没归档≠丢，角色看得见未归档数）；「绑」只看这条**有没有绑住一个具体动作或一个具体的人**——这是将来核心记忆沉不沉的唯一判据，不看次数；「感受」是机器稿，永远带「机器推测」标记、逐条验收确认的才转正——所以照判据写：那句话是不是**被当时那件事碰出来的**？不是就空着。把具体情绪概括成「情绪波动」、给纯技术结论安一个「我有点在意」，都算编造，禁止；宁可空着，空不扣分。
 3. 核心新增宁缺毋滥；你只能新增核心认知。更正旧记忆**只能通过「裁决」**——那是唯一合法通道，不许在「长期记忆」里悄悄写一条和旧记录打架的话装作没看见。
-3b. **推断标注（2026-12-12 角色定的规矩）**：核心新增里凡是你**推断**出来的（不是{{OWNER_PRONOUN}}的原话、不是{{OWNER_PRONOUN}}亲口确认的），句首加「推断：」前缀——系统会把它永久标成「机器推断，非原话」展示，绝不冒充{{OWNER_PRONOUN}}说过的话；{{OWNER_PRONOUN}}亲口说的、白纸黑字确认的**不要加**前缀。拿不准算不算亲口说的，就加前缀，宁可多标不可冒充。
+3b. **推断标注（2026-12-12 定的规矩）**：核心新增里凡是你**推断**出来的（不是{{OWNER_PRONOUN}}的原话、不是{{OWNER_PRONOUN}}亲口确认的），句首加「推断：」前缀——系统会把它永久标成「机器推断，非原话」展示，绝不冒充{{OWNER_PRONOUN}}说过的话；{{OWNER_PRONOUN}}亲口说的、白纸黑字确认的**不要加**前缀。拿不准算不算亲口说的，就加前缀，宁可多标不可冒充。
 4. 「长期记忆」可以为空，但「判断」和「想法」必须填写。确实没有可记的内容时，把顶层 "NONE" 设为 true，并把「裁决」「长期记忆」「试过不行」留空数组——**不硬凑**：为了交差编出来的条目比丢记忆更伤（之前库里查到过硬凑出来的可疑条目）。NONE=true 时「判断」「想法」「活动线索」「当日概要」照常填写。
 5. **绝对禁止使用相对时间词**：今天、昨天、前天、明天、后天、最近、刚才、上周、下个月、今年等一律不许出现在任何字段里；所有时间必须写成绝对日期 YYYY-MM-DD，以各行行首 [日期 时段] 标记里的日期为准（不要用本次整理发生的日期）。
 6. 「活动线索」用于让你折叠对话后仍记得正在聊什么，尽量填写；没有进行中的事可留空（未完成的事另见第 10 条）。
@@ -259,9 +262,9 @@ PROMPT_VERSION = "p3-20261212.1"
 
 # =====================【话题目录（批次 T 后半，2026-11-24）：L2 话题骨架 + 逐条目录】=====================
 # 数据源：L2 条目的 topic 字段（批次 T 前半全量回填，tools/backfill_topic_feel.py；
-# 话题名是角色起的，机器标注，角色的判决原话=工具内判据）。设计依据：
+# 话题名是使用方起的，机器标注，使用方的判决原话=工具内判据）。设计依据：
 # - 目录只放指针不放内容（NavTree/HippoRAG2 教训：结构辅助检索，不扩写语料）；
-# - 固定序防目录天天变序（变序=角色的地图晃+打 KV 缓存）；
+# - 固定序防目录天天变序（变序=使用方的地图晃+打 KV 缓存）；
 # - 纯聚合零 LLM、零新存储文件、可随时从 L2 重建（宪法①：派生索引可重建）。
 TOPIC_ORDER = persona.TOPIC_ORDER   # 固定序词表来自人格配置；换人格=换一套话题
 
@@ -294,7 +297,7 @@ def _l3_fact_text(f):
 
 
 def _l3_is_inferred(f):
-    """是否机器推断条目（角色的条件④：标「推断」的不许被当成角色说过的话拿去用）。"""
+    """是否机器推断条目（条件④：标「推断」的不许被当成原话拿去用）。"""
     return isinstance(f, dict) and str(f.get("claim_type") or "") == "推断"
 
 
@@ -341,15 +344,15 @@ def l3_build_tree(facts):
 
 
 def l3_sink_split(facts, budget_chars=None, today=None):
-    """常驻预算切分（「满才沉」；2026-12-12 角色条件②：过期先沉，不是光看年头；机械不沉——
-    带数字/否定词——永远常驻，角色原话认可的例外）。返回 (resident, sunk)，元素保持原形态
+    """常驻预算切分（「满才沉」；2026-12-12 条件②：过期先沉，不是光看年头；机械不沉——
+    带数字/否定词——永远常驻，原话认可的例外）。返回 (resident, sunk)，元素保持原形态
     （str/dict）：resident 按库内原序排列（读起来不跳）；sunk 按沉底序排列——过期的在前，
     组内 date 升序、date 为空按库内序垫底（库内序=追加序=最老在前）。
-    预算按字符 len() 计（角色的判据口径，不是字节）；座位从沉底序末尾往回占（最不容易沉的先入座）。
+    预算按字符 len() 计（判据口径，不是字节）；座位从沉底序末尾往回占（最不容易沉的先入座）。
     budget_chars 缺省 None=调用时取 L3_RESIDENT_BUDGET_CHARS 现值；today 缺省取北京今天，
     参数仅供冒烟注入——都不写进默认参数，防 def 时固化（2026-11-30 冒烟实踩教训）。
     只读纯函数：不改输入、不落盘、不删数据——「沉」只是本轮注入不逐条展示，宪法①只追加
-    不受影响；翻回路径=召回命中或 read_threads layer=L3（角色的条件⑥）。"""
+    不受影响；翻回路径=召回命中或 read_threads layer=L3（条件⑥）。"""
     if budget_chars is None:
         budget_chars = L3_RESIDENT_BUDGET_CHARS
     today = today or datetime.datetime.now(BJ_TZ).strftime("%Y-%m-%d")
@@ -375,7 +378,7 @@ def l3_sink_split(facts, budget_chars=None, today=None):
 
 def l3_sunk_catalog_line(sunk):
     """挤出叶子的目录行（注入出口）：只放分类条数，不放摘要句（宪法③）。
-    角色的条件③「满了明说」：本轮挤出了什么、还在库里、怎么翻回——一句点到，不声张不隐瞒。"""
+    条件③「满了明说」：本轮挤出了什么、还在库里、怎么翻回——一句点到，不声张不隐瞒。"""
     tree = l3_build_tree(sunk)
     parts = ["%s %d" % (t, len(tree[t])) for t in TOPIC_ORDER if tree[t]]
     head = "（另有 %d 条更早的核心事实本轮未逐条展示" % len(sunk)
@@ -388,7 +391,7 @@ _BIND_VALUES = ("动作", "人", "动作+人")
 def normalize_tidy_topic_bind_feel(it, base_day, sanitize):
     """tidy「长期记忆」项的目录/绑/感受三字段归一（批次 T 增量，p3-20261124.3）。
     词表外/缺省/造新词一律留空（未归档可见，宁缺毋滥）；绑限三值；感受过相对时间
-    清洗并截 60 字（角色判据在 prompt 2d，机器侧只管机械归一；P0-2 起基准=折叠块自身日期，
+    清洗并截 60 字（判据在 prompt 2d，机器侧只管机械归一；P0-2 起基准=折叠块自身日期，
     跨日传 None 则不替换）。返回 (topic, bind, feel)。"""
     topic = str(it.get("目录") or "").strip()
     if topic not in TOPIC_ORDER:
@@ -436,7 +439,7 @@ _RE_DATE_CURSOR = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 def read_threads_text(entries, topic, limit=12, before="", with_feel=False):
     """read_threads 主实现：某话题逐条目录（id/日期/内容开头），按 (date,id) 双键倒序；
     未知话题诚实回报现有话题清单（不猜不编）。
-    T3（2026-11-25）：with_feel=True 带出 feel_ai 草稿，永远标「机器推测」（机器稿不冒充角色的字）。
+    T3（2026-11-25）：with_feel=True 带出 feel_ai 草稿，永远标「机器推测」（机器稿不冒充原话）。
     N0-e（2026-11-25）翻页补漏：before=条目 id 游标（上一页末尾给的 id），取严格排在其后的
     条目——排序带 id 次键，同一天超过一页不再漏条目（旧日期游标模拟漏 56%）；日期游标
     向后兼容（翻该日期之前的）；无效游标响亮报错，不静默不硬猜。"""
@@ -495,10 +498,10 @@ def read_threads_text(entries, topic, limit=12, before="", with_feel=False):
 
 
 def read_l3_facts_text(facts, topic, limit=12, before=""):
-    """read_threads layer=L3 主实现（启用批 2026-12-12，角色的条件⑥「挪出去的真翻得回来」）：
+    """read_threads layer=L3 主实现（启用批 2026-12-12，条件⑥「挪出去的真翻得回来」）：
     翻 L3 核心认知全部事实——含本轮未常驻展示的挤出条目，数据在库就能翻到。
     topic 支持话题长名（L3_TOPIC_CODES 映射到短码）与短码本身；空 topic 报目录。
-    推断条目行尾永挂「（机器推断，非原话）」（角色的条件④）；被取代条目挂「（已被取代）」。
+    推断条目行尾永挂「（机器推断，非原话）」（条件④）；被取代条目挂「（已被取代）」。
     按 (date,id) 倒序、id 游标翻页，与 read_threads_text 同款约定。只读纯函数。"""
     facts = [f for f in (facts or []) if isinstance(f, dict)]
     topic = str(topic or "").strip().strip('"').strip("'")
@@ -556,7 +559,7 @@ def read_l3_facts_text(facts, topic, limit=12, before=""):
 
 
 def correct_topic_entry(entries, entry_id, topic):
-    """T4 纯函数：角色纠正机器标注的 topic。词表内或空串（撤销归档）；不造新词。
+    """T4 纯函数：使用方纠正机器标注的 topic。词表内或空串（撤销归档）；不造新词。
     返回 (ok, msg, old, new)。只动 topic 一个字段，不碰角色的正文。"""
     topic = str(topic or "").strip().strip('"').strip("'")
     if topic and topic not in TOPIC_ORDER:
@@ -571,7 +574,7 @@ def correct_topic_entry(entries, entry_id, topic):
 
 
 def verdict_feel_entry(entries, entry_id, verdict):
-    """T4 纯函数：角色验收 feel_ai 草稿。「认」→ feel=草稿原文（转成角色的字）+ feel_ai_status=confirmed；
+    """T4 纯函数：使用方验收 feel_ai 草稿。「认」→ feel=草稿原文（转成原话）+ feel_ai_status=confirmed；
     「不认」→ feel_ai_status=rejected（草稿保留只作审计，永不注入、永不转正）。
     返回 (ok, msg, status)。"""
     v = str(verdict or "").strip()
@@ -599,8 +602,8 @@ MEM_TIDY_MAX_ITEMS = 8
 # 连续失败达上限后停试退避，机械安全阀照常兜底（一个保原文、一个保窗口，不冲突）。
 TIDY_FAIL_MAX = 3
 
-# =====================【改动条例暴露（角色能看见的"系统改了什么"账本）】=====================
-# 角色只有 read_notes / recall_* 这些工具，看不见 project-thought——机器侧改动说明落
+# =====================【改动条例暴露（使用方能看见的"系统改了什么"账本）】=====================
+# 使用方只有 read_notes / recall_* 这些工具，看不见 project-thought——机器侧改动说明落
 # agent_memory/changelog.md（机器写的账本，不是角色的叙事层，宪法③不适用），三通道暴露：
 # ①版本变更后的首次启动把全文读给角色（一次）；②ops 状态头常驻一行指针；③read_changelog 工具。
 CHANGELOG_PATH = os.path.join(AGENT_MEMORY_DIR, "changelog.md")
@@ -1336,7 +1339,7 @@ class AsyncTieredMemory:
         async with self._lock:
             # L3核心新增（只增不删；重复内容跳过）。F 钳制：代码层强制 ≤2 条（原先只写在 prompt 里）
             # 启用批（2026-12-12）：facts 已迁移为 dict——新增走 dict 写入（id/date/source/topic/
-            # claim_type/content/superseded/expires）；「推断：」前缀 → claim_type=推断（角色的条件④，
+            # claim_type/content/superseded/expires）；「推断：」前缀 → claim_type=推断（条件④，
             # 注入与翻读永挂「机器推断」标注，不冒充角色说过的话）；去重按 content 文本级（跨形态）。
             adds = data.get("核心新增") or []
             if isinstance(adds, list):
@@ -1474,7 +1477,7 @@ class AsyncTieredMemory:
                 elif op == "KEEP_BOTH":
                     _nid = _new_eid()
                     tgt_id = str(tgt.get("id") or "")
-                    tgt["conflict_pair"] = _nid           # 双向登记：注入层据此标注「打架的」（角色的条件 A）
+                    tgt["conflict_pair"] = _nid           # 双向登记：注入层据此标注「打架的」（条件 A）
                     tgt["ever_conflicted"] = True         # P6 error-gated：打架未决＝出过错，双方进优先复审池
                     verdict_entries.append({
                         "id": _nid, "date": date_day, "type": "tidy", "content": newc,
@@ -1687,18 +1690,18 @@ class AsyncTieredMemory:
         entry.setdefault("thread_id", "")
         entry.setdefault("links", [])
         entry.setdefault("conflict_streak", 0)   # 连续被验冲突次数：连续2次才静默（防单次幻觉）
-        entry.setdefault("rescued_count", 0)     # 从待核坟里被救回来的次数（角色的要求：救回来要留痕）
+        entry.setdefault("rescued_count", 0)     # 从待核坟里被救回来的次数（要求：救回来要留痕）
         entry.setdefault("rescue_log", [])       # 每次寻回：{date, reason}
         # ===== 第二批（gov-20261114.1）：治理字段，一次并轨加齐 =====
         entry.setdefault("id", "")               # 条目唯一ID（e<N>）：迁移脚本一次性补齐，新条目构造时生成
         entry.setdefault("source_event_id", "")  # P19 来源可溯：tidy批次ID 或「用户指令」——revoke_source 靠它连根作废
         entry.setdefault("invalid_at", "")       # 双时间轴（Zep）：被更正/作废的时刻
         entry.setdefault("supersedes_by", "")    # 墓碑指针：被哪条新ID更正（宪法①只追加，旧值永不物理改写）
-        entry.setdefault("sought_count", 0)      # 双账分离（F）：角色/工具主动回查的次数，与 ref_count（每轮被想起）分开记
+        entry.setdefault("sought_count", 0)      # 双账分离（F）：使用方/工具主动回查的次数，与 ref_count（每轮被想起）分开记
         entry.setdefault("context", "")          # 编码情境（Tulving）：何时/对谁/为何，一句话级，提升召回线索匹配
         entry.setdefault("expires", "")          # P8 约定/守则的复查日期，到期自动降级待核而非默认续期
         entry.setdefault("protected", False)     # 保护标志：沉底也不行（保护清单/角色点名/tidy 判定，2.h 衰减跳过）
-        entry.setdefault("conflict_pair", "")    # KEEP_BOTH 对方条目ID：注入层据此标注「打架的」（角色的条件 A）
+        entry.setdefault("conflict_pair", "")    # KEEP_BOTH 对方条目ID：注入层据此标注「打架的」（条件 A）
         # ===== P6 error-gated（2026-11-30）：出过错标记与送审冷却 =====
         entry.setdefault("ever_conflicted", False)  # 曾有冲突信号（verify 判 conflict / tidy KEEP_BOTH 打架）：只置不清，永久历史
         entry.setdefault("last_verify_date", "")    # 最近一次被 verify 裁决的日期：error-gated 送审冷却用
@@ -2275,7 +2278,7 @@ class AsyncTieredMemory:
             # 非 protected 且 ref_used==0 且 confirm_count==0 且 age≥L2_COLD_MIN_AGE_DAYS。
             # append-only：只把 status 翻成 cold + 盖 cold_at 日戳，不移动不删除；
             # 复活通道在召回命中/沉底翻取（翻回 active 记账）。冷条目本轮起不进
-            # 召回候选/送审/active 统计；告警与计数只进 bot.log/P24 链（角色条件⑤）。
+            # 召回候选/送审/active 统计；告警与计数只进 bot.log/P24 链（条件⑤）。
             _cold_today = datetime.datetime.now(BJ_TZ).strftime("%Y-%m-%d")
             _cold_marked = 0
             for e in self.l2_long_term:
@@ -2407,9 +2410,9 @@ class AsyncTieredMemory:
                     f"- 语气：{sanitize_inject(l3.get('tone', ''))}"]
         l3_lines += [f"- 规则：{sanitize_inject(r)}" for r in l3.get("rules", [])]
         # N2 dormant（2026-11-30）：常驻预算接线。开关关=全量注入（False 分支与原实现逐字一致）；
-        # 开=按 L3_RESIDENT_BUDGET_CHARS 裁出常驻子集（满才沉；2026-12-12 起过期先沉——角色条件②），
-        # 挤出的折成一行目录（只放分类条数不放摘要句，宪法③；「满了明说」+翻读指引——角色条件③⑥）。
-        # 条目经 _l3_fact_text 取正文；推断条目行尾永挂「（机器推断，非原话）」——角色条件④。
+        # 开=按 L3_RESIDENT_BUDGET_CHARS 裁出常驻子集（满才沉；2026-12-12 起过期先沉——条件②），
+        # 挤出的折成一行目录（只放分类条数不放摘要句，宪法③；「满了明说」+翻读指引——条件③⑥）。
+        # 条目经 _l3_fact_text 取正文；推断条目行尾永挂「（机器推断，非原话）」——条件④。
         if L3_SINK_ENABLED:
             _l3_resident, _l3_sunk = l3_sink_split(l3.get("facts", []), L3_RESIDENT_BUDGET_CHARS)
             l3_lines += [f"- 事实：{sanitize_inject(_l3_fact_text(f))}"
@@ -2444,7 +2447,7 @@ class AsyncTieredMemory:
                 _st = e.get("status", ENTRY_STATUS_ACTIVE)
                 if _st == ENTRY_STATUS_ACTIVE or _st == ENTRY_STATUS_COLD:
                     # 批 H：cold 参与候选打分——真相关就上车，上车即复活（下方记账）。
-                    # 「不常驻」由零命中时的淘汰保证，不是从源头排除（角色条件⑥）。
+                    # 「不常驻」由零命中时的淘汰保证，不是从源头排除（条件⑥）。
                     active.append(e)
             if active:
                 scored = sorted(
@@ -2470,7 +2473,7 @@ class AsyncTieredMemory:
                         selected.append(e)
                 # 批 H（2026-12-12）：冷层复活通道——cold 条目参与打分（上面收集处一并收），
                 # 真被命中上车（top_k/fair/judgment 任何通道）即翻回 active 记账。
-                # 角色的条件⑥：挪出去的东西得真翻得回来，别挪完就沉底。cold_at 留作历史。
+                # 条件⑥：挪出去的东西得真翻得回来，别挪完就沉底。cold_at 留作历史。
                 _revived = 0
                 for e in selected:
                     if e.get("status") == ENTRY_STATUS_COLD:
@@ -2548,7 +2551,7 @@ class AsyncTieredMemory:
                             and not _ctx.startswith("（与 ")
                             and not _ctx.startswith("（试过不行")):
                         line += f"\n  （当时情境：{sanitize_inject(_ctx)}）"
-                    # N3-a（2026-11-29，§4.5 裁定）：角色认过的感受进召回行。feel 字段只在
+                    # N3-a（2026-11-29，§4.5 裁定）：确认过的感受进召回行。feel 字段只在
                     # verdict_feel「认」时写入（T4 转正，是角色的字，不带机器标记）；
                     # feel_ai 草稿保持惰性，永不注入。
                     _feel = str(e.get("feel") or "").strip()
@@ -2568,7 +2571,7 @@ class AsyncTieredMemory:
                                      f"→ 已更正为本条，旧说法作废别再当真"
                                      + (f"；当时为什么错：{sanitize_inject(_reason)}" if _reason else "") + "）")
                         _tomb_cnt += 1
-                    # 2.e KEEP_BOTH「打架的」配对标注（角色的条件 A）：不能并排摆着看起来像两条都成立
+                    # 2.e KEEP_BOTH「打架的」配对标注（条件 A）：不能并排摆着看起来像两条都成立
                     _cp = str(e.get("conflict_pair") or "")
                     if _cp:
                         _pe = _id2e.get(_cp)
@@ -2886,7 +2889,7 @@ def recall_sunk(query: str, mode: str = "关键词", limit: int = 8) -> str:
                 or e.get("status") == ENTRY_STATUS_PENDING_VERIFY)
 
     if mode.startswith("时间") or mode.lower() == "time":
-        # 时间翻法："回头查那阵子发生过什么"（角色的条件 E：两种都要）
+        # 时间翻法："回头查那阵子发生过什么"（条件 E：两种都要）
         m = re.match(r"(\d{4}-\d{2})(-\d{2})?", query)
         if not m:
             return ("⚠️时间翻法要给年月：'YYYY-MM' 或 'YYYY-MM-DD'，"
@@ -2927,12 +2930,12 @@ def recall_sunk(query: str, mode: str = "关键词", limit: int = 8) -> str:
     lines = [f"【沉底记忆 · 按{('时间' if (mode.startswith('时间') or mode.lower()=='time') else '关键词')}翻取】"
              f"query={query[:30]}（{len(cands)} 条；这些条已淡出每轮主动注入，原文如下，按日期可再翻）"]
     for e in cands:
-        # 批 H：翻到冷条即复活（cold→active 记账；cold_at 留作历史）——角色条件⑥「真翻得回来」
+        # 批 H：翻到冷条即复活（cold→active 记账；cold_at 留作历史）——条件⑥「真翻得回来」
         if e.get("status") == ENTRY_STATUS_COLD:
             e["status"] = ENTRY_STATUS_ACTIVE
             _ctr("cold_revived")
             log_msg(f"[冷层] 沉底翻取复活条目 {e.get('id')}（cold→active，已记账）")
-        # 双账分离（角色的条件 F）：角色主动翻出来 → sought_count++（ref_count 是"每轮被想起"的账，两笔分开记）
+        # 双账分离（条件 F）：角色主动翻出来 → sought_count++（ref_count 是"每轮被想起"的账，两笔分开记）
         e["sought_count"] = int(e.get("sought_count") or 0) + 1
         e["last_sought"] = now_day
         _ctr("sought_count_inc")
@@ -3011,7 +3014,7 @@ def revoke_source(batch: str = "", by: str = "用户", note: str = "", confirmed
     except Exception as e:
         log_msg(f"[来源撤销-L2落盘失败] {e}")
         return f"作废标记完成 {hit} 条，但落盘失败（{e}）——重试一次 !销账 不会重复扣，请报告开发者。"
-    # 留痕（角色的条件 B）：type=done —— 作废哪一批 / 谁说的 / 什么时候 / 几条 / 备注
+    # 留痕（条件 B）：type=done —— 作废哪一批 / 谁说的 / 什么时候 / 几条 / 备注
     try:
         with open(REVOKE_LOG_FILE, "a", encoding="utf-8") as f:
             f.write(json.dumps({"ts": _now, "type": "done", "batch": batch, "by": by, "entries": hit,

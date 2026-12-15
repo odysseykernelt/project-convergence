@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """runtime.state —— coc 与拆出模块共享的全局可变状态统一出口（S7 建立，2026-11-21）。
 
 背景（coc-split-plan.md 原则2）：全局可变状态是最大耦合源。拆出模块不直接

@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """提案账（ProposalStore）：提议与执行分离。见 spec/05-ports.md §4
 
 骨架沿用裁决五算子的纪律：LLM 只出提案，机械校验把门，执行必须另走一步

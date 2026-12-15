@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """人格层（可开关）
 ====================
 凡是“这个 Agent 是谁、用户是谁、用哪套说法”的内容都不写死在代码里，而是放在一个人格目录：

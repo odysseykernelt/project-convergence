@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """runtime.bili_host —— B站功能（bili 包）宿主注入桥（S13 前置拆分，2026-11-22）。
 
 从 coc_pc_napcat.py 机械搬出，逻辑零改动（拆分批禁改行为）。

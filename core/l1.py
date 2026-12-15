@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """L1 摘要层：条目校验、合并、注入取舍、压缩触发。见 spec/02-l1-summary.md"""
 import datetime
 import json

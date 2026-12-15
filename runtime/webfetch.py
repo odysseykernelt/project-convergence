@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """runtime.webfetch —— 网页内容安全层 + 联网搜索/抓取（S3 批，自 coc_pc_napcat.py 机械搬移）。
 
 - _strip_html / _sanitize_web_text：HTML 清洗 → 注入正则拦截 → 来源强制 → 边界符包裹

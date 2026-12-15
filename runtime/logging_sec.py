@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """runtime.logging_sec —— 日志写入 + 安全闸门（B2 批，自 coc_pc_napcat.py 机械搬移）。
 
 - log_msg：写 bot.log（北京时间戳，超 5MB 自动轮转为 bot.log.1）

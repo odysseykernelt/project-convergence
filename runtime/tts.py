@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """runtime.tts —— TTS 纯合成（S2 批，自 coc_pc_napcat.py 机械搬移）。
 
 - split_voice_text：AI 回复拆段（"话语"转语音，#动作#/【心里话】/(局外) 发文字）

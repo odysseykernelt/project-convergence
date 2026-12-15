@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """runtime.notes —— {{AGENT_NAME}} 私人笔记 agent_notes.md / 重要事件 / 索引驱动阅读 / 笔记批注（S8 拆分自 coc_pc_napcat.py，2026-11-21）。逻辑零改动，仅物理搬移。
 
 - 常量区：NOTES_FILE / TXT_FULL_READ_MAX_CHARS / NOTES_COMPRESS_THRESHOLD / NOTES_CATALOG_MODE /
@@ -1531,10 +1534,10 @@ def append_importante(text: str, summary: str = "", keywords=None,
 
 
 # =====================【2.j 笔记批注 annotate_note】=====================
-# 角色改口的事实：批注追加在**对应条目后面**，不集中到文末（角色的条件 I-1：
+# 角色改口的事实：批注追加在**对应条目后面**，不集中到文末（条件 I-1：
 # "文末集中等于又造一个索引，跟笔记对不上时以谁为准又得吵一遍"）。
 # 宪法③：正文一字不动；批注也是追加行，归角色、不进衰减管线；
-# 批注必须写清当时为什么错、后来怎么发现的——只写「已更正」等于把错误封起来（角色的条件 I-2）。
+# 批注必须写清当时为什么错、后来怎么发现的——只写「已更正」等于把错误封起来（条件 I-2）。
 NOTE_ANNOTATE_MAX_CHARS = 200
 
 

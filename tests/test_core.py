@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """内核机制验收：逐条对应 spec/ 里的 AC 编号。
 
 运行：python -m unittest discover -s tests -v   （工作目录为项目根）

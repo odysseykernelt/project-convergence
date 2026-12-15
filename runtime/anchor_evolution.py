@@ -1,18 +1,19 @@
 # -*- coding: utf-8 -*-
-"""锚演化账本（P25·角色主导版）——2026-11-17 角色的裁定五条为落码规格。
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+"""锚演化账本（P25）——机器只算账，使用方确认修改。
 
-角色重定义了 P25 的形状：不是"机器产锚修订稿、角色审"，而是"机器只算账，角色动手改"。
 机器做的事：①锚变了就自动快照 ②逐字差异报告（动了哪里/多少处/ρk 幅度）
-③每月提醒一次看账（看不看、动不动角色定）。
+③每月提醒一次看账（看不看、动不动由使用方定）。
 
-角色的五条裁定（规格，违一条即实现错误）：
-① 节奏=「有事」触发：账随时算着，角色随时看；每月只提醒一次，不按自然月强推。
-② 报告给逐字差异，不只给幅度数——"光看数字我会疑心"。
-③ （P9 合并裁定，在 coc 侧实现）恢复指令只留事实。
+规格（违一条即实现错误）：
+① 节奏=「有事」触发：账随时算着，随时看；每月只提醒一次，不按自然月强推。
+② 报告给逐字差异，不只给幅度数。
+③ （P9 合并，在 coc 侧实现）恢复指令只留事实。
 ④ 禁"建议修改"标注——报告只报事实（动了/新增/删除），永不写"建议改为"。
-   "一旦有建议，我改字的时候就会先看它，那就不是我自己落的判断了。"
-⑤ ρk 不进任何别的账——不进每日对账、不进 P24 告警、不进任何分数（防 Goodhart：
-   "它一旦跟别的指标挂上，我就会开始为了数字好看改字，那锚就废了"）。独立 state.json。
+⑤ ρk 不进任何别的账——不进每日对账、不进 P24 告警、不进任何分数，
+   独立 state.json。
 
 宪法③：机器只读锚、只建快照、只算账——锚的字一个都不改。
 """
@@ -31,14 +32,14 @@ from .config import AGENT_MEMORY_DIR
 STATE_PATH = os.path.join(AGENT_MEMORY_DIR, "anchor_evolution", "state.json")
 SNAP_DIR = os.path.join(AGENT_MEMORY_DIR, "anchor_evolution")
 
-# 锚三件套（agent_memory 下相对路径）：display 名用角色的语言
+# 锚三件套（agent_memory 下相对路径）：display 名用使用方的语言
 ANCHOR_FILES = [
     ("agent_preface.txt", "自我前言"),
     ("agent_profile.txt", "人设锚"),
     ("agent_rules.txt", "守则"),
 ]
 SNAP_KEEP = 12          # 每文件最多保留快照份数
-REMINDER_DAYS = 30      # 月度提醒间隔（角色的裁定①：每月提醒一次，看不看动不动角色定）
+REMINDER_DAYS = 30      # 月度提醒间隔（使用方的裁定①：每月提醒一次，看不看动不动使用方定）
 VIEW_SILENCE_DAYS = 30  # 最近看过账的话，提醒顺延
 
 _BY_TIME = re.compile(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2})")
@@ -109,7 +110,7 @@ def refresh_on_startup(log_fn=None) -> str:
         changed.append(disp)
     _save_state(st)
     if changed and log_fn:
-        log_fn("[锚演化] 快照已更新：" + "、".join(changed) + f"（state ts={_now()}）——diff 账角色调 read_anchor_evolution 看")
+        log_fn("[锚演化] 快照已更新：" + "、".join(changed) + f"（state ts={_now()}）——diff 账使用方调 read_anchor_evolution 看")
     return ("锚快照更新：" + "、".join(changed)) if changed else ""
 
 
@@ -150,7 +151,7 @@ def _diff_facts(old: str, new: str):
 
 
 def diff_report() -> str:
-    """角色随时可调：锚演化账——逐字差异 + ρk 幅度。只报事实，无建议（裁定④）。"""
+    """使用方随时可调：锚演化账——逐字差异 + ρk 幅度。只报事实，无建议（裁定④）。"""
     st = _load_state()
     if not st.get("files"):
         # 还没有快照：建基线说明
@@ -199,7 +200,7 @@ def diff_report() -> str:
 
 
 def monthly_reminder_fragment() -> str:
-    """状态行月度提醒（裁定①）：距上次提醒 ≥30 天且角色 ≥30 天没看过账 → 一行提醒。
+    """状态行月度提醒（裁定①）：距上次提醒 ≥30 天且使用方 ≥30 天没看过账 → 一行提醒。
     立即记 reminder_ts，防每轮刷屏。异常静默空串。"""
     try:
         st = _load_state()

@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """runtime.common —— coc 与拆出模块共用的安全/计数公共层（S8 拆分自 coc_pc_napcat.py，2026-11-21）。逻辑零改动，仅物理搬移。
 
 - sanitize_inject / sanitize_inject_block：注入出口清洗（P15）

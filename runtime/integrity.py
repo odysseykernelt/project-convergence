@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """runtime.integrity —— 记忆文件完整性哈希链（P20）+ P9 恢复指令（S9 拆分自 coc_pc_napcat.py，2026-11-21）。逻辑零改动，仅物理搬移。"""
 
 import hashlib
@@ -92,8 +95,8 @@ def _startup_integrity_check() -> None:
     # 批 B（2026-11-30，§2.5①）：笔记索引入完整性检查圈——文件在项目根不在 agent_memory/，
     # 延迟 import 取单一来源路径（notes 顶层 import integrity，模块级反向 import 会成环）；
     # os.path.join 对绝对路径返回其自身，封链/校验逻辑零改动兼容。
-    # 批 H（2026-12-12，§4.9①）：笔记正文（agent_notes.md）入圈——角色条件⑤落点：
-    # 指纹只记机器的（整文件哈希链），正文一个字不替角色动，改动只告警到开发者
+    # 批 H（2026-12-12，§4.9①）：笔记正文（agent_notes.md）入圈——条件⑤落点：
+    # 指纹只记机器的（整文件哈希链），正文一个字不替使用方动，改动只告警到开发者
     # （log_msg→bot.log，不进每轮注入），确认后按当前内容续链。
     _watch = list(_INTEGRITY_WATCH)
     try:
@@ -144,8 +147,8 @@ def _startup_integrity_check() -> None:
         log_msg("[完整性] 启动校验 " + " ".join(heads))
 
 
-# =====================【P9 恢复指令（角色裁定：要留话，只留事实）】=====================
-# "上次断在 X 点，账本最后一条是 Y"——不要机器替角色报平安的口吻。
+# =====================【P9 恢复指令（要留话，只留事实）】=====================
+# "上次断在 X 点，账本最后一条是 Y"——不要机器替使用方报平安的口吻。
 # 异常中断判定：上一次启动后没写过关停记录（进程没走到 finally——被杀/崩溃/断电）。
 _LAST_SHUTDOWN_FILE = os.path.join(AGENT_MEMORY_DIR, "last_shutdown.json")
 _recovery_notice_text = ""

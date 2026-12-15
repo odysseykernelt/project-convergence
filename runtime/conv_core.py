@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """runtime.conv_core —— convergence 内核落地件（M3 迁移 §4.5）。
 
 来源：C:\\project-convergence\\core\\（自家原型，37 用例全绿；spec/03-core-slot.md、

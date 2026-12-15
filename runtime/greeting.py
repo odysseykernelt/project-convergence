@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """runtime.greeting —— 每日问候/好友问候/戳一戳（S15 拆分自 coc_pc_napcat.py，2026-11-22）。
 
 函数体逐字节搬移（AST 比对与基准全等）。随迁模块级定义（仅问候区读写，

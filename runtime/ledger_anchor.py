@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """时间锚（L0 翻回通路）：折叠摘要 ↔ L0 流水账原文的时间树。
 
 方案（2026-11-19，参考 billion-context 的 fold-anchor 思想，AGENT 特化）：

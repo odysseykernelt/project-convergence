@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """runtime.diary —— 滚动槽位 rolling/月记/sessions.jsonl 原文留档/recall_sessions 召回（M4 三层，S9 拆分自 coc_pc_napcat.py，2026-11-21）。逻辑零改动，仅物理搬移。"""
 
 import asyncio

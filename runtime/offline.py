@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """runtime.offline —— 离线消息恢复的去重与机器人判别（S6a 批，自 coc_pc_napcat.py 机械搬移）。
 
 - mark_msg_processed：message_id 去重（processed_msg_ids 有界集合，内存态、不落盘）

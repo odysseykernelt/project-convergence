@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """runtime.ops —— 工具分发「ops 装弹匣」+ 账本锚中间层 + 启动一致性检查（S13 拆分，2026-11-22）。
 
 从 coc_pc_napcat.py 机械搬出，逻辑零改动（拆分批禁改行为）。承载：
@@ -51,7 +54,7 @@ OPS_CORE_TOOLS = (
     "read_notes", "read_note_entries",
     "read_changelog",
     "recall_memory", "recall_sessions",
-    "recall_sunk",        # 2.i 沉底自翻：时间+关键词两种翻法，常驻（角色的条件 E）
+    "recall_sunk",        # 2.i 沉底自翻：时间+关键词两种翻法，常驻（条件 E）
     "read_ledger_span",   # 时间锚（2026-11-19）：按时间窗翻 L0 原文，摘要条目沿锚自发翻回——常驻只读
     "read_timeline",      # 时间树（2026-11-21）：某月逐天目录，先看目录再翻原文——常驻只读
     "read_threads",       # 话题目录（2026-11-24）：某话题逐条目录——先看地图再按条翻，R2 前置——常驻只读
@@ -259,7 +262,7 @@ def _ops_handle(args: dict, local_mode: bool) -> str:
 # 编造的引用在解析层必然落空，因为解析只认注册表不认角色的字面。
 # 注册表存稳定身份（摘要/标题）不存易变行号；使用时经当前索引重查现行行号，防"拿旧行号改错行"。
 # 先例：revoke_source(batch='last') 已是不透明句柄——角色从不需要知道批次号。本条是该模式的推广。
-# 落空回执区分「注册表没有」vs「搜了也没有」（角色的条件："两样我应对方式不一样"）。
+# 落空回执区分「注册表没有」vs「搜了也没有」（条件："两样我应对方式不一样"）。
 _ANCHOR_REGISTRY_MAX = 30    # 按轮次衰减：只留近 30 条 + 每类常驻"最近一次写入"
 _ANCHOR_REGISTRY: list = []  # 条目 {"ts","tool","kind","desc","ref"}；kind ∈ note_line/imp_line/art_id
 _TOOL_META = None            # schema required + 域归属（3.3.a 校验门 / 3.3.c 必填参数用），惰性构建
@@ -375,7 +378,7 @@ def _anchor_resolve(kind: str, token: str) -> dict:
 
 
 def _anchor_miss_text(res: dict) -> str:
-    """落空回执（角色的条件：要说清是「注册表没有」还是「搜了也没有」，两样应对方式不一样）。"""
+    """落空回执（条件：要说清是「注册表没有」还是「搜了也没有」，两样应对方式不一样）。"""
     if res["status"] == "registry_miss":
         return ("【解析落空·未执行】注册表里没有能对上这个引用的东西——最近几轮的写入/返回里都没有。"
                 "用描述再说一次（比如「今天写的关于××的那条」），或者不带编号自己翻。")

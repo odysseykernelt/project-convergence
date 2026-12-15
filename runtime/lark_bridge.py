@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """runtime.lark_bridge —— 飞书长连接桥的网关实例与伪 QQ 映射（S6c 批，自 coc_pc_napcat.py 机械搬移）。
 
 - lark_gateway：FeishuGateway 实例（transport 在项目根 lark_gateway.py；配置缺失/

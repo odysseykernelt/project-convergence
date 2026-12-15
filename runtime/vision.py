@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """runtime.vision —— 图像识别链路（S1 批，自 coc_pc_napcat.py 机械搬移）。
 
 - 图片段提取：_ImgSeg / extract_image_segments

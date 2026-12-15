@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """runtime.llm —— 统一模型入口（S0 批，自 coc_pc_napcat.py 机械搬移）。
 
 - llm_post：主链 Gemini → DeepSeek（各 provider 支持多 key，额度用光自动顺承下一个 key）

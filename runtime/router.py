@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """runtime.router —— 消息路由心脏 handle_message（S15 拆分自 coc_pc_napcat.py，2026-11-22）。
 
 函数体逐字节搬移，唯一批准改写（跨模块 global 语义失效，写入改经 state setter

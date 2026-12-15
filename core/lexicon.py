@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """词块自治：LLM 提案 → 机械校验 → 约束批准 → 执行 → 记账。见 spec/06-lexicon-autonomy.md
 
 定位（§4.10）：pc 侧替代「分类名映射表」——LLM 按实际内容分布自主

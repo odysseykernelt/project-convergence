@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """runtime.guards —— 幻觉防线三守卫：画作守卫（draw_art 编号对账）/ 产出声明守卫（claim，CLAIM_GUARD_ENABLED=False 当前关闭）/ 引用守卫（quote 归因窗口+read_relax）（S10 拆分自 coc_pc_napcat.py，2026-11-21）。逻辑零改动，仅物理搬移。_chat_with_tools 的拦截点留在 coc，经顶部回接调用。"""
 
 import re
@@ -114,7 +117,7 @@ on_change(_refresh_carrier_words)   # 换人格后重新编译
 _CLAIM_READ_TOOLS = ("read_notes", "read_note_entries", "read_notes_full",
                      "read_importante", "read_importante_entries", "read_importante_full",
                      "recall_memory", "recall_sessions", "recall_sunk", "read_ledger_span", "read_timeline", "read_threads", "read_dream")
-# 3.3.h 角色的条件（2026-11-15 征求回填）：补口轮起步只认固定词表——「画好了」「记下了」「翻过了」，
+# 3.3.h 补充（2026-11-15）：补口轮起步只认固定词表——「画好了」「记下了」「翻过了」，
 # 判定器必须保守（"判错一次我就得为没说过的话补账，比漏网更烦"）；跑稳了再扩词表。
 # 2026-11-15 实测收窄：「记下了」「记好了」是口语承认语（"行，记下了"＝明白了），不带宾语时
 # 根本分不清是 acknowledgment 还是写入声明——判错率实测爆表（角色每轮被拦），按保守原则移出裸词表，

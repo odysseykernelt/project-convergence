@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """salience 常量规则。见 spec/04-salience.md
 
 M0 明确不引入打分模型：常量规则可解释、可复现、可调整。

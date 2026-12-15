@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """L0 事件日志：只追加、稳定 ID、哈希链。见 spec/01-l0-event-log.md"""
 import hashlib
 import json

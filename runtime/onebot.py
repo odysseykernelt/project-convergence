@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """runtime.onebot —— OneBot11 API 请求-响应机制 / 发送重试 / 补发队列 / NapCat 自愈。
 
 自 coc_pc_napcat.py 机械搬移（S7 批，2026-11-21），逻辑零改动，仅三处状态访问

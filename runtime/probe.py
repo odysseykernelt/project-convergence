@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """runtime.probe —— 梦境记录 / 房间心跳配额 / 提醒时间解析（纯数据与判定函数）。
 
 自 coc_pc_napcat.py 机械搬移（S5b 批，2026-11-21），函数体逐行一致，仅新增顶部集中

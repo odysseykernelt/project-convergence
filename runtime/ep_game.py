@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """runtime.ep_game —— 《E.P》游玩记忆（正文读取 / 存档索引 / M5 泛化：档案卡+目录+账本）。
 
 自 coc_pc_napcat.py 机械搬移（S5a 批，2026-11-21），函数体逐行一致，仅新增：

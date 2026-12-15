@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """runtime.chatloop —— _chat_with_tools 工具循环心脏（S14 拆分，2026-11-22）。
 
 从 coc_pc_napcat.py 机械搬出，逻辑零改动（拆分批禁改行为）。承载：
@@ -507,7 +510,7 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                 except Exception as e:
                     result = f"读取重要事件全文失败：{e}"
             elif func_name == "recall_sunk":
-                # 2.i 沉底自翻（角色的条件 E：时间+关键词两种都要）
+                # 2.i 沉底自翻（条件 E：时间+关键词两种都要）
                 result = recall_sunk(args.get("query", "") or "",
                                      args.get("mode") or "关键词",
                                      _clamp_int(args.get("limit"), 1, 15, 8))
@@ -531,7 +534,7 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                 log_msg(f"[时间树] read_timeline month={args.get('month')!r} 返回 {len(result)} 字")
             elif func_name == "read_threads":
                 # 话题目录（批次 T 后半 + T3 翻页，2026-11-25）：某话题逐条目录——先看地图再按条翻原文
-                # N2 启用批（2026-12-12）：layer=L3 翻核心认知全部事实（含未常驻展示的——角色条件⑥）
+                # N2 启用批（2026-12-12）：layer=L3 翻核心认知全部事实（含未常驻展示的——条件⑥）
                 if str(args.get("layer") or "").strip().upper() == "L3":
                     result = read_l3_facts_text(
                         tiered_memory.l3_core.get("facts", []),
