@@ -12,8 +12,8 @@
 | 约束写入 ConstraintPort | 写 | pin/否决/批准/滑杆 → 约束层（唯一写通道） |
 | 指标快照 MetricsPort | 读 | 计数器 + 完整性 + 分层规模 |
 
-封装规则（§4.10）：①模块内部随便改，接点契约带版本（PORTS_SCHEMA_VERSION，
-照 PROMPT_VERSION 纪律——改字段语义必须升版）；②写只走约束通道。
+封装规则：①模块内部随便改，接点契约带版本（PORTS_SCHEMA_VERSION，
+改字段语义必须升版并写迁移说明）；②写只走约束通道。
 所有出参顶层都带 schema_version，前端据此判断契约。
 """
 import threading
@@ -153,14 +153,22 @@ class StatePort:
         return self.eventlog.get(record_id)
 
     def l1_window(self, max_chars: int = 3600, days: int = 14):
-        """注入投影：展示「此刻会被注入哪些摘要」，不改变任何存储。"""
-        if self.summaries is None:
-            return []
-        return self.summaries.select_for_injection(max_chars=max_chars, days=days)
+        """注入投影：展示「此刻会被注入哪些摘要」，不改变任何存储。
+        出参 {"schema_version", "items", "max_chars", "days"}。"""
+        items = []
+        if self.summaries is not None:
+            items = self.summaries.select_for_injection(max_chars=max_chars, days=days)
+        return {"schema_version": PORTS_SCHEMA_VERSION, "items": items,
+                "max_chars": max_chars, "days": days}
 
     def core(self, name: str):
+        """核心槽只读投影；槽不存在返回 None，存在时顶层带 schema_version。"""
         slot = self.slots.get(name)
-        return slot.read() if slot else None
+        if slot is None:
+            return None
+        out = slot.read()
+        out["schema_version"] = PORTS_SCHEMA_VERSION
+        return out
 
 
 # ============ 接点三：待决提案（读） ============
@@ -207,7 +215,8 @@ class ConstraintPort:
         return self.layer.decide(proposal_id, approved, actor=actor, reason=reason)
 
     def policy_snapshot(self) -> dict:
-        return self.layer.policy_snapshot()
+        return {"schema_version": PORTS_SCHEMA_VERSION,
+                "policies": self.layer.policy_snapshot()}
 
 
 # ============ 接点五：指标快照 ============

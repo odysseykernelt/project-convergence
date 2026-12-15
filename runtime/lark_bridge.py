@@ -8,7 +8,7 @@
   被占用时置 None 自动跳过，不影响主功能）。coc 的 ws_server 经回接 import 取用，
   并把 lark_business_handler 设为消息回调。
 - _lark_pseudo_uid：飞书 open_id → 稳定伪 QQ 号（900000000 起段），供现有
-  记忆/开发者判定复用。
+  记忆/部署者判定复用。
 
 留守 coc_pc_napcat.py 的相关函数（及原因）：
 - lark_handle_command：读 coc 活全局 bot_mode/qa_summary（运行期重赋值的标量，
@@ -42,6 +42,6 @@ except Exception as _e:
 
 
 def _lark_pseudo_uid(open_id: str) -> int:
-    """把飞书 open_id 映射为稳定的伪 QQ 号，供现有记忆/开发者判定复用。"""
+    """把飞书 open_id 映射为稳定的伪 QQ 号，供现有记忆/部署者判定复用。"""
     import hashlib
     return 900000000 + int(hashlib.md5((open_id or "").encode("utf-8")).hexdigest()[:8], 16) % 99999999

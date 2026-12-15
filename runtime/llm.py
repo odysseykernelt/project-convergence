@@ -2,7 +2,7 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""runtime.llm —— 统一模型入口（S0 批，自 coc_pc_napcat.py 机械搬移）。
+"""runtime.llm —— 统一模型入口（ 批，自 coc_pc_napcat.py 机械搬移）。
 
 - llm_post：主链 Gemini → DeepSeek（各 provider 支持多 key，额度用光自动顺承下一个 key）
   → 备用接口（BACKUP_APIS，OpenAI 兼容）→ 本地 Qwen（Ollama）
@@ -29,7 +29,7 @@ _NET_STATE = {"online": None, "checked_at": 0.0, "reason": ""}
 _LLM_FALLBACK_LOG_TS = 0.0
 _LLM_LAST_LOCAL = False    # 上一次实际回答的是不是本地模型（决定工具只读白名单）
 
-# ===== 主链与 key 轮换（小修批 2026-11-23：Gemini 优先于 DeepSeek）=====
+# ===== 主链与 key 轮换（小修 2026-11-23：Gemini 优先于 DeepSeek）=====
 # 每个 provider 支持逗号分隔多 key：额度用尽/无效（429/401/402/403/400-api-key）→ 冷却该 key 并
 # 自动顺承下一个；全部 key 冷却或 payload 被拒 → 顺承下一个 provider；主链耗尽才走 BACKUP_APIS → 本地。
 KEY_COOLDOWN_QUOTA = 3600    # key 额度用尽/无效后的冷却秒数（免费档按天重置，1 小时重试一次足够）

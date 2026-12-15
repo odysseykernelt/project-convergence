@@ -2,7 +2,7 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""runtime.tts —— TTS 纯合成（S2 批，自 coc_pc_napcat.py 机械搬移）。
+"""runtime.tts —— TTS 纯合成（ 批，自 coc_pc_napcat.py 机械搬移）。
 
 - split_voice_text：AI 回复拆段（"话语"转语音，#动作#/【心里话】/(局外) 发文字）
 - tts_text_to_mp3：edge-tts 合成 mp3（音色/语速/音调/音量取 TTS_CFG，失败自动重试）
@@ -23,7 +23,7 @@ import time
 import random
 import asyncio
 
-from .config import TTS_TEMP_DIR          # TTS_TEMP_DIR（S2 迁入 config，锚 PROJECT_ROOT，值同项目根/tts_cache）
+from .config import TTS_TEMP_DIR          # TTS_TEMP_DIR（ 迁入 config，锚 PROJECT_ROOT，值同项目根/tts_cache）
 from .logging_sec import log_msg
 
 # edge-tts 可选导入（TTS 语音链路，未安装不影响主程序）

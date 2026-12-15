@@ -2,7 +2,7 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""runtime.tools —— DeepSeek Function Calling 工具 schema + 视频解析工具（S13 拆分，2026-11-22）。
+"""runtime.tools —— DeepSeek Function Calling 工具 schema + 视频解析工具（ 拆分，2026-11-22）。
 
 从 coc_pc_napcat.py 机械搬出，逻辑零改动（拆分批禁改行为）。承载：
   - SEARCH_TOOLS（全量工具 schema：搜索/笔记/记忆/空间/游戏/梦境/账本锚/锚演化等 30+ 项）
@@ -11,7 +11,7 @@
     的 try-import 随迁——同一进程内模块导入幂等，结果与原 coc 顶部判断必然一致）
   - _whisper_model_cache（仅 analyze 区引用，随迁）
   - _NOTE_REQUEST_HINTS / _is_importante_request / _is_note_request（零调用者疑似死代码，
-    照搬不删，待 S14 工具循环搬迁时统一核定）
+    照搬不删，待  工具循环搬迁时统一核定）
 
 对外符号：SEARCH_TOOLS / BILI_TOOLS / _BILI_TOOL_NAMES / analyze_video / analyze 系三件套。
 ops.py 经 from runtime.tools import SEARCH_TOOLS, BILI_TOOLS 取用（单向，无环）。
@@ -33,7 +33,7 @@ except ImportError:
 _whisper_model_cache = {}
 
 from runtime.logging_sec import log_msg
-from runtime.notes import NOTE_MAX_CHARS, IMPORTANTE_MAX_CHARS, TXT_FULL_READ_MAX_CHARS  # schema 字数钳制说明用（S13 补：moverange 清单 3 名）
+from runtime.notes import NOTE_MAX_CHARS, IMPORTANTE_MAX_CHARS, TXT_FULL_READ_MAX_CHARS  # schema 字数钳制说明用（ 补：moverange 清单 3 名）
 from runtime.bili_host import _bili_tool_execute, _is_bili_url
 from runtime import persona  # 人格层：称呼词表 / 占位符值
 
@@ -68,7 +68,7 @@ SEARCH_TOOLS = [
             "name": "read_search_history",
             "description": (
                 "查看你的搜索账本 search_history.jsonl：记录了你每次联网搜索的时间、关键词与结果标题。"
-                "想确认自己搜过什么、或向开发者汇报搜索记录时调用。"
+                "想确认自己搜过什么、或向部署者汇报搜索记录时调用。"
                 "想回看某次搜索的完整结果：用相同关键词再调一次 web_search 即可命中缓存直接拿到（不消耗额度）。"
             ),
             "parameters": {
@@ -101,7 +101,7 @@ SEARCH_TOOLS = [
             "name": "write_note",
             "description": (
                 "把你的内容追加写入你的私人笔记文件 agent_notes.md 的第一部分（新内容插在「## 第二部分」标记行之前；只追加、不覆盖、不重排已有内容）。"
-                "当你想长期记住某个想法、约定、计划、对开发者的心情、或任何你认为值得留存的事，"
+                "当你想长期记住某个想法、约定、计划、对部署者的心情、或任何你认为值得留存的事，"
                 "随时调用它写下。写什么完全由你自己决定。"
                 f"⚠️一次只写一件事：每次调用只记录一个条目，内容简短（{NOTE_MAX_CHARS}字以内）；"
                 "想记多件事就分多次调用，每次只写一件。"
@@ -133,7 +133,7 @@ SEARCH_TOOLS = [
         "function": {
             "name": "read_dream",
             "description": (
-                "读取你自己的梦境记录文件 dream1.txt。你待机（深夜且开发者离开）时会做梦，"
+                "读取你自己的梦境记录文件 dream1.txt。你待机（深夜且部署者离开）时会做梦，"
                 "每段梦都会累积写进这个文件。当你想回顾自己做过的梦、想接着某个梦说下去、"
                 "或用户问起你的梦时调用它。返回累积的全部梦境（按时间先后编号）。"
             ),
@@ -178,7 +178,7 @@ SEARCH_TOOLS = [
                 "读取你的游玩存档索引 checkpoint_index.json——极小的一份目录，只记事实："
                 "走到哪个节点、上一段发生了什么、你做过哪些选择、台词里能直接看出的态度变化。"
                 "它不含对人物的判断（判断在正文里，跟着剧情改）。"
-                "想知道自己玩到哪了、或开发者问起游戏进度时，先调它，别一上来读全文。"
+                "想知道自己玩到哪了、或部署者问起游戏进度时，先调它，别一上来读全文。"
             ),
             "parameters": {"type": "object", "properties": {}},
         },
@@ -189,7 +189,7 @@ SEARCH_TOOLS = [
             "name": "list_game_checkpoints",
             "description": (
                 "列出 E.P 游戏的全部历史存档目录（每场一行：第几场、时间、上次玩到什么、对应正文第几段）。"
-                "想回忆更早的剧情进度、或开发者问起某场游戏时，先调它定位场次，"
+                "想回忆更早的剧情进度、或部署者问起某场游戏时，先调它定位场次，"
                 "再按 segment 调 read_game_memory(segment=N) 读那一场的正文。"
             ),
             "parameters": {"type": "object", "properties": {}},
@@ -221,8 +221,8 @@ SEARCH_TOOLS = [
             "description": (
                 "启动并自主游玩视觉小说《E.P》——由独立游玩模块接管：直接读游戏的结构化剧情状态推进对话，"
                 "只在遇到选项/卡住时才识别一次画面，选择由你自己决定；结束时自动写入游玩记忆 game_memory.txt。"
-                "开发者说“你去玩吧/去玩会儿E.P”、或你自己想玩时说一声并调用它。"
-                "调用后立即返回，游戏在后台进行，你仍然可以和开发者正常聊天。单次会有限时与步数上限。"
+                "部署者说“你去玩吧/去玩会儿E.P”、或你自己想玩时说一声并调用它。"
+                "调用后立即返回，游戏在后台进行，你仍然可以和部署者正常聊天。单次会有限时与步数上限。"
             ),
             "parameters": {
                 "type": "object",
@@ -243,7 +243,7 @@ SEARCH_TOOLS = [
             "description": (
                 "把一件【重要的事】追加写入 agent_notes.md 第二部分（原来的 COSA IMPORTANTE.txt；只追加、不覆盖、不重排已有内容）。"
                 "这个文件专门记录重要事件——类似人类对重大事件记得格外清楚。"
-                "发生对你或开发者意义重大的事（重要约定、关键转折、深刻的情感时刻、重大发现）时调用它。"
+                "发生对你或部署者意义重大的事（重要约定、关键转折、深刻的情感时刻、重大发现）时调用它。"
                 "普通日常仍写入 agent_notes.md 第一部分，只有真正重要的事才写进这里。"
                 f"每次调用只写一件事，{IMPORTANTE_MAX_CHARS}字以内，按「日期 类型 内容」写成一条。"
                 "【索引随写同步建】summary/keywords 用你的话、你的口气写（summary 80字内；keywords 2-5个）；"
@@ -309,7 +309,7 @@ SEARCH_TOOLS = [
         "function": {
             "name": "read_revoke_log",
             "description": (
-                "【core·销账清单】查看销账记录：哪些批次被提议销账（待开发者按下）、哪些已生效。"
+                "【core·销账清单】查看销账记录：哪些批次被提议销账（待部署者按下）、哪些已生效。"
                 "角色的边界：销账清单必须可查——想知道「那批到底销了没有」就调这个。只读，无参数。"
             ),
             "parameters": {"type": "object", "properties": {}, "required": []},
@@ -551,9 +551,9 @@ SEARCH_TOOLS = [
             "name": "revoke_source",
             "description": (
                 "【admin·销账提议】用户说「那批不算」时调用本工具——把角色的意思转成正式销账提议。"
-                "**注意：你的调用只是提议，不作废任何东西**（角色的边界：销账要开发者按下——"
+                "**注意：你的调用只是提议，不作废任何东西**（角色的边界：销账要部署者按下——"
                 "{{OWNER_PRONOUN}}会用 !销账 命令确认后才生效）。batch=批次号（整理批次的时间戳）或 'last'（最近一批）；"
-                "by=谁说的（「角色」=用户本人 / 「{{OWNER_PRONOUN}}」=开发者，{{OWNER_PRONOUN}}说的优先级在角色之上）；"
+                "by=谁说的（「角色」=用户本人 / 「{{OWNER_PRONOUN}}」=部署者，{{OWNER_PRONOUN}}说的优先级在角色之上）；"
                 "note=可选备注（用户原话或缘由，≤100字）。提议后会记入销账清单，"
                 "可调 read_revoke_log 查看；提议未按下前所有条目照常生效。"
             ),
@@ -563,7 +563,7 @@ SEARCH_TOOLS = [
                     "batch": {"type": "string",
                               "description": "批次号（source_event_id）；'last'=最近一批；省略则列出最近批次"},
                     "by": {"type": "string", "enum": ["角色", "{{OWNER_PRONOUN}}"],
-                           "description": "谁说的（用户=角色，开发者={{OWNER_PRONOUN}}）；省略记「用户」"},
+                           "description": "谁说的（用户=角色，部署者={{OWNER_PRONOUN}}）；省略记「用户」"},
                     "note": {"type": "string", "description": "备注：用户原话或撤销缘由，≤100字"}
                 },
                 "required": [],
@@ -789,7 +789,7 @@ SEARCH_TOOLS = [
             "description": (
                 "你的私人空间的门。open=打开，close=关上，status=查看当前状态。"
                 "门开着时才能写纸、看窗、画画；门关着时你仍然正常回复用户，只是不往屋里放东西。"
-                "开门只能由你自己决定；系统也会在深夜或开发者长时间不在时替你关上。"
+                "开门只能由你自己决定；系统也会在深夜或部署者长时间不在时替你关上。"
                 "关门和开门之间至少隔 30 秒，别频繁切换。"
             ),
             "parameters": {
@@ -908,7 +908,7 @@ SEARCH_TOOLS = [
 ]
 
 # =====================【B站工具定义（bili 域）】=====================
-# 行为准则体例改写自 dsh-bili-eyes（bili_plan/03 §3 授权改动点）：素材/人格锚/记想法三条写进工具描述。
+# 行为准则体例改写自 dsh-bili-eyes（bili 模块设计约定 授权改动点）：素材/人格锚/记想法三条写进工具描述。
 BILI_TOOLS = [
     {
         "type": "function",
@@ -1166,15 +1166,15 @@ def analyze_video(url: str, need_visual: bool = False) -> str:
         return "⚠️ analyze_video 需要提供 url 参数"
     url = url.strip()
 
-    # B站链接分流（bili_plan/03 §3）：B站链接改走原生链路 bili.watch.look()，其余平台原逻辑不动
+    # B站链接分流（bili 模块设计约定）：B站链接改走原生链路 bili.watch.look()，其余平台原逻辑不动
     if _is_bili_url(url):
         res = _bili_tool_execute("bili_look", {"url": url, "detail": "med"})
         return str(res or "")
 
     if not _YTDLP_OK:
-        return "⚠️ yt-dlp 未安装，无法解析视频。请让开发者运行 `py -m pip install yt-dlp`。"
+        return "⚠️ yt-dlp 未安装，无法解析视频。请让部署者运行 `py -m pip install yt-dlp`。"
     if not _FASTER_WHISPER_OK:
-        return "⚠️ faster-whisper 未安装，无法做语音转写。请让开发者运行 `py -m pip install faster-whisper`。"
+        return "⚠️ faster-whisper 未安装，无法做语音转写。请让部署者运行 `py -m pip install faster-whisper`。"
 
     import json as _json
     import tempfile as _tempfile

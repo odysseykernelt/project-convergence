@@ -2,7 +2,7 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""runtime.greeting —— 每日问候/好友问候/戳一戳（S15 拆分自 coc_pc_napcat.py，2026-11-22）。
+"""runtime.greeting —— 每日问候/好友问候/戳一戳（ 拆分自 coc_pc_napcat.py，2026-11-22）。
 
 函数体逐字节搬移（AST 比对与基准全等）。随迁模块级定义（仅问候区读写，
 load_state 不重绑定，随迁无分叉）：DAILY_GREET_USERS / last_greet_date /
@@ -144,7 +144,7 @@ async def handle_friend_add(ws, user_id: int):
 
 
 async def handle_poke(ws, poker_id: int, group_id: int):
-    """戳一戳回复：对开发者态度特殊，并回戳"""
+    """戳一戳回复：对部署者态度特殊，并回戳"""
     log_msg(f"[戳一戳] poker={poker_id} group={group_id}")
     if group_id:
         # 回戳对方——尝试多种方式

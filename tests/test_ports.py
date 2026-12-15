@@ -88,7 +88,8 @@ class TestEventsPort(Base):
 
     def test_subscription_survives_bad_callback(self):
         log = self.log()
-        port = EventsPort(log, Metrics())
+        metrics = Metrics()
+        port = EventsPort(log, metrics)
         done = threading.Event()
 
         def bad(events, cursor):
@@ -97,14 +98,21 @@ class TestEventsPort(Base):
         def good(events, cursor):
             done.set()
 
+        log.append("message", "先来一条：坏回调必须真被调用过")
         sub = port.subscribe(bad, poll_seconds=0.2)
-        time.sleep(0.1)
+        deadline = time.time() + 5
+        while (metrics.snapshot().get("ports_subscription_error", 0) < 1
+               and time.time() < deadline):
+            time.sleep(0.05)
         sub.callback = good  # 炸过之后换好回调，线程必须还活着
         try:
             log.append("message", "再来")
             self.assertTrue(done.wait(timeout=5.0), "异常回调杀死了订阅线程")
         finally:
             sub.stop()
+        self.assertGreaterEqual(
+            metrics.snapshot().get("ports_subscription_error", 0), 1,
+            "回调异常必须计数 ports_subscription_error（spec/05 §1）")
 
 
 class TestStatePort(Base):
@@ -129,13 +137,22 @@ class TestStatePort(Base):
         store = SummaryStore(self.p("l1.jsonl"), log)
         store.upsert(datetime.date.today().isoformat(), "晚", "会被注入的摘要", [rid])
         port = StatePort(log, summaries=store)
-        kept = port.l1_window(max_chars=3600)
-        self.assertEqual(len(kept), 1)
+        page = port.l1_window(max_chars=3600)
+        self.assertEqual(page["schema_version"], PORTS_SCHEMA_VERSION)
+        self.assertEqual(len(page["items"]), 1)
         self.assertEqual(len(store.all()), 1, "投影不得改变存储")
 
     def test_core_missing_returns_none(self):
         port = StatePort(self.log())
         self.assertIsNone(port.core("不存在"))
+
+    def test_core_projection_has_schema_version(self):
+        slot = CoreSlot(self.p("slots"), "persona.preface", capacity_chars=50)
+        slot.write("正文", actor="agent", reason="v1")
+        out = StatePort(self.log(),
+                        slots={"persona.preface": slot}).core("persona.preface")
+        self.assertEqual(out["schema_version"], PORTS_SCHEMA_VERSION)
+        self.assertEqual(out["content"], "正文")
 
 
 class TestProposalConstraint(Base):
@@ -177,6 +194,10 @@ class TestProposalConstraint(Base):
     def test_closed_world_proposal_id(self):
         with self.assertRaises(ProposalError):
             self.store.apply_decision("prop_不存在", True, by="developer")
+        with self.assertRaises(ProposalError):
+            self.store.get("prop_不存在"), "get 查无此 id 必须响亮报错（spec/05 §3）"
+        self.assertIsNone(self.store.find("prop_不存在"),
+                          "可选查找用 find()，返回 None 不报错")
 
     def test_execute_requires_approval(self):
         self.store.submit("block_rename", {"old": "a", "new": "b"})
@@ -257,7 +278,9 @@ class TestPortsFacade(Base):
                       constraints=ConstraintLayer(self.p("c.jsonl")))
         rec = ports.constraints.pin("识人", actor="developer", reason="测")
         self.assertEqual(rec["kind"], "pin")
-        self.assertEqual(ports.constraints.policy_snapshot(), {})
+        snap = ports.constraints.policy_snapshot()
+        self.assertEqual(snap["schema_version"], PORTS_SCHEMA_VERSION)
+        self.assertEqual(snap["policies"], {})
 
 
 if __name__ == "__main__":

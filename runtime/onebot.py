@@ -4,7 +4,7 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """runtime.onebot —— OneBot11 API 请求-响应机制 / 发送重试 / 补发队列 / NapCat 自愈。
 
-自 coc_pc_napcat.py 机械搬移（S7 批，2026-11-21），逻辑零改动，仅三处状态访问
+自 coc_pc_napcat.py 机械搬移（ 批，2026-11-21），逻辑零改动，仅三处状态访问
 改走 runtime.state 统一出口（napcat_ws→get_ws()、pending_sends→get_pending_sends()、
 save_state()→request_save_state() 挂钩）。
 
@@ -60,7 +60,7 @@ async def call_api(ws, action: str, params: dict, timeout: float = 15.0):
 
 def resolve_api_response(event) -> bool:
     """handler 收到带 echo 的事件时，唤醒等待中的 call_api future。
-    返回 True 表示该事件已被消费（原 handler 内联逻辑原样搬移，2026-11-21 S7）。"""
+    返回 True 表示该事件已被消费（原 handler 内联逻辑原样搬移，2026-11-21 ）。"""
     echo = event.get("echo")
     if echo and echo in pending_api:
         fut = pending_api.get(echo)

@@ -4,18 +4,18 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """词块自治：LLM 提案 → 机械校验 → 约束批准 → 执行 → 记账。见 spec/06-lexicon-autonomy.md
 
-定位（§4.10）：pc 侧替代「分类名映射表」——LLM 按实际内容分布自主
+定位：宿主侧替代「分类名映射表」——LLM 按实际内容分布自主
 创建/改名/合并词块，硬约束 ≤8，目标是不论用户怎么用都自组织自维持。
 
 铁律：
 1. 内核不调 LLM——本模块是骨架的机械半边，提案由宿主的 LLM 调用产出；
    校验/执行/记账全在这里，机械可判、不靠模型自觉。
 2. 词块引用走注册表闭世界——提案里出现的每个名字必须能 resolve 到
-   注册表，编造的名字一律拒绝并计数（防幻觉编名，批 D 句柄同纪律）。
+   注册表，编造的名字一律拒绝并计数（防幻觉编名）。
 3. 旧条目零改写——条目身上的旧标签一个字不动，改名/合并全部落在
    别名/合并映射上，按名字解析时才折到现名。
 4. 冷却期保缓存——只在宿主 tidy 路径调用提案（调用方纪律）+ 最小间隔
-   + 分布漂移阈值，三道闸都不开就不提案，P10 稳定前缀不吃缓存抖动。
+   + 分布漂移阈值，三道闸都不开就不提案，宿主注入前缀的缓存不吃抖动。
 5. 第 9 块必须附合并目标——≥8 时 CREATE 不带 merge_target 一律拒绝。
 """
 import datetime
@@ -29,7 +29,7 @@ from .proposals import STATUS_APPROVED, ProposalError
 
 LEXICON_SCHEMA_VERSION = 1
 
-MAX_BLOCKS = 8            # 硬约束：词块上限（缺省的 8 类是种子，不是天花板也是地板）
+MAX_BLOCKS = 8            # 硬约束：词块上限（缺省 8 类是种子，也同时是上限形状）
 MAX_NAME_CHARS = 16       # 词块名单名长度上限（防长句当名字）
 SEED_BLOCKS = [           # 冷启动种子=缺省的 8 类（名字, 短码）
     ("认识的人与称呼", "人际"), ("约定与边界", "规矩"), ("身体与作息", "作息"),
@@ -234,6 +234,9 @@ class LexiconTable:
 
     def _bump(self, kind: str, content: str, meta: dict, *,
               proposal_id: str = None, actor: str) -> None:
+        allowed = getattr(self.eventlog, "allowed_kinds", None)
+        if allowed is not None and kind not in allowed:
+            self.eventlog.allowed_kinds = tuple(allowed) + (kind,)
         self._data["version"] = self._data.get("version", 0) + 1
         self._data["updated_at"] = now_iso()
         self._save(self._data)
@@ -265,10 +268,13 @@ class LexiconAutonomy:
             if kind == OPERATOR_CREATE:
                 name = payload.get("name")
                 self._check_name_shape(name)
+                name = name.strip()
                 if self.table.resolve(name) is not None:
                     return False, "词块名已占用（闭世界）：%r" % name
                 mt = payload.get("merge_target")
                 if mt is not None:
+                    self._check_name_shape(mt)
+                    mt = mt.strip()
                     if len(self.table.names()) < MAX_BLOCKS:
                         return False, "未满员时 merge_target 必须留空（满 %d 才许带）" % MAX_BLOCKS
                     if self.table.resolve(mt) is None:
@@ -277,7 +283,9 @@ class LexiconAutonomy:
                     return False, "词块已满（%d）：第 9 块必须附 merge_target" % MAX_BLOCKS
             elif kind == OPERATOR_RENAME:
                 old, new = payload.get("old"), payload.get("new")
+                self._check_name_shape(old)   # old 缺失/空白在此响亮失败，不许静默放过
                 self._check_name_shape(new)
+                new = new.strip()
                 if self.table.resolve(old) != old:
                     return False, "old 不是现役现名（闭世界）：%r" % (old,)
                 if self.table.resolve(new) is not None:
@@ -302,7 +310,7 @@ class LexiconAutonomy:
 
     def submit(self, kind: str, payload: dict, *, reason: str = "",
                actor: str = "llm") -> dict:
-        """骨架第一二步：LLM 提案落地，机械校验把门；
+        """骨架前两步：LLM 提案落地 → 机械校验把门；
         不过校验的提案也留账（rejected + 理由），审计面完整。"""
         proposal = self.proposals.submit(kind, payload, reason=reason, actor=actor)
         ok, why = self.validate(kind, payload)
@@ -319,9 +327,7 @@ class LexiconAutonomy:
 
     def execute(self, proposal_id: str, *, actor: str = "llm") -> dict:
         """骨架第三四步：约束通道批准过的提案才能执行；执行即落账。"""
-        st = self.proposals.get(proposal_id)
-        if st is None:
-            raise ProposalError("查无此提案（闭世界）：%s" % proposal_id)
+        st = self.proposals.get(proposal_id)   # 闭世界：查无此 id 在这里抛 ProposalError
         if st.get("status") != STATUS_APPROVED:
             raise ProposalError(
                 "提案 %s 状态 %s，未经约束通道批准不得执行" % (proposal_id, st.get("status")))
@@ -429,7 +435,8 @@ class LexiconAutonomy:
                 alerts.append({"code": "recall_cold", "block": name,
                                "detail": "%d 条零召回命中" % cnt})
 
-        dist = self.distribution(counts)
+        block_counts = {k: v for k, v in counts.items() if k != _UNRESOLVED}
+        dist = self.distribution(block_counts)   # 未归档桶不是词块，不进熵统计
         nonzero = [k for k, v in dist.items() if v > 0]
         if len(nonzero) >= GUARD_ENTROPY_MIN_BLOCKS:
             ent = self.entropy(dist)

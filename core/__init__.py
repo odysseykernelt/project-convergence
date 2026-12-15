@@ -9,7 +9,8 @@
 """
 from .anchors import AnchorError, normalize_anchor
 from .ids import new_id, parse_ts
-from .salience import compute_salience, should_reflow
+from .salience import (compute_salience, reflow_if_required,
+                       reflow_to_persona, should_reflow)
 from .l0 import EventLog
 from .l1 import SummaryStore, normalize_text, compaction_trigger
 from .core_slot import CoreSlot
@@ -26,6 +27,8 @@ __all__ = [
     "normalize_anchor",
     "AnchorError",
     "compute_salience",
+    "reflow_if_required",
+    "reflow_to_persona",
     "should_reflow",
     "EventLog",
     "SummaryStore",

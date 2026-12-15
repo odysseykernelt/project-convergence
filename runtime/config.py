@@ -30,13 +30,13 @@ __all__ = [
     "LOCAL_LLM_READONLY_TOOLS", "NET_PROBE_URL", "NET_PROBE_TIMEOUT",
     "NET_ONLINE_TTL", "TRIGGER_PREFIX",
     "TAVILY_API_KEY", "TAVILY_SEARCH_URL", "SEARCH_MAX_ROUND", "BOT_QQ",
-    # 视觉模型 / NapCat 路径（S1 拆分自 coc_pc_napcat.py，runtime/vision.py 使用）
+    # 视觉模型 / NapCat 路径（ 拆分自 coc_pc_napcat.py，runtime/vision.py 使用）
     "VL_PROVIDER", "OLLAMA_BASE", "VL_MODEL", "VL_TIMEOUT", "VL_NUM_CTX", "VL_RETRY",
     "VL_MAX_LONG_EDGE", "VL_JPEG_QUALITY", "VL_MAX_B64_BYTES", "VL_DOWNLOAD_RETRY",
     "VL_MAX_DOWNLOAD_BYTES", "VL_TOTAL_BUDGET", "VL_PROMPT", "VL_SCHEMA_SYSTEM",
     "IMG_HEADERS", "VL_API_KEY", "VL_API_URL", "NAPCAT_DIR",
     "TTS_TEMP_DIR", "SEARCH_HISTORY_FILE",
-    # 私人空间 / 时间胶囊（S4 拆分自 coc_pc_napcat.py，runtime/space.py 使用）
+    # 私人空间 / 时间胶囊（ 拆分自 coc_pc_napcat.py，runtime/space.py 使用）
     "SPACE_DIR", "SPACE_WINDOW_FILE", "SPACE_PAPER_FILE", "SPACE_DOOR_FILE",
     "CAPSULE_CARD_FILE", "SPACE_ARTS_DIR", "SPACE_ARTS_INDEX", "SPACE_TMP_DIR",
     "SPACE_LINE_MAX_CHARS", "SPACE_PROMPT_TAIL", "SPACE_FILE_MAX_BYTES",
@@ -53,11 +53,11 @@ __all__ = [
     # 待机做梦（S5b 拆分自 coc_pc_napcat.py，runtime/probe.py 使用）
     "DREAM_ENABLED", "DREAM_FILE", "DREAM_NIGHT_START", "DREAM_NIGHT_END",
     "DREAM_IDLE_MIN_GAP", "DREAM_MIN_INTERVAL", "DREAM_MAX_INTERVAL", "DREAM_TICK",
-    # S9：记忆数据目录（coc 与 diary/integrity 共用）
+    # ：记忆数据目录（coc 与 diary/integrity 共用）
     "AGENT_MEMORY_DIR",
-    # S12：来源撤销账本（tiered 的 revoke_source/read_revoke_log 与 ops 的 _revoke_state_fragment 共用）
+    # ：来源撤销账本（tiered 的 revoke_source/read_revoke_log 与 ops 的 _revoke_state_fragment 共用）
     "REVOKE_LOG_FILE",
-    # P0 修复（2026-11-22）：QA 记忆摘要参数（tiered.py 使用，coc 经 import * 回接）
+    #  修复（2026-11-22）：QA 记忆摘要参数（tiered.py 使用，coc 经 import * 回接）
     "QA_SUMMARY_TRIGGER", "QA_LEGACY_ROLLING_ENABLED", "QA_SUMMARY_KEEP",
 ]
 
@@ -119,8 +119,8 @@ def _load_whitelist() -> set:
     raw = os.environ.get("AGENT_WHITELIST_QQ", "")
     return {int(x) for x in raw.replace(";", ",").replace(" ", ",").split(",") if x.strip().isdigit()}
 
-WHITELIST_QQS = _load_whitelist()  # 唯一合法账号（开发者）；其他账号消息一律终止处理
-# 开发者账号：单开发者场景下取白名单首个；未配置时为 0（不匹配任何真实账号）
+WHITELIST_QQS = _load_whitelist()  # 唯一合法账号（部署者）；其他账号消息一律终止处理
+# 部署者账号：单部署者场景下取白名单首个；未配置时为 0（不匹配任何真实账号）
 DEVELOPER_QQ = next(iter(WHITELIST_QQS), 0)
 # 允许进入处理管线的 post_type / message_type
 ALLOWED_POST_TYPES = {"message"}
@@ -137,19 +137,19 @@ WS_PORT = int(os.environ.get("WS_PORT", "8080"))  # 和 NapCat 反向 ws 端口�
 
 
 def _parse_keys(raw: str) -> list:
-    """把逗号/分号分隔的多个 key 解析成列表（key 额度用光自动顺承下一个，小修批 2026-11-23）。"""
+    """把逗号/分号分隔的多个 key 解析成列表（key 额度用光自动顺承下一个，小修 2026-11-23）。"""
     return [k.strip() for k in (raw or "").replace(";", ",").split(",") if k.strip()]
 
 DEEPSEEK_KEY = os.environ.get("DEEPSEEK_KEY", "")
 DEEPSEEK_KEYS = _parse_keys(DEEPSEEK_KEY)      # 多 key 用英文逗号分隔；额度用光自动顺承下一个
 DEEPSEEK_URL = "https://api.deepseek.com/v1/chat/completions"
 MODEL = "deepseek-chat"
-# 思考模式（2026-11-19 实测 gov-20261119.1）：主对话链路（RP/QA/收尾轮）用 deepseek-reasoner，
+# 思考模式（2026-11-19 实测）：主对话链路（RP/QA/收尾轮）用 deepseek-reasoner，
 # 思考在 reasoning_content 与 content 分离，tools 兼容（tool_calls 结构与 chat 一致）。
 # 后台管线（tidy/verify/摘要/做梦/问候/游戏）仍用 MODEL——它们要么要严格 JSON，要么要散漫/短输出。
 MODEL_THINK = "deepseek-reasoner"
 
-# === Gemini（Google 官方 OpenAI 兼容端点；主链优先级在 DeepSeek 之前，小修批 2026-11-23） ===
+# === Gemini（Google 官方 OpenAI 兼容端点；主链优先级在 DeepSeek 之前，小修 2026-11-23） ===
 # 文档：https://ai.google.dev/gemini-api/docs/openai ；key 在 https://aistudio.google.com/apikey 申请。
 # 多个 key 用英文逗号分隔（GEMINI_API_KEYS=k1,k2,...），额度用光自动顺承下一个，全链耗尽才落 DeepSeek。
 # 注意：该域名国内直连不通，需在 .env 配 AGENT_PROXY 后才可用；未填 key 时主链自动跳过 Gemini。
@@ -211,7 +211,7 @@ SEARCH_MAX_ROUND = 2        # 单轮对话最多搜索次数，防止扣费
 BOT_QQ = int(os.environ.get("AGENT_BOT_QQ") or 0)   # 机器人自身 QQ 号（.env 的 AGENT_BOT_QQ；识别历史消息里机器人自己发的；0=未配置）
 FRIEND_GREET_USER = int(os.environ.get("AGENT_FRIEND_GREET_QQ") or 0)   # 加好友后发送问候的对象（.env 的 AGENT_FRIEND_GREET_QQ；0=停用该功能）
 
-# === 视觉模型配置（图片识别）（S1 拆分自 coc_pc_napcat.py） ===
+# === 视觉模型配置（图片识别）（ 拆分自 coc_pc_napcat.py） ===
 # 默认使用本地 Ollama 视觉模型（离线、免费）。DeepSeek-chat 不支持图片，故图片走这里。
 VL_PROVIDER = "ollama"                    # "ollama"=本地Ollama；"openai"=云端OpenAI兼容接口
 OLLAMA_BASE = "http://127.0.0.1:11434"    # 本地Ollama服务地址
@@ -250,22 +250,22 @@ VL_API_URL = os.environ.get("VL_API_URL", "")   # 视觉模型API地址（OpenAI
 # NapCat 目录（原 coc 内 __file__ 相对路径；按 paths.py 约定改锚 PROJECT_ROOT，值不变）
 NAPCAT_DIR = os.path.join(PROJECT_ROOT, "NapCat")
 
-# TTS 缓存目录（S2 拆分自 coc_pc_napcat.py；数据文件一律锚 DATA_ROOT）
+# TTS 缓存目录（ 拆分自 coc_pc_napcat.py；数据文件一律锚 DATA_ROOT）
 TTS_TEMP_DIR = os.path.join(DATA_ROOT, "tts_cache")
-# 搜索账本文件（S3 拆分自 coc_pc_napcat.py，webfetch.py 使用）
+# 搜索账本文件（ 拆分自 coc_pc_napcat.py，webfetch.py 使用）
 SEARCH_HISTORY_FILE = os.path.join(DATA_ROOT, "search_history.jsonl")
-AGENT_MEMORY_DIR = os.path.join(DATA_ROOT, "agent_memory")  # S9 迁自 coc_pc_napcat.py
-# 来源撤销账本（S12 迁自 coc_pc_napcat.py：revoke_source/read_revoke_log 与 ops 的 _revoke_state_fragment 双消费，放公共 config 防分叉；值不变）
+AGENT_MEMORY_DIR = os.path.join(DATA_ROOT, "agent_memory")  #  迁自 coc_pc_napcat.py
+# 来源撤销账本（ 迁自 coc_pc_napcat.py：revoke_source/read_revoke_log 与 ops 的 _revoke_state_fragment 双消费，放公共 config 防分叉；值不变）
 REVOKE_LOG_FILE = os.path.join(AGENT_MEMORY_DIR, "revoke_log.jsonl")
 
-# QA 记忆摘要参数（P0 修复 2026-11-22 迁自 coc_pc_napcat.py：tiered.py 的 maybe_summarize/summarize
+# QA 记忆摘要参数（ 修复 2026-11-22 迁自 coc_pc_napcat.py：tiered.py 的 maybe_summarize/summarize
 # 裸引用这三个 coc 常量致重启后 NameError，迁公共 config 供 tiered 显式 import、coc 经 import * 回接；值不变）
 QA_SUMMARY_TRIGGER = 120  # 记忆条数超过该值，就把较旧的部分压缩成摘要
-QA_LEGACY_ROLLING_ENABLED = False  # A1 收敛双路径：rolling 日行改由 tidy 顺带产出，独立摘要器默认停用（回退开关）
+QA_LEGACY_ROLLING_ENABLED = False  #  收敛双路径：rolling 日行改由 tidy 顺带产出，独立摘要器默认停用（回退开关）
 QA_SUMMARY_KEEP = 60      # 压缩后保留的最近条数（30轮）
 
-# === 私人空间（窗 / 纸 / 门 / 画）（S4 拆分自 coc_pc_napcat.py，runtime/space.py 使用） ===
-# 窗=外部新事的追加记录（只记开发者）；纸=当下的想法（追加）；门=开关状态；画=p5.js 静态画作
+# === 私人空间（窗 / 纸 / 门 / 画）（ 拆分自 coc_pc_napcat.py，runtime/space.py 使用） ===
+# 窗=外部新事的追加记录（只记部署者）；纸=当下的想法（追加）；门=开关状态；画=p5.js 静态画作
 SPACE_DIR = os.path.join(DATA_ROOT, "agent_space")
 SPACE_WINDOW_FILE = os.path.join(SPACE_DIR, "window.jsonl")
 SPACE_PAPER_FILE = os.path.join(SPACE_DIR, "paper.jsonl")
@@ -283,7 +283,7 @@ SPACE_ART_MAX_BYTES = 2 * 1024 * 1024     # 单张 png 体积上限
 SPACE_RENDER_TIMEOUT = 15                 # 单次渲染墙钟上限（秒）
 SPACE_SKETCH_MAX_CHARS = 4000             # 草图代码长度上限
 SPACE_DOOR_MIN_DWELL = 30                 # 门两次切换的最小间隔（秒），防抖动
-SPACE_AUTO_CLOSE_IDLE = 3 * 3600          # 开发者静默 3 小时自动关门
+SPACE_AUTO_CLOSE_IDLE = 3 * 3600          # 部署者静默 3 小时自动关门
 SPACE_AUTO_CLOSE_NIGHT = (1, 6)           # 凌晨 1:00-6:00 自动关门
 SPACE_RENDER_SCRIPT = os.path.join(PROJECT_ROOT, "space_render.py")
 SPACE_P5_JS = os.path.join(PROJECT_ROOT, "vendor", "p5.min.js")

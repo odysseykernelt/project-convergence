@@ -5,12 +5,15 @@
 """L1 摘要层：条目校验、合并、注入取舍、压缩触发。见 spec/02-l1-summary.md"""
 import datetime
 import json
+import logging
 import os
 import re
 
 from .anchors import normalize_anchor
 from .ids import date_of, new_id, now_iso
-from .salience import L1_FILL_FLOOR, l1_keep_always
+from .salience import L1_FILL_FLOOR, L1_KEEP_ALWAYS, l1_keep_always
+
+_log = logging.getLogger("convergence.l1")
 
 TEXT_LIMIT = 150
 OPEN_ITEM_LIMIT = 120
@@ -24,6 +27,9 @@ P2_COUNT = "P2"
 
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
+# token_threshold 缺省比例：0.6 × 上下文窗口（spec/02 §4）
+TOKEN_THRESHOLD_WINDOW_RATIO = 0.6
+
 
 def normalize_text(text: str, limit: int = TEXT_LIMIT):
     """压缩到上限；返回 (正文, 是否被截断)。约束写在代码里，不写在提示词里。"""
@@ -34,8 +40,18 @@ def normalize_text(text: str, limit: int = TEXT_LIMIT):
 
 
 def compaction_trigger(token_estimate: int, pending_count: int, event_ended: bool,
-                       token_threshold: int = 60000, count_threshold: int = 120):
-    """按 P0 > P1 > P2 返回命中的触发标识；都不命中返回 None。"""
+                       token_threshold: int = None, count_threshold: int = 120,
+                       context_window_chars: int = None):
+    """按 P0 > P1 > P2 返回命中的触发标识；都不命中返回 None。
+
+    token_threshold 未给定时按 spec/02 §4 缺省 = 0.6 × 上下文窗口（给了
+    context_window_chars 就按比例算；两个都没给退回 60000 占位值）。
+    显式传入 token_threshold 时以显式值优先。"""
+    if token_threshold is None:
+        if context_window_chars:
+            token_threshold = int(context_window_chars * TOKEN_THRESHOLD_WINDOW_RATIO)
+        else:
+            token_threshold = 60000
     if token_estimate > token_threshold:
         return P0_TOKEN
     if event_ended:
@@ -91,12 +107,13 @@ class SummaryStore:
     # ---------- 写入 ----------
 
     def upsert(self, date: str, slot: str, text: str, derived_from: list,
-               supersedes: str = None, quotes=None, open_items=None) -> dict:
+               quotes=None, open_items=None) -> dict:
         """写入或替换一条摘要。
 
         - derived_from 必须非空且指向真实 L0
         - quotes 必须是来源里的**逐字原话**，防止幻觉被摘要盖章
         - open_items 每条必须带 ref；它们不参与摘要 150 字截断
+        - 被 spec/02 §5「硬截断并记日志」约束：截断发生时记 warning 日志
         """
         if not DATE_RE.match(date or ""):
             raise ValueError("date 必须是 YYYY-MM-DD：%r" % (date,))
@@ -110,6 +127,9 @@ class SummaryStore:
         open_items = self._check_open_items(open_items)
 
         body, truncated = normalize_text(text)
+        if truncated:
+            _log.warning("L1 摘要超 %d 字，已硬截断（date=%s slot=%r，原 %d 字）",
+                         TEXT_LIMIT, date, slot, len(text or ""))
         salience = max(self.eventlog.get(r)["salience"] for r in derived_from)
 
         items = self.all()
@@ -236,7 +256,11 @@ class SummaryStore:
     def select_for_injection(self, max_chars: int = 3600,
                              days: int = DEFAULT_WINDOW_DAYS,
                              today: datetime.date = None) -> list:
-        """取最近 N 天的条目，按预算**整条**取舍（禁止行内截断）。"""
+        """取最近 N 天的条目，按预算**整条**取舍（禁止行内截断）。
+
+        含 open_items 的条目优先于普通摘要占预算（spec/02 §3.2：未完成事项
+        最容易被压缩蒸发，预算不足时优先保留）。其余条目保持新→旧连续填充
+        （从最旧的开始整条丢弃）。"""
         today = today or datetime.date.today()
         picked = []
         for it in reversed(self.all()):
@@ -248,8 +272,17 @@ class SummaryStore:
                 continue
             picked.append(it)
 
+        must = [it for it in picked if it.get("open_items")]
+        rest = [it for it in picked if not it.get("open_items")]
+
         kept, used = [], 0
-        for it in picked:  # 新→旧
+        for it in must:   # 未完成事项先占预算（新→旧；放不下的跳过，不挡后面更小的）
+            cost = self.render_cost(it)
+            if used + cost > max_chars:
+                continue
+            kept.append(it)
+            used += cost
+        for it in rest:   # 普通摘要新→旧连续填充，装不下即止
             cost = self.render_cost(it)
             if used + cost > max_chars:
                 break
@@ -259,13 +292,33 @@ class SummaryStore:
 
     # ---------- 检索 ----------
 
-    def recall(self, query: str, limit: int = 20) -> list:
+    def recall(self, query: str, limit: int = 20,
+               date_from: str = None, date_to: str = None) -> dict:
+        """按关键词（子串）与时间范围在全量 L1 上检索。spec/02 §6。
+
+        返回 {"hits": [...], "hint": str|None}：命中按日期新→旧，最多 limit 条，
+        每条带 id 与 derived_from 供回查；无命中时 hits 为空、hint 指去 L0——
+        摘要查不到细节不是终点，调用方应走 expand()/derived_from 回原文。"""
         query = (query or "").strip()
-        if not query:
-            return []
-        hits = [it for it in self.all() if query in it["text"]]
-        hits.sort(key=lambda x: x["date"], reverse=True)
-        return hits[:limit]
+        lo = date_from if date_from and DATE_RE.match(date_from) else None
+        hi = date_to if date_to and DATE_RE.match(date_to) else None
+        hits = []
+        if query:
+            for it in self.all():
+                if query not in it["text"]:
+                    continue
+                if lo and it["date"] < lo:
+                    continue
+                if hi and it["date"] > hi:
+                    continue
+                hits.append(it)
+            hits.sort(key=lambda x: x["date"], reverse=True)
+            hits = hits[:limit]
+        hint = None
+        if not hits:
+            hint = ("细节请查 L0：L1 只是索引，摘要里没有不等于没发生过——"
+                    "用 derived_from/expand() 回原文，或直接检索 L0 事件流。")
+        return {"hits": hits, "hint": hint}
 
     def expand(self, entry_id: str) -> list:
         """一步回到原文：按 derived_from 顺序返回 L0 记录。
@@ -285,20 +338,27 @@ class SummaryStore:
     # ---------- 按 salience 取舍（供压缩使用） ----------
 
     def select_for_compaction(self, max_chars: int) -> list:
-        """先保留认知型，再按时间填充。见 spec/04 §4。"""
+        """按 salience 三段取舍（spec/04 §4）：
+        ① salience >= 0.8 全部保留（认知型，spec 明文「先保留全部」，不受预算截断——
+           预算紧张时压缩的是闲聊，不是认知）；
+        ② 0.4–0.8 按时间近远填充剩余预算；
+        ③ < 0.4 只在预算仍充裕时保留（通常不进 L1，靠检索）。"""
         items = sorted(self.all(), key=lambda x: x["date"], reverse=True)
         kept, used = [], 0
         for it in items:
             if l1_keep_always(it["salience"]):
                 kept.append(it)
                 used += len(it["text"])
-        for it in items:
-            if it in kept or it["salience"] < L1_FILL_FLOOR:
-                continue
-            if used + len(it["text"]) > max_chars:
-                break
-            kept.append(it)
-            used += len(it["text"])
+        for floor in (L1_FILL_FLOOR, 0.0):   # ②0.4–0.8 先填；③<0.4 预算有余再填
+            for it in items:
+                if it in kept or it["salience"] < floor:
+                    continue
+                if it["salience"] >= L1_KEEP_ALWAYS:
+                    continue
+                if used + len(it["text"]) > max_chars:
+                    break
+                kept.append(it)
+                used += len(it["text"])
         return sorted(kept, key=lambda x: (x["date"], x.get("slot") or ""))
 
     # ---------- 辅助 ----------

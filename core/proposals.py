@@ -2,13 +2,14 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""提案账（ProposalStore）：提议与执行分离。见 spec/05-ports.md §4
+"""提案账（ProposalStore）：提议与执行分离。见 spec/05-ports.md §3
 
-骨架沿用裁决五算子的纪律：LLM 只出提案，机械校验把门，执行必须另走一步
+骨架沿用约束五算子的纪律：LLM 只出提案，机械校验把门，执行必须另走一步
 （且须经约束通道批准），每一步都落账。账本本身只追加：每行是一次状态
 迁移（submitted / decided / executed），当前状态由同一 id 的迁移折叠得出。
 
-闭世界：提案 id 只认本账里出现过的——查无此 id 一律拒绝并计数，不猜。
+闭世界：提案 id 只认本账里出现过的——get/查无此 id 一律响亮报错并计数，
+不猜、不静默返回 None（可选查找用 find()）。
 """
 import json
 import os
@@ -76,11 +77,20 @@ class ProposalStore:
         return state
 
     def get(self, proposal_id: str):
+        """取提案当前态（闭世界）：查无此 id 响亮报错。可选查找用 find()。"""
         st = self._fold().get(proposal_id)
-        if st:
-            st.setdefault("id", proposal_id)
-            st["schema_version"] = SCHEMA_VERSION
+        if not st:
+            raise ProposalError("查无此提案（闭世界）：%s" % proposal_id)
+        st.setdefault("id", proposal_id)
+        st["schema_version"] = SCHEMA_VERSION
         return st
+
+    def find(self, proposal_id: str):
+        """可选查找：存在返回当前态，不存在返回 None（不报错）。"""
+        try:
+            return self.get(proposal_id)
+        except ProposalError:
+            return None
 
     def all(self) -> list:
         state = self._fold()

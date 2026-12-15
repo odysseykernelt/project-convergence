@@ -2,12 +2,15 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""约束层（ConstraintLayer）：唯一的写通道。见 spec/05-ports.md §5
+"""约束层（ConstraintLayer）：唯一的写通道。见 spec/05-ports.md §4
 
-产品哲学：autopilot 默认开着，杆一直在人手里。「使用者确认」（QQ 宿主）与
-「用户点按钮」（驾驶舱宿主）是同一审批接点的两个前端，收敛到这里。
+产品哲学：autopilot 默认开着，杆一直在人手里。聊天里的用户确认与
+驾驶舱里的用户点按钮是同一审批接点的两个前端，收敛到这里。
 本层不直接改任何记忆数据——只把约束/裁定写成事件，进哈希链账本
 （复用 L0 的 EventLog，instance 固定为 constraints，算法零改动）。
+约束账是机器内部账本：kind 用本层白名单（构造 EventLog 时传入
+allowed_kinds 扩展 L0 缺省枚举），visibility/portability 取合法枚举值
+private/core（机器内部记录，不对团队/全局开放，也不出实例）。
 
 策略值（滑杆）的消费者按 key 自取快照；本层只保证：每次调参有账、
 有操作者、有时刻，事后可回放「谁在哪一刻把杆拨到哪」。
@@ -18,7 +21,7 @@ from .l0 import EventLog
 
 CONSTRAINT_INSTANCE = "constraints"
 
-# 事件 kind 白名单（EventLog.append 不限 kind，这里收口）
+# 事件 kind 白名单（构造 EventLog 时注册为该账本的 allowed_kinds）
 KIND_PIN = "pin"            # 钉住：目标不再参与衰减/合并/沉底
 KIND_VETO = "veto"          # 否决：目标此后不得再被同类操作触碰
 KIND_APPROVE = "approve"    # 批准提案
@@ -38,7 +41,7 @@ class ConstraintLayer:
     def __init__(self, path: str, proposals=None):
         # proposals 可选接：给了才开放 approve/reject（决定回写提案账）；
         # 没给时裁定类调用响亮报错，不静默吞掉。
-        self.eventlog = EventLog(path, CONSTRAINT_INSTANCE)
+        self.eventlog = EventLog(path, CONSTRAINT_INSTANCE, allowed_kinds=_KINDS)
         self.proposals = proposals
         self._lock = threading.Lock()
 
@@ -49,7 +52,7 @@ class ConstraintLayer:
             raise ConstraintError("未知约束操作 %r，只允许：%s" % (kind, " / ".join(_KINDS)))
         with self._lock:
             rec = self.eventlog.append(kind, content, actor=actor, meta=meta,
-                                       visibility="internal", portability="none")
+                                       visibility="private", portability="core")
         return rec
 
     def pin(self, target: str, *, actor: str, reason: str = "") -> dict:

@@ -2,7 +2,7 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""锚（anchor）：摘要回到原文的地址。见 spec/01-l0-event-log.md §4
+"""锚（anchor）：摘要回到原文的地址。见 spec/01-l0-event-log.md §4.5
 
 四种形态（越靠前越稳）：
 - quote   原话：逐字引用，不依赖任何文件或环境

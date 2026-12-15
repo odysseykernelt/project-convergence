@@ -2,7 +2,7 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""runtime.msgseg —— 消息段/聊天记录（转发）处理（S1 批，自 coc_pc_napcat.py 机械搬移）。
+"""runtime.msgseg —— 消息段/聊天记录（转发）处理（ 批，自 coc_pc_napcat.py 机械搬移）。
 
 - 聊天记录节点解析：_forward_nodes / _format_forward_nodes
   （随迁纯 helper：_seg_to_text / _parse_node_message / format_msg_time，

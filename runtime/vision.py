@@ -2,13 +2,13 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""runtime.vision —— 图像识别链路（S1 批，自 coc_pc_napcat.py 机械搬移）。
+"""runtime.vision —— 图像识别链路（ 批，自 coc_pc_napcat.py 机械搬移）。
 
 - 图片段提取：_ImgSeg / extract_image_segments
 - 下载与预处理：download_image / preprocess_image_bytes / _looks_like_image 等
 - 识别入口：本地 Ollama（recognize_image_ollama）、云端 OpenAI 兼容（recognize_image_cloud）、
   路由 recognize_image、线程池串行化异步入口 recognize_image_async
-- VL_* / OLLAMA_BASE / IMG_HEADERS / NAPCAT_DIR 常量随批迁入 runtime/config.py（S1）
+- VL_* / OLLAMA_BASE / IMG_HEADERS / NAPCAT_DIR 常量随批迁入 runtime/config.py
 
 coc_pc_napcat.py 经 `from runtime.vision import ...` 回接。
 纯机械搬移，逻辑零改动（拆分批红线）。
@@ -552,7 +552,7 @@ def recognize_image_cloud(image_url: str, prompt: str, file_id: str = "",
 
 
 def vision_enabled() -> bool:
-    """图片识别是否可用（S4 批自 coc_pc_napcat.py 机械搬移，runtime/space.py 使用）"""
+    """图片识别是否可用（ 批自 coc_pc_napcat.py 机械搬移，runtime/space.py 使用）"""
     if VL_PROVIDER == "ollama":
         return bool(VL_MODEL and OLLAMA_BASE)
     return bool(VL_API_KEY and VL_API_URL and VL_MODEL)

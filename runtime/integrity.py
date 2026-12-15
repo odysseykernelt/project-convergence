@@ -2,7 +2,7 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""runtime.integrity —— 记忆文件完整性哈希链（P20）+ P9 恢复指令（S9 拆分自 coc_pc_napcat.py，2026-11-21）。逻辑零改动，仅物理搬移。"""
+"""runtime.integrity —— 记忆文件完整性哈希链+  恢复指令（ 拆分自 coc_pc_napcat.py，2026-11-21）。逻辑零改动，仅物理搬移。"""
 
 import hashlib
 import json
@@ -13,22 +13,22 @@ from runtime.logging_sec import log_msg
 from runtime.webfetch import now_bj_str
 from runtime.common import _ctr
 
-# S9 偏差修正（见拆分报告）：_recovery_notice_prepare 函数体逐字保留，其中要读 SESSIONS_JSONL
-# （原文留档账本）取最后一条留档。该常量定义在 runtime.diary（M4 常量区），而 diary 已 import
+#  偏差修正（见拆分报告）：_recovery_notice_prepare 函数体逐字保留，其中要读 SESSIONS_JSONL
+# （原文留档账本）取最后一条留档。该常量定义在 runtime.diary（ 常量区），而 diary 已 import
 # 本模块的 _integrity_seal_record——本模块反向 import diary 会成环，故按同表达式在此本地定义
 # 一份（值恒等；diary 侧定义逐字不动、作为唯一定义点，本处仅为打破依赖环的只读副本）。
 SESSIONS_JSONL = os.path.join(AGENT_MEMORY_DIR, "sessions.jsonl")
 
-# =====================【P20 账本防手改——哈希链（轻量版）】=====================
-# 方案 §3.2：L2/sessions 每次落盘算整文件 SHA-256 链（上轮链头 + 本轮内容），链头进日志；
+# =====================【 账本防手改——哈希链（轻量版）】=====================
+# 方案 ：L2/sessions 每次落盘算整文件 SHA-256 链（上轮链头 + 本轮内容），链头进日志；
 # 文件在封链后被手改 → 下一轮启动校验即告警。纯机械零 LLM。
 # 诚实边界（轻量版定位）：integrity.json 是旁证不是保险柜——手改者连它一起伪造则发现不了；
-# 防的是"无意识误改/工具误写/运行间隙手改"，防篡改完整版（逐行哈希链）等 convergence M3a 迁移落。
+# 防的是"无意识误改/工具误写/运行间隙手改"，防篡改完整版（逐行哈希链）等 convergence  迁移落。
 # 对账失败降级为告警不拒启动（与 JSONL 尾行防护同哲学）；确认后按当前内容续链、rebuild 计数留痕。
 INTEGRITY_FILE = os.path.join(AGENT_MEMORY_DIR, "integrity.json")
 # A3（2026-11-20）：watch 扩容——L3（人格核心）/activity_trace 入链（此前只罩 L2+sessions，
 # 最不该裸奔的 L3 被改/被截断无任何检测）。封链点在 _save_l3/_save_activity_trace。
-# agent_notes.md 暂不入链：写路径多（annotate/write_note 等），全接封链改动面大，等 M3a 迁移统一做。
+# agent_notes.md 暂不入链：写路径多（annotate/write_note 等），全接封链改动面大，等  迁移统一做。
 _INTEGRITY_WATCH = ("L2_long_term.json", "sessions.jsonl", "L3_core.json", "activity_trace.json")
 
 
@@ -45,7 +45,7 @@ def _integrity_load() -> dict:
 
 
 def _integrity_save(d: dict) -> None:
-    # A1（2026-11-20）：链状态文件自身也原子写——integrity.json 半截会让 _integrity_load
+    # （2026-11-20）：链状态文件自身也原子写——integrity.json 半截会让 _integrity_load
     # 静默返回 {} → 下次启动全部文件重新打 baseline，链的"篡改可见"就被一次崩溃洗掉。
     try:
         tmp = INTEGRITY_FILE + ".tmp"
@@ -92,11 +92,11 @@ def _startup_integrity_check() -> None:
     告警不拒启动（人工对账兜底），确认后按当前内容续链（integrity_rebuild 留痕）。"""
     st = _integrity_load()
     heads = []
-    # 批 B（2026-11-30，§2.5①）：笔记索引入完整性检查圈——文件在项目根不在 agent_memory/，
+    # 笔记索引入完整性检查圈——文件在项目根不在 agent_memory/，
     # 延迟 import 取单一来源路径（notes 顶层 import integrity，模块级反向 import 会成环）；
     # os.path.join 对绝对路径返回其自身，封链/校验逻辑零改动兼容。
-    # 批 H（2026-12-12，§4.9①）：笔记正文（agent_notes.md）入圈——条件⑤落点：
-    # 指纹只记机器的（整文件哈希链），正文一个字不替使用方动，改动只告警到开发者
+    # 笔记正文（agent_notes.md）入圈——
+    # 指纹只记机器的（整文件哈希链），正文一个字不替使用方动，改动只告警到部署者
     # （log_msg→bot.log，不进每轮注入），确认后按当前内容续链。
     _watch = list(_INTEGRITY_WATCH)
     try:
@@ -147,7 +147,7 @@ def _startup_integrity_check() -> None:
         log_msg("[完整性] 启动校验 " + " ".join(heads))
 
 
-# =====================【P9 恢复指令（要留话，只留事实）】=====================
+# =====================【 恢复指令（要留话，只留事实）】=====================
 # "上次断在 X 点，账本最后一条是 Y"——不要机器替使用方报平安的口吻。
 # 异常中断判定：上一次启动后没写过关停记录（进程没走到 finally——被杀/崩溃/断电）。
 _LAST_SHUTDOWN_FILE = os.path.join(AGENT_MEMORY_DIR, "last_shutdown.json")

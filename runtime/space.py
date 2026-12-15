@@ -4,7 +4,7 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """runtime.space —— 私人空间（窗 / 纸 / 门 / 画）+ 时间胶囊日期卡。
 
-自 coc_pc_napcat.py 机械搬移（S4 批，2026-11-21），函数体逐行一致，仅新增：
+自 coc_pc_napcat.py 机械搬移（ 批，2026-11-21），函数体逐行一致，仅新增：
 1) 顶部集中 import；
 2) 常量（SPACE_*/CAPSULE_CARD_FILE 等）经 from .config import * 取用
   （原 __file__ 相对路径已在 config.py 改锚 PROJECT_ROOT，值不变）；
@@ -178,7 +178,7 @@ def _space_tail(path: str, n: int) -> list:
 
 
 def space_record_window(text: str, user_id: int, sender_name: str = "", group_id: int = 0):
-    """窗：只记开发者发来的内容；门关着就不采集（注意，这里静默跳过，不写任何东西）"""
+    """窗：只记部署者发来的内容；门关着就不采集（注意，这里静默跳过，不写任何东西）"""
     if not text or not DEVELOPER_QQ:
         return
     try:
@@ -193,7 +193,7 @@ def space_record_window(text: str, user_id: int, sender_name: str = "", group_id
         return
     _space_append_jsonl(SPACE_WINDOW_FILE, {
         "ts": now_bj_str(),
-        "who": sender_name or "开发者",
+        "who": sender_name or "部署者",
         "group": int(group_id or 0),
         "text": t[:SPACE_LINE_MAX_CHARS],
     })

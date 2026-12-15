@@ -2,18 +2,18 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""runtime.chatloop —— _chat_with_tools 工具循环心脏（S14 拆分，2026-11-22）。
+"""runtime.chatloop —— _chat_with_tools 工具循环心脏（ 拆分，2026-11-22）。
 
 从 coc_pc_napcat.py 机械搬出，逻辑零改动（拆分批禁改行为）。承载：
   - reset_external_url_tracker（每轮清空外部 URL 追踪器，webfetch 共享 set 的 .clear() 端）
-  - _clamp_line_numbers（P5 工具入口钳制：行号列表防巨型输入）
+  - _clamp_line_numbers（ 工具入口钳制：行号列表防巨型输入）
   - _chat_with_tools（Function Calling 循环：ops 装弹匣 → 工具执行分发 → 守卫三线对账 →
     账本锚登记/兑付 → 强制写笔记补唤 → 最终文本返回）
 
 依赖方向说明：coc（call_qa/call_qa_private）经顶部 from-import 调用本模块；
-本模块依赖 S0-S13 全部拆出模块（tools/ops/guards/notes/tiered/diary/space/ep_game/
+本模块依赖 - 全部拆出模块（tools/ops/guards/notes/tiered/diary/space/ep_game/
 probe/webfetch/llm/common/state/bili_host/anchor_evolution/ledger_anchor/source_ledger）。
-ops._startup_tool_consistency_check 的分发分支自读改为含本文件（S14 适配）。
+ops._startup_tool_consistency_check 的分发分支自读改为含本文件（ 适配）。
 """
 import asyncio
 import json
@@ -44,7 +44,7 @@ from runtime.guards import (_art_claim_in, _art_fake_ids, _annotate_art_claim, _
                             _ART_GUARD_LAST, _claim_violations, _annotate_claim, _sanitize_claim,
                             _CLAIM_GUARD_LAST, _quote_violations, _QUOTE_WRITE_HINT_RE,
                             _DRAW_SCAFFOLD_NONE, _DRAW_SCAFFOLD_OK, _CLAIM_READ_TOOLS,
-                            _GUARD_SWALLOW_RECEIPT,  # P21：守卫三连吞句（2026-12-01 批C）
+                            _GUARD_SWALLOW_RECEIPT,  # ：守卫三连吞句
                             guard_round_begin, guard_round_end, guard_trip,
                             guard_should_swallow, guard_swallowed)
 from runtime.ops import (_ops_dispatch_tools, _ops_handle, _ops_state, _OPS_LOST_PENDING,
@@ -57,7 +57,7 @@ from runtime.state import get_loop
 from runtime import ledger_anchor, anchor_evolution
 
 
-# _external_urls_in_turn / track_external_url 已迁至 runtime/webfetch.py（S3 拆分），
+# _external_urls_in_turn / track_external_url 已迁至 runtime/webfetch.py（ 拆分），
 # 经顶部 from-import 回接共享同一 set 对象，本文件 .clear() 与迭代照常生效
 
 
@@ -66,8 +66,8 @@ def reset_external_url_tracker() -> None:
     _external_urls_in_turn.clear()
 
 
-# =====================【P5 工具入口钳制】=====================
-# _clamp_int 已迁至 runtime/common.py（S8 拆分），经顶部 from-import 回接
+# =====================【 工具入口钳制】=====================
+# _clamp_int 已迁至 runtime/common.py（ 拆分），经顶部 from-import 回接
 
 
 def _clamp_line_numbers(lines, max_n: int = 20) -> list:
@@ -99,7 +99,7 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
     _ART_GUARD_LAST["memory_text"] = None
     _CLAIM_GUARD_LAST["fired"] = False
     _CLAIM_GUARD_LAST["memory_text"] = None
-    guard_round_begin()   # P21：本轮 dirty 标记清零（streak 清零在各出口做）
+    guard_round_begin()   # ：本轮 dirty 标记清零（streak 清零在各出口做）
     # 点6：每轮 AI 调用开始时清空外部来源 URL 追踪器
     reset_external_url_tracker()
     _avail_tools = set()    # D1：本轮请求实际携带的工具名——纠正语必须指向角色此刻真能调的东西
@@ -111,7 +111,7 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
     art_ok = False           # 本轮 draw_art 是否真的成功产出（用于拦截"嘴上画好了"）
     art_retry = 0            # 画作幻觉重来次数（最多 1 次）
     claim_retry = 0          # 产出声明幻觉重来次数（最多 1 次）
-    quote_retry = 0          # §2.6① 出口查（引用对账）重来次数（最多 1 次）
+    quote_retry = 0          #  出口查（引用对账）重来次数（最多 1 次）
     read_used = False        # F3 账本：本轮是否真的执行过读取类工具（"翻了/查了"对账用）
     wrote_note = False
     force_attempts = 0
@@ -150,7 +150,7 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
         try:
             data = llm_post(payload, 80)
         except Exception as e:
-            guard_round_end()   # P21：异常出口同样清零
+            guard_round_end()   # ：异常出口同样清零
             return f"【AI异常】{e}"
         choice = data.get("choices", [{}])[0]
         msg = choice.get("message", {})
@@ -177,9 +177,9 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
             # 拦截「胡编编号」：本轮没有成功的 draw_art，文本里却出现索引中不存在的画作编号
             if not art_ok and _art_claim_in(_final_text):
                 _reason = f"引用了不存在的画作编号 {','.join(_art_fake_ids(_final_text))}"
-                _streak = guard_trip("art")   # P21：本轮首次检出计 1 条 streak
+                _streak = guard_trip("art")   # ：本轮首次检出计 1 条 streak
                 if guard_should_swallow("art"):
-                    # P21 三连吞句：同一守卫连续第 N 条消息触发，纠正语教不会——吞句止损。
+                    #  三连吞句：同一守卫连续第 N 条消息触发，纠正语教不会——吞句止损。
                     # 用户拿到固定机械回执；记忆层照旧落标注版（_ART_GUARD_LAST 机制不变）。
                     log_msg(f"[画作幻觉] 连续{_streak}条消息触发，不再喂纠正语——吞句改发机械回执")
                     _ART_GUARD_LAST["fired"] = True
@@ -207,13 +207,13 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                     _ART_GUARD_LAST["fired"] = True
                     _ART_GUARD_LAST["memory_text"] = _annotate_art_claim(_final_text)
                     _final_text = _sanitize_art_claim(_final_text)
-                    _ctr("guard_art_blocked")   # P1/P3：守卫拦截计数（拦了）
+                    _ctr("guard_art_blocked")   # /：守卫拦截计数（拦了）
             # F3 产出声明对账：说"记了/翻了/调了/装上了"但本轮没有对应工具调用 → 拦下重来（最多 1 次）
             _viol = _claim_violations(_final_text, wrote_note, read_used, art_ok, _tool_ctx)
             if _viol:
-                _streak = guard_trip("claim")   # P21：本轮首次检出计 1 条 streak
+                _streak = guard_trip("claim")   # ：本轮首次检出计 1 条 streak
             if _viol and guard_should_swallow("claim"):
-                # P21 三连吞句（声明守卫当前 CLAIM_GUARD_ENABLED=False 处于关闭，接线 dormant，重开即生效）
+                #  三连吞句（声明守卫当前 CLAIM_GUARD_ENABLED=False 处于关闭，接线 dormant，重开即生效）
                 log_msg(f"[声明幻觉] 连续{_streak}条消息触发，不再喂纠正语——吞句改发机械回执")
                 _CLAIM_GUARD_LAST["fired"] = True
                 _CLAIM_GUARD_LAST["memory_text"] = _annotate_claim(_final_text, wrote_note, read_used, art_ok, _tool_ctx)
@@ -221,7 +221,7 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                 guard_swallowed("claim")
             elif _viol and claim_retry < 1:
                 claim_retry += 1
-                _ctr("guard_claim_blocked")   # P1/P3：守卫拦截计数（拦了）
+                _ctr("guard_claim_blocked")   # /：守卫拦截计数（拦了）
                 _kinds = "、".join(sorted({k for k, _ in _viol}))
                 log_msg(f"[声明幻觉] 未调用对应工具却声称已{_kinds}（{'；'.join(s[:30] for _, s in _viol[:3])}），拦下重来")
                 messages.append({"role": "assistant", "content": _final_text})
@@ -248,7 +248,7 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                 _CLAIM_GUARD_LAST["fired"] = True
                 _CLAIM_GUARD_LAST["memory_text"] = _annotate_claim(_final_text, wrote_note, read_used, art_ok, _tool_ctx)
                 _final_text = _sanitize_claim(_final_text, wrote_note, read_used, art_ok, _tool_ctx)
-            # §2.6① 出口查（引用对账）：日期/引语在上下文查无出处 → 拦下让角色先真翻（角色的补刀）。
+            #  出口查（引用对账）：日期/引语在上下文查无出处 → 拦下让角色先真翻。
             # v2 底本补工具调用参数：角色刚写进 annotate_note 的批注正文在 arguments 里，
             # 不拼进去就会把自己刚写的字当成无出处引用（2026-11-15 飞书实测）
             _q_backed = "\n".join(
@@ -283,7 +283,7 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                 _ctr("quote_gap")   # 漏网计数：重来一次后仍无出处的引用，审计日志兜底
                 log_msg(f"[引用对账] 重来后仍有无出处引用（{'；'.join(s for s, _ in _qviol[:3])}），计数放行")
             _LAST_FC_CALLS[:] = _round_call_names   # 3.3.h③：空轮=上轮没有调用工具（诚实账本）
-            guard_round_end()   # P21：本轮零检出的守卫 streak 清零
+            guard_round_end()   # ：本轮零检出的守卫 streak 清零
             return _final_text
         # 执行工具调用
         messages.append(msg)  # 保留 assistant 的 tool_calls 消息
@@ -405,7 +405,7 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                     _gp = int(args.get("page", 0) or 0)
                 except Exception:
                     _gp = 0
-                # P5 入口钳制：负数/巨型页码夹回正常区间，防循环扫描失控
+                #  入口钳制：负数/巨型页码夹回正常区间，防循环扫描失控
                 _gn = _clamp_int(_gn, 0, 200, 0)
                 _gs = _clamp_int(_gs, 0, 5000, 0)
                 _gp = _clamp_int(_gp, 0, 9999, 0)
@@ -460,7 +460,7 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                 result = read_importante(args.get("query", "") or "") or "（重要事件记录目前为空）"
                 log_msg(f"[重要事件] read_importante query={args.get('query', '')!r} 返回 {len(result)} 字")
             elif func_name == "read_changelog":
-                # P5：mode 非法自动回落粗览；输出钳 12000 字
+                # ：mode 非法自动回落粗览；输出钳 12000 字
                 result = read_changelog(args.get("mode") or "粗览")
             elif func_name == "read_notes":
                 result = read_notes(args.get("query", "") or "")
@@ -477,7 +477,7 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                 log_msg(f"[原文回查] recall_sessions query={args.get('query', '')!r} 返回 {len(result)} 字")
             elif func_name == "read_note_entries":
                 try:
-                    # P5 入口钳制：行号列表 → 正整数、去重、最多20条（LLM 传参不可信）
+                    #  入口钳制：行号列表 → 正整数、去重、最多20条（LLM 传参不可信）
                     entries = _notes_index.read_entries(_clamp_line_numbers(args.get("lines", [])), part="note")
                     if not entries:
                         result = "（未找到对应行号的条目，可用 ref 传描述/序数——「我刚写的那条」「第2条」）"
@@ -494,7 +494,7 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                     result = f"读取笔记全文失败：{e}"
             elif func_name == "read_importante_entries":
                 try:
-                    # P5 入口钳制：同 read_note_entries
+                    #  入口钳制：同 read_note_entries
                     entries = _importante_index.read_entries(_clamp_line_numbers(args.get("lines", [])), part="importante")
                     if not entries:
                         result = "（未找到对应行号的条目，可用 ref 传描述/序数——「我刚写的那条」「第2条」）"
@@ -534,7 +534,7 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                 log_msg(f"[时间树] read_timeline month={args.get('month')!r} 返回 {len(result)} 字")
             elif func_name == "read_threads":
                 # 话题目录（批次 T 后半 + T3 翻页，2026-11-25）：某话题逐条目录——先看地图再按条翻原文
-                # N2 启用批（2026-12-12）：layer=L3 翻核心认知全部事实（含未常驻展示的——条件⑥）
+                # N2 启用批（2026-12-12）：layer=L3 翻核心认知全部事实（含未常驻展示的——）
                 if str(args.get("layer") or "").strip().upper() == "L3":
                     result = read_l3_facts_text(
                         tiered_memory.l3_core.get("facts", []),
@@ -591,7 +591,7 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
             elif func_name == "read_notes_full":
                 try:
                     _mc = args.get("max_chars")
-                    # P5 入口钳制：整本通读的字数上限夹回 [200, TXT_FULL_READ_MAX_CHARS]
+                    #  入口钳制：整本通读的字数上限夹回 [200, TXT_FULL_READ_MAX_CHARS]
                     result = read_notes_full(_clamp_int(_mc, 200, TXT_FULL_READ_MAX_CHARS, TXT_FULL_READ_MAX_CHARS))
                     log_msg(f"[笔记全文] read_notes_full 返回 {len(result)} 字")
                 except Exception as e:
@@ -599,7 +599,7 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
             elif func_name == "read_importante_full":
                 try:
                     _mc = args.get("max_chars")
-                    # P5 入口钳制：同上
+                    #  入口钳制：同上
                     result = read_importante_full(_clamp_int(_mc, 200, TXT_FULL_READ_MAX_CHARS, TXT_FULL_READ_MAX_CHARS))
                     log_msg(f"[重要事件全文] read_importante_full 返回 {len(result)} 字")
                 except Exception as e:
@@ -755,7 +755,7 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
         payload = {"model": MODEL_THINK, "messages": messages, "temperature": temperature}
         _txt = llm_post(payload, 80)["choices"][0]["message"]["content"]
         if not art_ok and _art_claim_in(_txt or ""):
-            _streak = guard_trip("art")   # P21：收尾轮检出也计 streak
+            _streak = guard_trip("art")   # ：收尾轮检出也计 streak
             if guard_should_swallow("art"):
                 log_msg(f"[画作幻觉] 收尾轮连续{_streak}条消息触发——吞句改发机械回执")
                 _ART_GUARD_LAST["fired"] = True
@@ -770,7 +770,7 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                 _txt = _sanitize_art_claim(_txt or "")
         _cviol = _claim_violations(_txt or "", wrote_note, read_used, art_ok, _tool_ctx)
         if _cviol:
-            _streak = guard_trip("claim")   # P21：收尾轮检出也计 streak
+            _streak = guard_trip("claim")   # ：收尾轮检出也计 streak
             if guard_should_swallow("claim"):
                 log_msg(f"[声明幻觉] 收尾轮连续{_streak}条消息触发——吞句改发机械回执")
                 _CLAIM_GUARD_LAST["fired"] = True
@@ -783,8 +783,8 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                 _CLAIM_GUARD_LAST["fired"] = True
                 _CLAIM_GUARD_LAST["memory_text"] = _annotate_claim(_txt or "", wrote_note, read_used, art_ok, _tool_ctx)
                 _txt = _sanitize_claim(_txt or "", wrote_note, read_used, art_ok, _tool_ctx)
-        guard_round_end()   # P21：本轮零检出的守卫 streak 清零
+        guard_round_end()   # ：本轮零检出的守卫 streak 清零
         return _txt
     except Exception as e:
-        guard_round_end()   # P21：异常出口同样清零
+        guard_round_end()   # ：异常出口同样清零
         return f"【AI异常】{e}"

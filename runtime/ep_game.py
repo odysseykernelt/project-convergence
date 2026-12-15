@@ -2,7 +2,7 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""runtime.ep_game —— 《E.P》游玩记忆（正文读取 / 存档索引 / M5 泛化：档案卡+目录+账本）。
+"""runtime.ep_game —— 《E.P》游玩记忆（正文读取 / 存档索引 /  泛化：档案卡+目录+账本）。
 
 自 coc_pc_napcat.py 机械搬移（S5a 批，2026-11-21），函数体逐行一致，仅新增：
 1) 顶部集中 import；
@@ -77,7 +77,7 @@ def read_game_memory(recent: int = 0, segment: int = 0, page: int = 0) -> str:
 
 def read_game_checkpoint() -> str:
     """读取存档索引 checkpoint_index.json（只含事实指针，极小，用于先定位再决定是否翻正文）"""
-    _sync_game_checkpoint_archive()   # M5：顺手把最新存档归档进目录+账本（内容不变零写入）
+    _sync_game_checkpoint_archive()   # ：顺手把最新存档归档进目录+账本（内容不变零写入）
     try:
         path = os.path.join(DATA_ROOT, "checkpoint_index.json")
         if not os.path.exists(path):
@@ -106,8 +106,8 @@ def read_game_checkpoint() -> str:
         return f"读取失败：{e}"
 
 
-# ========= M5：游戏记忆泛化（档案卡 + checkpoint 目录 + JSONL 账本）=========
-# 形态（对应 AGENT_记忆系统方案 §5.3）：
+# ========= ：游戏记忆泛化（档案卡 + checkpoint 目录 + JSONL 账本）=========
+# 形态（对应 记忆系统设计）：
 #   · 档案卡：最近 GAME_PROFILE_ACTIVE_DAYS 天内玩过 → 注入一张 ~80 token 的小卡
 #     （累计场次 + 剧情推进指针）；超过窗口自动摘下，不占提示词。
 #     累计统计只依赖 checkpoint 的 session_no/segment 字段，不读 1.2MB 正文。

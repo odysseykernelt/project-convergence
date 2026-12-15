@@ -132,6 +132,16 @@ class TestAutonomy(Base):
         ok, why = auto.validate("block_destroy", {})
         self.assertFalse(ok, "算子白名单外拒绝")
 
+    def test_validate_edge_cases(self):
+        """spec/06 §2：rename 缺 old 必须拒；带首尾空白的撞车名 strip 后仍要拒。"""
+        auto, _, _ = self.autonomy()
+        ok, why = auto.validate("block_rename", {"new": "新名"})   # 缺 old
+        self.assertFalse(ok, "缺 old 的 rename 不许静默通过")
+        self.assertIn("非空", why)
+        ok, why = auto.validate("block_create", {"name": " " + REN + " "})
+        self.assertFalse(ok, "带空白的撞车名 strip 后必须被认出来")
+        self.assertIn("已占用", why)
+
     def test_validate_cap_rule(self):
         auto, _, _ = self.autonomy()
         ok, why = auto.validate("block_create", {"name": "第九块"})
@@ -185,6 +195,32 @@ class TestAutonomy(Base):
         with self.assertRaises(LexiconError):
             # 批准后旧名已不是现役名，执行前复验必须拦下
             auto.execute(st1["id"])
+
+    def test_metrics_counters(self):
+        """spec/05/06 规定计数：proposed / proposal_rejected / executed / guard_runs。"""
+        from core.ports import Metrics
+        metrics = Metrics()
+        auto, store, layer = self.autonomy(metrics=metrics)
+        st = auto.submit("block_create", {"name": "第九块", "merge_target": JUD})
+        self.assertEqual(metrics.snapshot().get("lexicon_proposed"), 1)
+        auto.submit("block_create", {"name": REN}, reason="撞名")
+        self.assertEqual(metrics.snapshot().get("lexicon_proposal_rejected"), 1)
+        layer.decide(st["id"], True, actor="developer")
+        auto.execute(st["id"])
+        self.assertEqual(metrics.snapshot().get("lexicon_executed"), 1)
+        auto.degradation_guard({REN: 6})   # ≥5 样本且 recall_hits 空 → recall_cold
+        snap = metrics.snapshot()
+        self.assertEqual(snap.get("lexicon_guard_runs"), 1)
+        self.assertGreaterEqual(snap.get("lexicon_alert", 0), 1,
+                                "6 条全在 REN 且零召回命中应出 alert")
+
+    def test_entropy_ignores_unresolved_bucket(self):
+        """未归档桶不是词块：不进熵与非零块统计（否则统计被未归档拖歪）。"""
+        auto, _, _ = self.autonomy()
+        counts = {"_未归档": 100, REN: 1, JUD: 1}
+        alerts = auto.degradation_guard(counts)
+        self.assertNotIn("entropy_low", [a["code"] for a in alerts],
+                         "词块非零块只有 2 个，不满足 ≥3 前提，不许因未归档桶误报")
 
     def test_rename_via_skeleton_keeps_labels(self):
         auto, store, layer = self.autonomy()

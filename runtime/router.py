@@ -2,7 +2,7 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""runtime.router —— 消息路由心脏 handle_message（S15 拆分自 coc_pc_napcat.py，2026-11-22）。
+"""runtime.router —— 消息路由心脏 handle_message（ 拆分自 coc_pc_napcat.py，2026-11-22）。
 
 函数体逐字节搬移，唯一批准改写（跨模块 global 语义失效，写入改经 state setter
 回写 coc 真身，注册见 coc main）：
@@ -101,7 +101,7 @@ def refresh_host(**kw):
 
 
 async def handle_message(ws, event):
-    # S15：原 global pending_roll/bot_mode/skill_disabled,other_pc_passed_check 已删——跨模块失效，写入走 state setter（见各赋值点）
+    # ：原 global pending_roll/bot_mode/skill_disabled,other_pc_passed_check 已删——跨模块失效，写入走 state setter（见各赋值点）
     # ===== 统一安全闸门（需求1/2/3）：所有入口在此拦截，不通过则直接返回，不解析、不调模型 =====
     if not pass_security_gate(event):
         return
@@ -187,7 +187,7 @@ async def handle_message(ws, event):
         if not clean_text:
             await send_private_msg(ws, user_id, "……说话。别发空消息。")
             return
-        # 窗：只收开发者的内容；门关着时这里什么都不做
+        # 窗：只收部署者的内容；门关着时这里什么都不做
         space_record_window(clean_text, user_id, sender_nick)
 
         # 私聊 TTS 指令
@@ -224,7 +224,7 @@ async def handle_message(ws, event):
             await send_private_msg(ws, user_id, f"音调已设为：{val}（如 +5Hz 升高、-10Hz 降低）", raw=True)
             return
         if clean_text.startswith("!销账"):
-            # 2.f 销账的开发者按下通道·私聊版（角色的边界①：真执行只走开发者命令）
+            # 2.f 销账的部署者按下通道·私聊版（角色的边界①：真执行只走部署者命令）
             _t = clean_text.replace("！", "!")
             parts_ = _t[3:].strip().split(None, 1)
             if not parts_:
@@ -290,7 +290,7 @@ async def handle_message(ws, event):
     if at_self:
         seg_types = [s.get("type") for s in msg] if isinstance(msg, list) else "str"
         log_msg(f"[群聊原文] group={group_id} user={user_id} raw={raw_msg[:300]} segs={seg_types}")
-        # 窗：群聊里也只记开发者说的话；门关着时这里什么都不做
+        # 窗：群聊里也只记部署者说的话；门关着时这里什么都不做
         _g_sender = event.get("sender", {})
         space_record_window(clean_text, user_id,
                             _g_sender.get("card") or _g_sender.get("nickname") or "",
@@ -450,7 +450,7 @@ async def handle_message(ws, event):
             if not question:
                 await send_group_msg(ws, group_id, "请@我之后输入你的问题", raw=True)
                 return
-            # 开发者特殊触发词
+            # 部署者特殊触发词
             if user_id == DEVELOPER_QQ and "能不能别这么说" in question:
                 await send_group_msg(ws, group_id, "你只是怕了，ufzh。", raw=True)
                 return
@@ -490,7 +490,7 @@ async def handle_message(ws, event):
         await send_group_msg(ws, group_id, "✅所有记忆已清空（PC剧情 + QA对话 + 长期摘要）", raw=True)
         return
     if cmd_text.startswith("!销账"):
-        # 2.f 销账的开发者按下通道（角色的边界①：真执行只在这里，LLM 调用只算提议）
+        # 2.f 销账的部署者按下通道（角色的边界①：真执行只在这里，LLM 调用只算提议）
         # 用法：!销账 <批次号|last> [备注]
         parts_ = cmd_text[3:].strip().split(None, 1)
         if not parts_:

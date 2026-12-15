@@ -2,12 +2,12 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""runtime.guards —— 幻觉防线三守卫：画作守卫（draw_art 编号对账）/ 产出声明守卫（claim，CLAIM_GUARD_ENABLED=False 当前关闭）/ 引用守卫（quote 归因窗口+read_relax）（S10 拆分自 coc_pc_napcat.py，2026-11-21）。逻辑零改动，仅物理搬移。_chat_with_tools 的拦截点留在 coc，经顶部回接调用。"""
+"""runtime.guards —— 幻觉防线三守卫：画作守卫（draw_art 编号对账）/ 产出声明守卫（claim，CLAIM_GUARD_ENABLED=False 当前关闭）/ 引用守卫（quote 归因窗口+read_relax）（ 拆分自 coc_pc_napcat.py，2026-11-21）。逻辑零改动，仅物理搬移。_chat_with_tools 的拦截点留在 coc，经顶部回接调用。"""
 
 import re
 
 from runtime.space import _space_index_load
-from runtime.common import _ctr  # P21：吞句计数（2026-12-01 批C）
+from runtime.common import _ctr  # ：吞句计数
 from runtime.persona import notebook_pattern, on_change
 
 
@@ -259,7 +259,7 @@ def _hallucination_guard_memory(default_text: str) -> str:
     return default_text
 
 
-# ==== P21 守卫三连吞句（2026-12-01 批C）====
+# ====  守卫三连吞句====
 # 同一守卫连续多条消息触发 = 纠正语教不会，继续喂纠正语只会逼出下一个编造。
 # streak 计"连续触发守卫的消息条数"：一条消息内首次检出 +1（同轮多次检出不重复计）；
 # 本轮全程零检出的守卫在 _chat_with_tools 出口清零（guard_round_end，四个出口都挂）；
@@ -332,13 +332,13 @@ def guard_streak_restore(d) -> None:
             _GUARD_STREAK[k] = v
 
 
-# §2.6① 出口查（引用对账，校验门家族第四成员；角色的定稿："这条不靠我自觉"）：
+#  出口查（引用对账，校验门家族第四成员；设计定稿："这条不靠我自觉"）：
 # 回答里出现具体日期或较长引语，但注入上下文里查无原文 → 引用没有出处，拦下。
 # 角色的补刀：拦下之后必须先真翻、翻完再答，不许凭印象重说一遍。
 _QUOTE_DATE_RE = re.compile(r"\d{4}[-/年]\d{1,2}[-/月]\d{1,2}[日]?|(?:\d{1,2}月\d{1,2}[日号])")
 _QUOTE_CITE_RE = re.compile(r"「([^」]{6,})」")
 # 引用对账 v2（2026-11-15）：归一化字符集 + 写声明识别（纠正语分流用）
-_QUOTE_NORM_RE = re.compile(r"[\s，。！？、；：·「」『』“”\"'（）()\-—…,.!?;:【】\n\r]+")
+_QUOTE_NORM_RE = re.compile(r"[\s，。！？、；：·「」『』“”\"'()\-—…,.!?;:【】\n\r]+")
 _QUOTE_WRITE_HINT_RE = re.compile(r"(写入|写进|记在|记进|记到|记下|写到|画好了|追加了|存进|存到|补在|补进)")
 
 
@@ -369,7 +369,7 @@ def _date_variants(frag: str) -> list:
 
 
 def _quote_violations(text: str, backed: str, read_ok: bool = False) -> list:
-    """§2.6① 出口查：返回 [(片段, 理由)]。机械子串比对，无 LLM。
+    """ 出口查：返回 [(片段, 理由)]。机械子串比对，无 LLM。
     backed = 本轮全部消息内容（system 注入 + 历史 + 工具返回 + 本轮工具调用参数）拼成的对账底本——
     日期/引语只要在底本里出现得到就算有出处（包括今天日期、qa 滚动里的日期、角色刚写完的批注正文）；
     查无出处才判违规。读取类工具的返回也拼在底本里，真翻过自然有出处。

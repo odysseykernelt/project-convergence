@@ -2,24 +2,24 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""runtime.state —— coc 与拆出模块共享的全局可变状态统一出口（S7 建立，2026-11-21）。
+"""runtime.state —— coc 与拆出模块共享的全局可变状态统一出口（ 建立，2026-11-21）。
 
 背景（coc-split-plan.md 原则2）：全局可变状态是最大耦合源。拆出模块不直接
 import coc 的模块级全局——from-import 是值拷贝，coc 侧重绑定后两边会分叉
 （先例：load_state 对 pending_sends 的整昵称绑定）——统一经本模块的
 getter/setter 访问，保证「同一对象引用」语义。
 
-当前承载（S7）：
+当前承载：
 - napcat_ws / main_loop：协议端连接与主事件循环引用
   （coc 的 handler / ws_server 写入，onebot 补发队列与 coc 各处读取）
 - pending_sends：待补发消息队列（load_state 会整昵称绑定，必须走 set_pending_sends）
 - save_state 挂钩：onebot 补发队列需要触发落盘，但 save_state 依赖 pc/qa_memory
-  等 S9/S11 才迁的状态、暂留 coc；启动时经 set_save_state_hook 注入。
-- qa_summary 读取挂钩（S9）：diary 的 _load_qa_rolling 做 M4 旧 blob 迁移判定要读 coc 的
+  等 / 才迁的状态、暂留 coc；启动时经 set_save_state_hook 注入。
+- qa_summary 读取挂钩：diary 的 _load_qa_rolling 做  旧 blob 迁移判定要读 coc 的
   qa_summary 现值（load_state 会整昵称绑定，from-import 会分叉）；coc main 在 load_state
   之后经 set_qa_summary_hook(lambda: qa_summary) 注入，diary 经 get_qa_summary() 现取。
 
-后续批次（S8-S11）的 qa_memory / pc dict 等共享可变对象迁入时沿用本模式。
+后续批次（-）的 qa_memory / pc dict 等共享可变对象迁入时沿用本模式。
 """
 
 _ws = None            # NapCat WebSocket 连接（handler 连接时置入，断开置 None）
@@ -73,7 +73,7 @@ def request_save_state() -> None:
 
 
 _qa_summary_fn = None   # coc 的 qa_summary getter（load_state 会重绑定，必须现取）
-_qa_summary_setter = None  # coc 的 qa_summary 写入回调（S12：summarize/clear_qa_summary 搬入 tiered 后回写用）
+_qa_summary_setter = None  # coc 的 qa_summary 写入回调（：summarize/clear_qa_summary 搬入 tiered 后回写用）
 
 
 def set_qa_summary_hook(fn) -> None:
@@ -83,14 +83,14 @@ def set_qa_summary_hook(fn) -> None:
 
 
 def get_qa_summary() -> str:
-    """旧摘要 blob 正文（M4 迁移判定用）。未注册时返回空串（防御）。"""
+    """旧摘要 blob 正文（ 迁移判定用）。未注册时返回空串（防御）。"""
     if _qa_summary_fn is not None:
         return _qa_summary_fn() or ""
     return ""
 
 
 def set_qa_summary_setter(fn) -> None:
-    """注册 qa_summary 写入回调（S12 建立，与 getter 对称；coc main 注册普通 def，内部 global 重绑定）"""
+    """注册 qa_summary 写入回调（ 建立，与 getter 对称；coc main 注册普通 def，内部 global 重绑定）"""
     global _qa_summary_setter
     _qa_summary_setter = fn
 
@@ -102,7 +102,7 @@ def set_qa_summary_value(v: str) -> None:
         _qa_summary_setter(v)
 
 
-_qa_memory_fn = None    # coc 的 qa_memory getter（load_state 会重绑定，必须现取，S12）
+_qa_memory_fn = None    # coc 的 qa_memory getter（load_state 会重绑定，必须现取，）
 
 
 def set_qa_memory_hook(fn) -> None:
@@ -119,7 +119,7 @@ def get_qa_memory() -> list:
     return []
 
 
-_bot_mode_fn = None     # coc 的 bot_mode getter（!mode 指令重绑定，S13）
+_bot_mode_fn = None     # coc 的 bot_mode getter（!mode 指令重绑定，）
 
 
 def set_bot_mode_hook(fn) -> None:
@@ -135,7 +135,7 @@ def get_bot_mode() -> str:
     return "qa"
 
 
-# ===== S15：coc 状态写入侧 hook（2026-11-22）=====
+# ===== ：coc 状态写入侧 hook（2026-11-22）=====
 # handle_message 拆入 router 后，跨模块 global 失效；写入经此回写 coc 真身。
 # 注册：coc main（与 set_bot_mode_hook 等注册点相邻）。读取侧 router 不读这 3 名（只写）。
 _bot_mode_setter = None

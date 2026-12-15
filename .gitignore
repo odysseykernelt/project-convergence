@@ -9,3 +9,11 @@ dist/
 build/
 *.egg-info/
 .venv/
+
+# 内部工作文档（不入库）
+memory-framework-vision.md
+memory-framework-prototype-scope.md
+memory-framework-special-and-experiment.md
+memory-landscape-2026-11-10.md
+agent-memory-audit-*.md
+.workbuddy/

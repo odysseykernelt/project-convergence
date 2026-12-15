@@ -22,7 +22,7 @@ import re
 
 from .config import BJ_TZ  # #4 重复常量合并（2026-11-22）：与 config 同源，timezone(timedelta(hours=8)) 同值
 
-READ_SPAN_MAX_ROWS = 120          # 单次最多翻回行数（P5 钳制家族）
+READ_SPAN_MAX_ROWS = 120          # 单次最多翻回行数（ 钳制家族）
 READ_SPAN_MAX_CHARS = 60000       # 单次翻回字符预算（对齐 MEM_FOLD_MAX_CHARS）
 
 
@@ -103,7 +103,7 @@ def anchor_label(entry):
 
 def read_ledger_span(l0_path, from_str, to_str=None, limit=40):
     """按时间窗翻 L0 流水账原文（read_ledger_span 工具本体，只读）。
-    返回带把握度标注的原文行；行数/字符双钳制（P5 家族）。"""
+    返回带把握度标注的原文行；行数/字符双钳制（ 家族）。"""
     ts_from = _parse_ts_arg(from_str)
     if ts_from is None:
         return ("⚠️时间窗要给：'YYYY-MM-DD HH:MM' 或 'YYYY-MM-DD'，"
@@ -160,8 +160,8 @@ def read_ledger_span(l0_path, from_str, to_str=None, limit=40):
     return "\n".join(out)
 
 
-# =====================【时间树（T1，2026-11-21）：全局显性骨架 + 逐天目录】=====================
-# 方案：project-thought/timeline-tree-research.md §四 + §6b。设计要点：
+# =====================【时间树（，2026-11-21）：全局显性骨架 + 逐天目录】=====================
+# 方案：设计研究笔记。设计要点：
 # - 骨架 = L0 聚合的查询视图（零新文件，缓存按天失效——MemForest 纪律：只刷当天，不重算历史）
 # - rolling 日行/月记（角色的叙事层）按日期前缀并进目录——叙事是角色的字，目录是机器聚合，两层不混写
 # - 「今天」在骨架首行可见（【当前时间】注入已有，这里补"过去在哪"的地图）——相对时间词的锚

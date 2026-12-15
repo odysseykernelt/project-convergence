@@ -77,7 +77,8 @@ if new.startswith(old) and len(new) > len(old):
 ```
 <slot_dir>/
   current.txt          # 当前版本正文（纯文本）
-  meta.json            # {version, updated_at, sha256, actor, reason, capacity, policy}
+  meta.json            # {version, created_at, updated_at, sha256, actor, reason, capacity, policy}
+  meta_history.jsonl   # 版本元信息流水（每归档一版追加一行；history() 只读它，不读正文）
   archive/
     0001_20261110_231500.txt
     0002_20261112_090100.txt
@@ -130,3 +131,6 @@ if new.startswith(old) and len(new) > len(old):
 | AC-L3-5 | `read()` | 返回完整正文，无截断 |
 | AC-L3-6 | 写入过程中进程被 kill | 要么旧版完整，要么新版完整，meta 与 current 一致 |
 | AC-L3-7 | `history(5)` | 列出最近 5 版元信息，无需读正文 |
+| AC-L3-8 | `capacity={"items": n}` 的槽位写入超量行数 | 被拒绝（条目上限口径） |
+| AC-L3-9 | 记录 `_atomic_write` 调用顺序 | 必须 归档 → current → meta（meta 最后写） |
+| AC-L3-10 | 删除 `current.txt` 后调 `history()` | 历史元信息仍完整列出（含 actor/reason/archived） |

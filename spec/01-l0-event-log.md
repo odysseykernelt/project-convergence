@@ -46,7 +46,7 @@ L0 是**唯一真相源**。所有其他层都可以重建，L0 不行——它�
 | `ts` | string | 是 | ISO 8601，必须带时区偏移 |
 | `instance` | string | 是 | 所属实例：`persona` / `task` / `world` 或自定义 |
 | `actor` | string | 是 | `user` / `agent` / 子 agent 的实例名 / `system` |
-| `kind` | string | 是 | `message` / `event` / `tool_result` / `note` / `state_change` |
+| `kind` | string | 是 | 缺省白名单：`message` / `event` / `tool_result` / `note` / `state_change`；专用账本（如约束账）可在构造时传入自己的白名单收窄或扩展 |
 | `content` | string | 是 | 原文，不得为摘要；允许为空串（如纯状态变更） |
 | `salience` | number | 是 | 0.0–1.0，规则见 `04-salience.md` |
 | `visibility` | string | 是 | `private` / `team` / `global` |
@@ -164,7 +164,10 @@ hash = "sha256:" + sha256(canonical.encode("utf-8")).hexdigest()
 | AC-L0-1 | 写入 3 条记录后重启进程再读 | 3 条 ID、hash 全部不变 |
 | AC-L0-2 | 手工修改第 2 条的 `content` | `verify()` 报第 2 条起断链 |
 | AC-L0-3 | 在两台机器上用同一份数据算 hash | 结果逐字节相同 |
-| AC-L0-4 | 插入新记录到中间位置（模拟重排） | 读取顺序仍按写入顺序，且 ID 不变 |
+| AC-L0-4 | 向文件中间插入一条伪造记录（模拟重排/篡改） | `verify()` 必须报断链，不许静默通过 |
 | AC-L0-5 | 引用一条记录 | 只出现 ID，不出现行号 |
-| AC-L0-6 | 写入过程中进程被 kill | 重启后要么完整一条，要么没有，不存在半行 |
-| AC-L0-7 | 用四种形态各写一个锚（含旧式纯 ID） | 原样保存；非法 `kind` 被拒；哈希链仍可通过校验 |
+| AC-L0-6 | 写入过程中进程被 kill | 重启后要么完整一条，要么没有；残缺半行必须被响亮发现（读取向） |
+| AC-L0-7 | 用四种形态各写一个锚（含旧式纯 ID） | 原样保存；非法锚 `kind` 被拒；哈希链仍可通过校验 |
+| AC-L0-8 | 写入 `kind`/`visibility`/`portability` 枚举外的值 | 写入侧校验拒绝（§2 三个枚举） |
+| AC-L0-9 | 按 `ts_from`/`ts_to` 时间范围过滤 | 只返回范围内记录，边界含入 |
+| AC-L0-10 | 混入一条其他实例的记录后 `verify(instance)` | 只核本实例链，不串实例 |

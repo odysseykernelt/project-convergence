@@ -2,7 +2,7 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""runtime.notes —— {{AGENT_NAME}} 私人笔记 agent_notes.md / 重要事件 / 索引驱动阅读 / 笔记批注（S8 拆分自 coc_pc_napcat.py，2026-11-21）。逻辑零改动，仅物理搬移。
+"""runtime.notes —— {{AGENT_NAME}} 私人笔记 agent_notes.md / 重要事件 / 索引驱动阅读 / 笔记批注（ 拆分自 coc_pc_napcat.py，2026-11-21）。逻辑零改动，仅物理搬移。
 
 - 常量区：NOTES_FILE / TXT_FULL_READ_MAX_CHARS / NOTES_COMPRESS_THRESHOLD / NOTES_CATALOG_MODE /
   时期查询正则 / 自动浮现开关群 / NOTE_MAX_CHARS / IMPORTANTE_FILE / IMPORTANTE_MAX_CHARS /
@@ -19,8 +19,8 @@ from runtime.llm import llm_post
 from runtime.state import get_ws, get_loop
 from runtime.webfetch import _external_urls_in_turn  # 与 coc 共享同一 set 对象
 from runtime.common import sanitize_inject, _ctr, _ctr_get, _hit_label, secret_find, _clamp_int  # annotate_note 入口钳制；_ctr_get 批 B 自愈差值读数
-from runtime.integrity import _integrity_seal_record  # 批 B（2026-11-30，§2.5①）：索引落盘封链入完整性检查圈
-from runtime import conv_core  # M3b（§4.5）：笔记条目 ID（nb_+≥10位hex，convergence 内核 new_id）
+from runtime.integrity import _integrity_seal_record  # 索引落盘封链入完整性检查圈
+from runtime import conv_core  # ：笔记条目 ID（nb_+≥10位hex，convergence 内核 new_id）
 
 import asyncio
 import datetime
@@ -37,16 +37,16 @@ import tempfile
 #   2. AI 写入一律「追加」（append），绝不覆盖、绝不重排已有内容。
 #   3. 【!clear / !清空 清对话记录】【记忆总结压缩 summarize_qa_memory】【服务重启】
 #      都绝对不许触碰、清空、重排、删除本文件。它与 bot_state.json 完全解耦。
-#   4. 本文件不参与任何自动清理；只有开发者本人确认后才可以手动压缩。
-#   5. 行数超过 NOTES_COMPRESS_THRESHOLD 时，仅「提醒开发者手动压缩」，绝不自动清。
-# 2026-11-14 二批 2.a：两个笔记（agent_notes.txt + COSA IMPORTANTE.txt）已机械合并为 agent_notes.md
-#（角色通读确认后才切的，旧 txt 原样留档不删）。正文一行未动，只加了标题/月份行。
+#   4. 本文件不参与任何自动清理；只有部署者本人确认后才可以手动压缩。
+#   5. 行数超过 NOTES_COMPRESS_THRESHOLD 时，仅「提醒部署者手动压缩」，绝不自动清。
+# 2026-11-14：两个笔记（agent_notes.txt + COSA IMPORTANTE.txt）已机械合并为 agent_notes.md
+#（旧 txt 原样留档不删）。正文一行未动，只加了标题/月份行。
 NOTES_FILE = os.path.join(DATA_ROOT, "agent_notes.md")  # 数据文件锚 DATA_ROOT（默认即代码目录）
-NOTES_INDEX_FILE = os.path.splitext(NOTES_FILE)[0] + ".index.json"  # 批 B（2026-11-30）：门牌号索引单一来源路径（在项目根不在 agent_memory/；读取已获开发者豁免）
+NOTES_INDEX_FILE = os.path.splitext(NOTES_FILE)[0] + ".index.json"  # 门牌号索引单一来源路径（在项目根不在 agent_memory/；读取已获人工核对放行）
 TXT_FULL_READ_MAX_CHARS = 40000  # 整本全文读取时单次返回上限（字），超出只返回最近部分
-NOTES_COMPRESS_THRESHOLD = 300   # 超过该行数时提醒开发者手动压缩（不自动清理）
+NOTES_COMPRESS_THRESHOLD = 300   # 超过该行数时提醒部署者手动压缩（不自动清理）
 _notes_last_remind_lines = 0     # 上次提醒时的行数，避免每次都重复提醒
-# M3 时期层：目录注入形态。"period"=按 月+主题 聚合的时期层（默认）；
+#  时期层：目录注入形态。"period"=按 月+主题 聚合的时期层（默认）；
 # 观察期内发现问题，改回 "event" 一键恢复旧的全量事件目录（回退开关）。
 NOTES_CATALOG_MODE = "period"
 
@@ -137,7 +137,7 @@ def _relevant_note_fragments(question: str) -> str:
         # B 三档话术（浮现侧）：只有拆词/部分命中的（无 3.0 强命中）加"好像是"——
         # 铁律②管未命中，"弱命中装强"是幻觉的另一入口。标注是 (查询,命中强度) 的纯函数（R2）。
         mark = "" if full_hit else "（好像是相关，未经你确认）"
-        # P15：浮现正文是注入出口——换行→␤、剥 bidi/控制字符，防记忆条目里夹带伪造指令行
+        # ：浮现正文是注入出口——换行→␤、剥 bidi/控制字符，防记忆条目里夹带伪造指令行
         parts.append(f"〔行{line_no} {ts} {e.get('type', '')}〕{mark}{sanitize_inject(body)}")
     if len(scored) > len(parts):
         _ctr("inj_frag_dropped", len(scored) - len(parts))   # 预算/条数砍掉浮现的条数（R10：截断可见）
@@ -149,7 +149,7 @@ def _relevant_note_fragments(question: str) -> str:
 
 
 def _period_layer_text(idx, empty_msg: str, label: str, tool_name: str, part: str = "") -> str:
-    """M3 时期层目录文本：按 月+主题 聚合，一行一个时期（条数+时间范围）。"""
+    """ 时期层目录文本：按 月+主题 聚合，一行一个时期（条数+时间范围）。"""
     periods = idx.list_periods(part=part)
     if not periods:
         return empty_msg
@@ -165,7 +165,7 @@ def _period_layer_text(idx, empty_msg: str, label: str, tool_name: str, part: st
 
 def _expand_period_text(idx, month: str, topic: str, tool_name: str,
                         entries_tool: str, label: str, part: str = "") -> str:
-    """M3 展开时期：事件级目录（行号+摘要+关键词，按时间倒序），供按行号读全文。"""
+    """ 展开时期：事件级目录（行号+摘要+关键词，按时间倒序），供按行号读全文。"""
     entries = idx.list_entries_filtered(month, topic, part=part)
     name = f"{month}月" + (f"·{topic}" if topic else "")
     if not entries:
@@ -183,7 +183,7 @@ def _expand_period_text(idx, month: str, topic: str, tool_name: str,
 
 
 def read_notes(query: str = "") -> str:
-    """读取 {{AGENT_NAME}} 私人笔记（M3 两层目录 + 召回）。
+    """读取 {{AGENT_NAME}} 私人笔记（ 两层目录 + 召回）。
     无 query：返回时期层目录（按 月+主题 聚合，一行一个时期）。
     query 为 'YYYY-MM' 或 'YYYY-MM·主题'：展开该时期的事件级目录（行号+摘要）。
     其他 query：软匹配召回相关条目的全文（快捷方式）。
@@ -260,7 +260,7 @@ def _notes_line_count() -> int:
 
 
 def _notify_notes_threshold(lines: int):
-    """笔记超过阈值时提醒开发者手动压缩（只提醒，绝不自动清理）"""
+    """笔记超过阈值时提醒部署者手动压缩（只提醒，绝不自动清理）"""
     global _notes_last_remind_lines
     # 行数回落到阈值以下（说明已手动压缩），重置提醒状态
     if lines < NOTES_COMPRESS_THRESHOLD:
@@ -337,7 +337,7 @@ def _note_normalize(s: str) -> str:
     """笔记去重用的归一化：小写、去空白、去常见标点"""
     s = (s or "").lower()
     s = re.sub(r"\s+", "", s)
-    s = re.sub(r"[，。、；：！？,.\!?;:'\"“”‘’（）()\[\]【】<>《》\-—…·]", "", s)
+    s = re.sub(r"[，。、；：！？,.\!?;:'\"“”‘’()\[\]【】<>《》\-—…·]", "", s)
     return s
 
 
@@ -465,7 +465,7 @@ def append_note(text: str, source: str, citation: str = "",
         # 旧 ACL 兜底逻辑随 txt 一同退役；md 的纪律靠 _insert_before_part2 只插不改 + 每日对账计数。
         start = _insert_before_part2(NOTES_FILE, text + "\n")
         lines = _notes_line_count()
-        # 批 H（2026-12-12，§4.9①）：笔记正文入链——正文一有机器写路径过手就封链续指纹。
+        # 笔记正文入链——正文一有机器写路径过手就封链续指纹。
         # 整文件哈希链，旁证不拒启动；正文零改字纪律不变（只插不改），链是给「谁动了」留下账。
         try:
             _integrity_seal_record(NOTES_FILE)
@@ -509,8 +509,8 @@ def append_note(text: str, source: str, citation: str = "",
 #   2. AI 写入一律「追加」（append），绝不覆盖、绝不重排已有内容。
 #   3. 【!clear / !清空】【记忆总结压缩 summarize_qa_memory】【服务重启】
 #      都绝对不许触碰、清空、重排、删除本文件。它与 bot_state.json 完全解耦。
-#   4. 本文件不参与任何自动清理；只有开发者本人确认后才可以手动整理。
-# 2026-11-14 二批 2.a：重要事件并入 agent_notes.md 的「第二部分」，文件级常量指向同一 md。
+#   4. 本文件不参与任何自动清理；只有部署者本人确认后才可以手动整理。
+# 2026-11-14：重要事件并入 agent_notes.md 的「第二部分」，文件级常量指向同一 md。
 # write_importante 仍追加到文件末尾（= 第二部分末尾）；第一部分末尾的写入见 append_note。
 IMPORTANTE_FILE = NOTES_FILE
 IMPORTANTE_MAX_CHARS = 600  # 重要事件单条上限（比普通笔记宽，允许完整记录前因后果）
@@ -632,8 +632,8 @@ class _IndexedTextFile:
 
     @staticmethod
     def _normalize_entry(e) -> None:
-        """M1：条目字段规范化，hits/last_hit/salience 缺省补齐（向后兼容旧索引）。
-        M3b（§4.5）：条目 ID 双寻址——id 缺失统一补发（nb_前缀+日期+≥10位hex，
+        """：条目字段规范化，hits/last_hit/salience 缺省补齐（向后兼容旧索引）。
+        ：条目 ID 双寻址——id 缺失统一补发（nb_前缀+日期+≥10位hex，
         conv_core.new_id）。_load_index 与 _auto_rebuild_index 都汇聚到本函数，
         所以补发天然覆盖两条路；已有 id 原样保留（不重发）。"""
         if not isinstance(e, dict):
@@ -645,7 +645,7 @@ class _IndexedTextFile:
             e["id"] = conv_core.new_id("nb")
 
     def inherit_ids_by_anchor(self, old_entries) -> int:
-        """M3b（§4.5）：索引重建后按 anchor 继承旧 ID。anchor=条目首行内容的
+        """：索引重建后按 anchor 继承旧 ID。anchor=条目首行内容的
         sha1（重建前后同一行不变），在 _resolve_entries 回填 anchor 之后调用：
         新条目 anchor 对得上旧条目 → 继承旧 id（ID 跨重建稳定，批注引用不断链）。
         对不上的保持 normalize 补发的新 id。返回继承条数。"""
@@ -663,7 +663,7 @@ class _IndexedTextFile:
         return n
 
     def resolve_line_by_id(self, entry_id: str):
-        """M3b（§4.5）：ID→当前真实行号（_resolve_entries 锚点重解析，插行/平移后
+        """：ID→当前真实行号（_resolve_entries 锚点重解析，插行/平移后
         仍指对那条）。查无返回 None——调用方自行决定回退行号还是拒绝。"""
         if not entry_id:
             return None
@@ -674,8 +674,8 @@ class _IndexedTextFile:
         return None
 
     def _save_index(self):
-        """M1：tmp+os.replace 同目录原子写，防中途崩溃截断索引。
-        批 B（2026-11-30，§2.5①）：落盘即封链入完整性检查圈（P20 启动校验据此对手改告警）。
+        """：tmp+os.replace 同目录原子写，防中途崩溃截断索引。
+        落盘即封链入完整性检查圈（启动校验据此对手改告警）。
         注意：封链算的是 self.index_path 的实际文件——冒烟临时实例路径不同，互不污染；
         活库路径的实例（_notes_index 单例）封的才是真实完整性账。"""
         sealed = False
@@ -699,9 +699,9 @@ class _IndexedTextFile:
             try:
                 _integrity_seal_record(self.index_path)
             except Exception:
-                pass  # 封链失败不影响索引落盘（旁证账本，P20 轻量版定位）
+                pass  # 封链失败不影响索引落盘（旁证账本， 轻量版定位）
 
-    # ---------- M2：提取即强化（衰减时钟重置，非计数累加） ----------
+    # ---------- ：提取即强化（衰减时钟重置，非计数累加） ----------
     @staticmethod
     def _activity_score(e: dict) -> float:
         """活动度 = 钉选(1.0) + 近因(last_hit 起 14 天半衰) + salience。仅作召回决胜项。"""
@@ -903,7 +903,7 @@ class _IndexedTextFile:
                         f"行 {picked}(kw{_cur_kw}/bg{_cur_bg}) → "
                         f"{_alt}(kw{_alt_kw}/bg{_alt_bg})")
                 picked = _alt
-                _ctr("heal_fixed")   # P1/P3：自愈计数（愈了），归零是常态、暴涨=索引又在错位
+                _ctr("heal_fixed")   # /：自愈计数（愈了），归零是常态、暴涨=索引又在错位
 
             cursor = picked
             new_anchor = self._anchor_of_norm(normed[picked - 1])
@@ -1039,7 +1039,7 @@ class _IndexedTextFile:
             })
         return catalog
 
-    # ---------- M3 时期层（月+主题 两层目录） ----------
+    # ----------  时期层（月+主题 两层目录） ----------
     def list_periods(self, part: str = "") -> list:
         """按「月+主题」聚合条目，一行一个时期。
         返回 [{key, month, topic, count, first, last}]，月份倒序、同期内条数多的在前。
@@ -1095,7 +1095,7 @@ class _IndexedTextFile:
 
     def read_entries(self, lines, part: str = "") -> list:
         """按行号读取对应条目全文（含±1行上下文），锚点定位。
-        M2：主动回查 = 提取 = 强化，回写 last_hit/hits。"""
+        ：主动回查 = 提取 = 强化，回写 last_hit/hits。"""
         file_lines = self._read_lines()
         resolved, _ = self._resolve_entries(file_lines)
         line_map = {}
@@ -1203,7 +1203,7 @@ class _IndexedTextFile:
                     self._save_index()
                     return e
         entries.append(entry)
-        self._normalize_entry(entry)   # M3b：新建条目统一补 id（nb_ 前缀，双寻址底册）
+        self._normalize_entry(entry)   # ：新建条目统一补 id（nb_ 前缀，双寻址底册）
         self._save_index()
         return entry
 
@@ -1230,7 +1230,7 @@ class _IndexedTextFile:
         return out
 
     def recent_entries(self, n: int = 8, part: str = "") -> list:
-        """§2.6① 最近原文：按 ts 降序取最近 n 条全文（"一天三四条的话能盖住两天连续"）。
+        """ 最近原文：按 ts 降序取最近 n 条全文（"一天三四条的话能盖住两天连续"）。
         与 pinned_entries 同款锚点定位读法；调用侧只取 content，不给行号（锚剥离 3.3.i）。"""
         file_lines = self._read_lines()
         resolved, _ = self._resolve_entries(file_lines)
@@ -1297,17 +1297,17 @@ class _IndexedTextFile:
 # ---------- 独立实例 ----------
 # 2.a 合并后两个笔记同属 agent_notes.md：一个文件一个索引（两份实例会互相漂移），别名共用（见下）。
 # 「重要事件」条目靠索引的 part 字段与第一部分区分（原 COSA IMPORTANTE.txt 的条目已带 part=importante）。
-# 导入期副作用（#5 登记）：实例化即读索引 JSON（_load_index），S8 设计性单例，失败有降级路径
+# 导入期副作用（#5 登记）：实例化即读索引 JSON（_load_index）， 设计性单例，失败有降级路径
 _notes_index = _IndexedTextFile(NOTES_FILE, NOTES_INDEX_FILE)
 _importante_index = _notes_index
 
 
 def verify_notes_index() -> dict:
-    """批 B（2026-11-30，§2.5① 笔记索引进 verify 管线）：启动对账入口。
+    """启动对账入口。
     全文重解析（_resolve_entries 自带锚点错位自愈 + persist 回写），返回对账读数：
     total=索引条目数 / ok=锚点解析成功 / missing=解析失败（错位且无法自愈）/
     healed=本次自愈条数 / error=异常文本。
-    missing>0 打响亮告警但**不拒启动**（与 P20 同哲学：人工对账兜底）。
+    missing>0 打响亮告警但**不拒启动**（与  同哲学：人工对账兜底）。
     边界：索引 json 与正文全文只用于行级比对与计数，正文内容不进任何日志/输出。"""
     try:
         before = _ctr_get("heal_fixed")
@@ -1371,7 +1371,7 @@ async def _auto_rebuild_index(indexed: "_IndexedTextFile", name: str):
         if not isinstance(data, dict) or "entries" not in data:
             log_msg(f"[索引重建] {name} AI输出缺少 entries 字段")
             return
-        _old_entries = list(indexed._index.get("entries") or [])   # M3b：重建前旧底册留底（ID 继承源）
+        _old_entries = list(indexed._index.get("entries") or [])   # ：重建前旧底册留底（ID 继承源）
         indexed._index = data
         # 2.a 合并笔记：part 字段不信任 LLM 输出，按「## 第二部分」标记行机械分配——
         # 标记行及之后=importante，之前=note。LLM 重建丢了这个字段，第二部分就永远召不回。
@@ -1379,11 +1379,11 @@ async def _auto_rebuild_index(indexed: "_IndexedTextFile", name: str):
         _part2_line = next((i + 1 for i, ln in enumerate(_rb_lines)
                             if ln.lstrip().startswith("## 第二部分")), None)
         for e in indexed._index.get("entries", []):
-            indexed._normalize_entry(e)   # M1：重建产物规范化，补齐 hits/last_hit/salience
+            indexed._normalize_entry(e)   # ：重建产物规范化，补齐 hits/last_hit/salience
             e["part"] = "importante" if (_part2_line and int(e.get("line") or 0) >= _part2_line) else "note"
         indexed._pending.clear()
         resolved, missing = indexed._resolve_entries(indexed._read_lines())
-        _inherited = indexed.inherit_ids_by_anchor(_old_entries)   # M3b：按 anchor 继承旧 ID（重建后批注引用不断链）
+        _inherited = indexed.inherit_ids_by_anchor(_old_entries)   # ：按 anchor 继承旧 ID（重建后批注引用不断链）
         indexed._save_index()
         log_msg(f"[索引重建] {name} 完成：header={data.get('header_end_line',0)}行, "
                 f"entries={len(data.get('entries',[]))}条（锚点定位 {len(resolved)} 条，未定位 {len(missing)} 条；ID 继承 {_inherited} 条）")
@@ -1407,7 +1407,7 @@ def _trigger_rebuild_if_drift(indexed: "_IndexedTextFile", name: str):
 
 
 def read_importante(query: str = "") -> str:
-    """读取重要事件记录（M3 两层目录 + 召回）。
+    """读取重要事件记录（ 两层目录 + 召回）。
     无 query：返回时期层目录（按 月+主题 聚合）；'YYYY-MM[·主题]'：展开时期；其他 query：召回全文。
     回退：NOTES_CATALOG_MODE 改回 "event" 即恢复旧的全量事件目录。"""
     _trigger_rebuild_if_drift(_importante_index, "COSA IMPORTANTE")
@@ -1543,7 +1543,7 @@ NOTE_ANNOTATE_MAX_CHARS = 200
 
 def annotate_note(line_no: int, note: str, why: str = "", entry_id: str = "") -> str:
     """在 agent_notes.md 指定条目行后面追加一条批注行（以 > 开头）。只插入，不改任何已有行。
-    M3b（§4.5）双寻址：entry_id 优先——ID 经锚点重解析出当前真实行号（中途插行/平移不咬手）；
+    双寻址：entry_id 优先——ID 经锚点重解析出当前真实行号（中途插行/平移不咬手）；
     ID 查无时回退 line_no 旧路径（chatloop 行号调用全兼容），两者都无效才拒。"""
     _eid = str(entry_id or "").strip()
     if _eid:
@@ -1595,7 +1595,7 @@ def annotate_note(line_no: int, note: str, why: str = "", entry_id: str = "") ->
             except OSError:
                 pass
             raise
-        # 批 H（2026-12-12，§4.9①）：批注也动了正文文件——同样封链续指纹
+        # 批注也动了正文文件——同样封链续指纹
         try:
             _integrity_seal_record(NOTES_FILE)
         except Exception as _se:

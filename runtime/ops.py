@@ -2,7 +2,7 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""runtime.ops —— 工具分发「ops 装弹匣」+ 账本锚中间层 + 启动一致性检查（S13 拆分，2026-11-22）。
+"""runtime.ops —— 工具分发「ops 装弹匣」+ 账本锚中间层 + 启动一致性检查（ 拆分，2026-11-22）。
 
 从 coc_pc_napcat.py 机械搬出，逻辑零改动（拆分批禁改行为）。承载：
   - OPS 装弹匣（OPS_IDLE_RESET_SEC/OPS_CORE_TOOLS/OPS_DOMAINS/OPS_TOOL_DEF/_ops_state/
@@ -10,7 +10,7 @@
   - 账本锚中间层（_ANCHOR_REGISTRY/_TOOL_META/_OPS_LOST_PENDING/_UNLOADED_WRITE_RISK/
     _tool_meta/_tool_meta_of/_anchor_register/_sanitize_receipt_anchors/_CN_NUM/_cn_num/
     _anchor_resolve/_anchor_miss_text/_anchor_apply_ref）
-  - _LAST_FC_CALLS（3.3.h③ 上轮实际调用工具名账本；coc/_chat_with_tools 与 S14 chatloop
+  - _LAST_FC_CALLS（3.3.h③ 上轮实际调用工具名账本；coc/_chat_with_tools 与  chatloop
     经 from-import 共享同一 list 对象，slice 赋值 mutate 原地生效）
   - _startup_tool_consistency_check（3.3.e 启动一致性：__file__ 自读本文件——分发分支
     func_name== 全在本文件内，语义与原 coc 自读等价）
@@ -34,7 +34,7 @@ from runtime.integrity import _recovery_notice_fragment
 from runtime.space import _space_door_read
 from runtime.state import get_bot_mode
 from runtime import anchor_evolution
-from runtime.tools import SEARCH_TOOLS, BILI_TOOLS, _BILI_TOOL_NAMES  # S13 补：_startup_tool_consistency_check 的 BILI 名集合
+from runtime.tools import SEARCH_TOOLS, BILI_TOOLS, _BILI_TOOL_NAMES  #  补：_startup_tool_consistency_check 的 BILI 名集合
 from runtime.bili_host import _bili_dynamic_tools
 
 
@@ -63,7 +63,7 @@ OPS_CORE_TOOLS = (
     "annotate_note",      # 2.j 笔记批注：角色改口的事实随口就来，工具必须常驻
     "revoke_source",      # 2.f 来源撤销：触发词「那批不算」必须永远够得着，进域装载会漏（边界①：调用=提议，执行归 !销账）
     "read_revoke_log",    # 2.f 销账清单：角色的边界③"清单必须可查"——常驻只读
-    "read_anchor_evolution",  # P25 锚演化账：角色随时看自己的锚动了多少——常驻只读，无建议（裁定④）
+    "read_anchor_evolution",  #  锚演化账：角色随时看自己的锚动了多少——常驻只读，无建议（裁定④）
     "source_ledger_stats",
 )
 
@@ -181,7 +181,7 @@ def _ops_state_line() -> str:
         + _revoke_state_fragment()
         + anchor_evolution.monthly_reminder_fragment()
         + _recovery_notice_fragment() +
-        # 防RP边界（研究报告P2，Carlini 记忆化依据）：犹豫出口金句撤出常驻状态头——
+        # 防RP边界（研究报告，Carlini 记忆化依据）：犹豫出口金句撤出常驻状态头——
         # 每轮重复注入的高暴露文案会被趋向逐字复读（培养口头禅/RP）。
         # 该规则的知情性由两处事件驱动通道承担：守卫纠正语（违规当轮机械指令）+ changelog（版本通报读一遍就过）。
         "改动条例：想知道「系统这边改了什么」，调 read_changelog（core 常驻）：mode=粗览/详细/历史；"
@@ -434,12 +434,12 @@ def _startup_tool_consistency_check():
     """3.3.e 启动一致性（DSH boot-crash triage 语义）：schema 注册表 ↔ 分发分支双向核对，
     漂移启动即报，不用等运行时才以「未知工具」暴露。纯机械比对，零 LLM。"""
     try:
-        # S13 适配：拆分后分发分支（func_name==）一分为二——本文件（_ops_handle）+
-        # coc 侧 _chat_with_tools 的执行分支（S14 迁 runtime/chatloop.py，与本文件同包同目录）。
+        #  适配：拆分后分发分支（func_name==）一分为二——本文件（_ops_handle）+
+        # coc 侧 _chat_with_tools 的执行分支（ 迁 runtime/chatloop.py，与本文件同包同目录）。
         # 原逻辑读 coc 全文，双文件拼接保持比对语义不变。
         _here = os.path.dirname(os.path.abspath(__file__))
         src = ""
-        for _p in (os.path.abspath(__file__), os.path.join(_here, "chatloop.py")):  # S14：chatloop 的执行分支迁出 coc（同包目录）
+        for _p in (os.path.abspath(__file__), os.path.join(_here, "chatloop.py")):  # ：chatloop 的执行分支迁出 coc（同包目录）
             with open(_p, "r", encoding="utf-8") as f:
                 src += f.read()
         dispatched = set(re.findall(r'func_name\s*==\s*"(\w+)"', src))

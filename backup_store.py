@@ -66,7 +66,7 @@ BACKUP_FILES = [
     ("agent_memory\\L3_core.json", "L3 人格核心（132 facts，2026-11-20 补入）"),
     ("agent_memory\\activity_trace.json", "活动线索（2026-11-20 补入）"),
     ("agent_memory\\L0_ledger.jsonl", "L0 流水账（2026-11-20 补入）"),
-    ("agent_memory\\integrity.json", "P20 哈希链状态（2026-11-20 补入）"),
+    ("agent_memory\\integrity.json", " 哈希链状态（2026-11-20 补入）"),
     ("agent_memory\\agent_preface.txt", "人格锚：自我前言"),
     ("agent_memory\\agent_profile.txt", "人设锚：外貌与固定设定"),
     ("agent_memory\\agent_rules.txt", "守则：操作纪律与约定"),
@@ -76,14 +76,14 @@ BACKUP_FILES = [
     # ---- 2026-11-30 补入：此前清单停在 11-20 ----
     ("agent_notes.md", "笔记正主（2026-11-14 两本合一后的第一人称原产层；此前只备了合并前的旧文件）"),
     ("agent_notes.index.json", "笔记索引（条目带稳定 ID nb_，批注的 ID 寻址靠它）"),
-    ("agent_memory\\L0_events.jsonl", "L0 镜像（带 ID + 哈希链，M3a）"),
+    ("agent_memory\\L0_events.jsonl", "L0 镜像（带 ID + 哈希链，）"),
     ("agent_memory\\changelog.md", "改动条例（机器侧账本）"),
     ("agent_memory\\revoke_log.jsonl", "销账清单（来源撤销留痕）"),
 ]
 
 # 目录清单：整个目录打成一个 zip 进包（恢复时解回原位）
 BACKUP_DIRS = [
-    ("agent_memory\\anchor_evolution", "锚演化账（逐字事实账 + 快照，P25）"),
+    ("agent_memory\\anchor_evolution", "锚演化账（逐字事实账 + 快照，）"),
     ("agent_memory\\profile_archive", "人设锚旧版留档"),
     ("agent_memory\\rules_archive", "守则旧版留档"),
     ("agent_memory\\preface_archive", "前言旧版留档"),

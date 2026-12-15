@@ -2,11 +2,11 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""runtime.bili_host —— B站功能（bili 包）宿主注入桥（S13 前置拆分，2026-11-22）。
+"""runtime.bili_host —— B站功能（bili 包）宿主注入桥（ 前置拆分，2026-11-22）。
 
 从 coc_pc_napcat.py 机械搬出，逻辑零改动（拆分批禁改行为）。
-bili_plan/00-MASTER.md §2.1：bili 包禁止 import 主文件，宿主能力经 bili.inject(host)
-注入后包内走 bili.HOST。本模块只做能力桥接（authorized 改动点见 bili_plan/03 §3）：
+bili 模块设计约定：bili 包禁止 import 主文件，宿主能力经 bili.inject(host)
+注入后包内走 bili.HOST。本模块只做能力桥接（authorized 改动点见 bili 模块设计约定）：
   - 会话上下文（_bili_session / _bili_note_session）：发分镜图 / 核实用户发言定位
   - 发图桥（_bili_send_image / _bili_send_images）：经 OneBot 群聊/私聊发图
   - LLM 桥（_bili_llm）：bili 侧独立小任务走主模型
@@ -14,7 +14,7 @@ bili_plan/00-MASTER.md §2.1：bili 包禁止 import 主文件，宿主能力经
   - bili.inject(host=...)：模块导入时注入（原来 coc 顶部区段执行时注入，时机略提前，
     bili.HOST 为引用容器、使用时才取值，无行为差异）
 
-对外 4 符号被 tools.py（analyze_video 分流）/ ops.py（bili 域装载）/ chatloop.py（S14）引用：
+对外 4 符号被 tools.py（analyze_video 分流）/ ops.py（bili 域装载）/ chatloop.py引用：
   _bili_dynamic_tools / _bili_tool_execute / _bili_note_session / _is_bili_url
 """
 import asyncio
@@ -40,8 +40,8 @@ from bili import surf as _bili_surf, watch as _bili_watch
 
 
 # =====================【B站功能（bili 包）宿主注入】=====================
-# bili_plan/00-MASTER.md §2.1：bili 包禁止 import 本文件，宿主能力经 bili.inject(host)
-# 注入后包内走 bili.HOST。本块只做能力桥接（authorized 改动点见 bili_plan/03 §3）：
+# bili 模块设计约定：bili 包禁止 import 本文件，宿主能力经 bili.inject(host)
+# 注入后包内走 bili.HOST。本块只做能力桥接（authorized 改动点见 bili 模块设计约定）：
 # 不触碰人格注入区、记忆读写函数与消息主循环。
 import bili
 from bili import browse as _bili_browse, config as _bili_config
@@ -140,7 +140,7 @@ def _is_bili_url(url) -> bool:
 
 
 def _bili_err_text(e: BaseException, verb: str) -> str:
-    """MASTER §6 错误三分类 → 统一话术（分发层专用，不抛栈给模型）。"""
+    """bili 模块的错误三分类 → 统一话术（分发层专用，不抛栈给模型）。"""
     if isinstance(e, _bili_net.InputError):
         return f"没法{verb}：{e}"
     if isinstance(e, _bili_net.BiliError):
@@ -311,7 +311,7 @@ def _bili_confirm_tool(args: dict) -> str:
 
 
 def _bili_tool_execute(func_name: str, args: dict) -> str:
-    """bili_* 工具统一分发：只读工具直调 bili 包；写操作走三重门；错误统一转 §6 话术。"""
+    """bili_* 工具统一分发：只读工具直调 bili 包；写操作走三重门；错误统一转统一话术。"""
     verb = {"bili_look": "看", "bili_look_zoom": "放大看", "bili_find": "搜",
             "bili_feed": "刷列表", "bili_comments": "看评论", "bili_surf": "逛",
             "bili_like": "点赞", "bili_fav": "收藏", "bili_comment": "发评论",
@@ -358,7 +358,7 @@ def _bili_tool_execute(func_name: str, args: dict) -> str:
         return _bili_err_text(e, verb)
 
 
-bili.inject(host={  # 导入期副作用（#5 登记）：宿主注入桥（S13 设计），bili 包 import 时即取宿主引用
+bili.inject(host={  # 导入期副作用（#5 登记）：宿主注入桥（ 设计），bili 包 import 时即取宿主引用
     "log": log_msg,
     "send_image": _bili_send_image,
     "visual_describe": None,          # 缺省：bili.visual 自行走 VL 链路（与主文件 VL_* 默认一致）

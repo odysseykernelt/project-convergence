@@ -2,7 +2,7 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""锚演化账本（P25）——机器只算账，使用方确认修改。
+"""锚演化账本——机器只算账，使用方确认修改。
 
 机器做的事：①锚变了就自动快照 ②逐字差异报告（动了哪里/多少处/ρk 幅度）
 ③每月提醒一次看账（看不看、动不动由使用方定）。
@@ -10,9 +10,9 @@
 规格（违一条即实现错误）：
 ① 节奏=「有事」触发：账随时算着，随时看；每月只提醒一次，不按自然月强推。
 ② 报告给逐字差异，不只给幅度数。
-③ （P9 合并，在 coc 侧实现）恢复指令只留事实。
+③ （ 合并，在 coc 侧实现）恢复指令只留事实。
 ④ 禁"建议修改"标注——报告只报事实（动了/新增/删除），永不写"建议改为"。
-⑤ ρk 不进任何别的账——不进每日对账、不进 P24 告警、不进任何分数，
+⑤ ρk 不进任何别的账——不进每日对账、不进 结构化告警、不进任何分数，
    独立 state.json。
 
 宪法③：机器只读锚、只建快照、只算账——锚的字一个都不改。
@@ -158,7 +158,7 @@ def diff_report() -> str:
         refresh_on_startup()
         st = _load_state()
         if not st.get("files"):
-            return "（锚演化账还没建起来——找不到锚文件，请报告开发者。）"
+            return "（锚演化账还没建起来——找不到锚文件，请报告部署者。）"
     parts = ["锚演化账（上次快照 vs 现在，只报事实——改什么、怎么改、改不改，全是你）："]
     rho_all = []
     total_spots = 0

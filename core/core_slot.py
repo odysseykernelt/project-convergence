@@ -11,26 +11,70 @@ import json
 import os
 import shutil
 
-from .ids import now_iso
+from .ids import now_iso, parse_ts
 
 
 class CoreSlotError(Exception):
     """写入被拒绝（容量、无变化、碎片追加、版本冲突）"""
 
 
+def _normalize_capacity(capacity) -> dict:
+    """统一容量口径：int 视为 chars；dict 取 {"chars", "items"}（均可缺省）。"""
+    if isinstance(capacity, dict):
+        out = {}
+        if capacity.get("chars") is not None:
+            out["chars"] = int(capacity["chars"])
+        if capacity.get("items") is not None:
+            out["items"] = int(capacity["items"])
+        if not out:
+            raise ValueError("capacity 至少要给 chars 或 items：%r" % (capacity,))
+        return out
+    if capacity is None:
+        raise ValueError("capacity 不得为空（chars 或 items 至少一项）")
+    return {"chars": int(capacity)}
+
+
 class CoreSlot:
-    def __init__(self, root: str, name: str, capacity_chars: int,
-                 policy: str = "rewrite-only", keep_versions: int = 20):
+    def __init__(self, root: str, name: str, capacity=None,
+                 policy: str = "rewrite-only", keep_versions: int = 20,
+                 capacity_chars=None):
+        """capacity：int（按字符）或 {"chars": int, "items": int}（条目数=非空行数，
+        条目上限只对按行组织的槽位有意义）。capacity_chars= 是旧用法关键字，
+        等价 capacity=<int>，保留兼容。"""
         self.root = root
         self.name = name
-        self.capacity_chars = int(capacity_chars)
+        if capacity is None and capacity_chars is not None:
+            capacity = capacity_chars
+        self.capacity = _normalize_capacity(capacity)
         self.policy = policy
         self.keep_versions = keep_versions
         self.dir = os.path.join(root, name.replace(".", os.sep))
         self.current_path = os.path.join(self.dir, "current.txt")
         self.meta_path = os.path.join(self.dir, "meta.json")
         self.archive_dir = os.path.join(self.dir, "archive")
+        # 版本元信息流水（每版一行，append-only）：history() 只读它和 meta.json，
+        # 不碰 current.txt——spec/03 §6「不需要读正文即可列出」
+        self.history_path = os.path.join(self.dir, "meta_history.jsonl")
         os.makedirs(self.archive_dir, exist_ok=True)
+
+    # ---------- 容量 ----------
+
+    @property
+    def capacity_chars(self):
+        """字符上限；未设 chars 的槽位返回 None（只有 items 上限）。"""
+        return self.capacity.get("chars")
+
+    def _check_capacity(self, content: str) -> None:
+        chars = self.capacity.get("chars")
+        if chars is not None and len(content) > chars:
+            raise CoreSlotError(
+                "超出容量：当前 %d 字，上限 %d 字，请先删减" % (len(content), chars))
+        items = self.capacity.get("items")
+        if items is not None:
+            n = sum(1 for ln in content.split("\n") if ln.strip())
+            if n > items:
+                raise CoreSlotError(
+                    "超出条目上限：当前 %d 条，上限 %d 条，请先删减" % (n, items))
 
     # ---------- 读 ----------
 
@@ -40,14 +84,17 @@ class CoreSlot:
             with open(self.current_path, "r", encoding="utf-8") as f:
                 content = f.read()
         meta = self._load_meta()
-        return {
+        out = {
             "content": content,
             "version": meta.get("version", 0),
             "updated_at": meta.get("updated_at"),
             "sha256": meta.get("sha256"),
-            "capacity": self.capacity_chars,
+            "capacity": dict(self.capacity),
             "policy": self.policy,
         }
+        if self.capacity_chars is not None:
+            out["capacity_chars"] = self.capacity_chars
+        return out
 
     def _load_meta(self) -> dict:
         if not os.path.exists(self.meta_path):
@@ -62,16 +109,13 @@ class CoreSlot:
 
     def write(self, content: str, actor: str, reason: str = "",
               base_version: int = None) -> dict:
+        """整篇重写。kwargs 与 spec/03 §2 的 opts 对应：actor/reason/base_version。"""
         if self.policy != "rewrite-only":
             raise CoreSlotError("M0 仅实现 rewrite-only，当前策略：%s" % self.policy)
 
         content = content or ""
         current = self.read()
-
-        if len(content) > self.capacity_chars:
-            raise CoreSlotError(
-                "超出容量：当前 %d 字，上限 %d 字，请先删减"
-                % (len(content), self.capacity_chars))
+        self._check_capacity(content)
 
         old = current["content"]
         if content == old:
@@ -91,6 +135,16 @@ class CoreSlot:
         archived = None
         if old:
             archived = self._archive(current["version"], current["updated_at"])
+            old_meta = self._load_meta()
+            self._append_history({
+                "version": current["version"],
+                "created_at": current["updated_at"],
+                "actor": old_meta.get("actor"),
+                "reason": old_meta.get("reason"),
+                "archived": archived,
+                "sha256": current["sha256"],
+                "length": len(old),
+            })
 
         # 2) 原子写新正文
         self._atomic_write(self.current_path, content)
@@ -99,11 +153,12 @@ class CoreSlot:
         new_version = current["version"] + 1
         meta = {
             "version": new_version,
+            "created_at": now_iso(),
             "updated_at": now_iso(),
             "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
             "actor": actor,
             "reason": reason,
-            "capacity": self.capacity_chars,
+            "capacity": dict(self.capacity),
             "policy": self.policy,
             "archived": archived,
             "length": len(content),
@@ -114,7 +169,10 @@ class CoreSlot:
         return {"version": new_version, "archived": archived, "length": len(content)}
 
     def _archive(self, version: int, updated_at: str) -> str:
-        stamp = (updated_at or now_iso()).replace(":", "").replace("-", "")[:15]
+        try:
+            stamp = parse_ts(updated_at or now_iso()).strftime("%Y%m%d_%H%M%S")
+        except ValueError:
+            stamp = now_iso().replace(":", "").replace("-", "").replace("T", "_")[:15]
         name = "%04d_%s.txt" % (version, stamp)
         dest = os.path.join(self.archive_dir, name)
         if os.path.exists(self.current_path):
@@ -129,6 +187,13 @@ class CoreSlot:
             except OSError:
                 pass
 
+    def _append_history(self, row: dict) -> None:
+        line = json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n"
+        with open(self.history_path, "a", encoding="utf-8", newline="\n") as f:
+            f.write(line)
+            f.flush()
+            os.fsync(f.fileno())
+
     def _atomic_write(self, path: str, text: str) -> None:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = path + ".tmp"
@@ -141,15 +206,33 @@ class CoreSlot:
     # ---------- 历史 ----------
 
     def history(self, limit: int = 10) -> list:
-        """列出最近若干版的元信息（不读正文）。"""
-        cur = self.read()
+        """列出最近若干版的元信息（spec/03 §6：不读正文）。
+
+        只读 meta.json 与 meta_history.jsonl，永不打开 current.txt——
+        current.txt 被删/损坏时历史仍完整可列。当前版在前，归档版在后。"""
+        meta = self._load_meta()
         out = []
-        files = sorted((f for f in os.listdir(self.archive_dir) if f.endswith(".txt")),
-                       reverse=True)
-        for f in files[:max(0, limit - 1)]:
-            ver = int(f.split("_", 1)[0]) if f.split("_", 1)[0].isdigit() else 0
-            out.append({"version": ver, "archived": os.path.join("archive", f)})
-        if cur["version"]:
-            out.insert(0, {"version": cur["version"], "updated_at": cur["updated_at"],
-                           "sha256": cur["sha256"], "length": len(cur["content"])})
-        return out[:limit]
+        if meta.get("version"):
+            out.append({
+                "version": meta.get("version"),
+                "archived": None,
+                "created_at": meta.get("created_at") or meta.get("updated_at"),
+                "actor": meta.get("actor"),
+                "reason": meta.get("reason"),
+                "sha256": meta.get("sha256"),
+                "length": meta.get("length"),
+            })
+        rows = []
+        if os.path.exists(self.history_path):
+            with open(self.history_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rows.append(json.loads(line))
+                    except json.JSONDecodeError:
+                        continue   # 历史流水单行损坏跳过，不拖垮列表
+        rows.sort(key=lambda r: r.get("version") or 0, reverse=True)
+        out.extend(rows)
+        return out[:max(0, limit)]

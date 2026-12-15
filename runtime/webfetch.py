@@ -2,7 +2,7 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""runtime.webfetch —— 网页内容安全层 + 联网搜索/抓取（S3 批，自 coc_pc_napcat.py 机械搬移）。
+"""runtime.webfetch —— 网页内容安全层 + 联网搜索/抓取（ 批，自 coc_pc_napcat.py 机械搬移）。
 
 - _strip_html / _sanitize_web_text：HTML 清洗 → 注入正则拦截 → 来源强制 → 边界符包裹
 - web_search：Tavily 搜索，自带追加式搜索账本（相同关键词命中缓存直接回放，省额度防幻觉）
@@ -127,7 +127,7 @@ def _sanitize_web_text(text: str, url: str, ts_override: str = "") -> str:
 
 
 # =====================【搜索账本：追加式记录每次 web_search，防重复搜索与结果幻觉】=====================
-# SEARCH_HISTORY_FILE 已迁至 runtime/config.py（S3 拆分，原 coc 内 __file__ 相对路径改锚
+# SEARCH_HISTORY_FILE 已迁至 runtime/config.py（ 拆分，原 coc 内 __file__ 相对路径改锚
 # PROJECT_ROOT，值不变），经顶部 import * 取用
 SEARCH_HIST_SCAN_LINES = 2000    # 查重/读目录时最多回扫的行数（防账本无限增长后拖慢）
 SEARCH_HIST_STALE_DAYS = 7      # 缓存命中超过 N 天提示"结果较旧"
@@ -240,7 +240,7 @@ def web_search(query: str, refresh: bool = False) -> str:
     自带搜索账本：相同关键词命中缓存直接返回历史结果（省额度、防重复搜索）；
     refresh=True 时跳过缓存强制刷新。"""
     if not TAVILY_API_KEY:
-        return "搜索功能未配置（缺少TAVILY_API_KEY），请联系开发者"
+        return "搜索功能未配置（缺少TAVILY_API_KEY），请联系部署者"
     query = (query or "").strip()
     if not query:
         return "搜索关键词为空"
@@ -288,7 +288,7 @@ def web_search(query: str, refresh: bool = False) -> str:
     return "\n-----\n".join(output)
 
 
-# =====================【fetch_url 安全抓取层（SSRF 防护，P0-2）】=====================
+# =====================【fetch_url 安全抓取层（SSRF 防护，）】=====================
 # 四步防护（缺一不可）：
 #   1) 协议/形式白名单：只允许 http/https，拒绝带凭据的 URL；
 #   2) 解析后判私网：回环/内网/链路本地(169.254)/保留/组播地址一律拒绝（显式列出，不赌版本口径）；

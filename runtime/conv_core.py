@@ -2,23 +2,22 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""runtime.conv_core —— convergence 内核落地件（M3 迁移 §4.5）。
+"""runtime.conv_core —— convergence 内核的宿主落地件。
 
 来源：C:\\project-convergence\\core\\（自家原型，37 用例全绿；spec/03-core-slot.md、
 spec/01-l0-event-log.md）。本模块按 AGENT 底线做了两处显式适配，其余逐字保留：
 
-  适配①（M3a）：new_id 随机段从 token_hex(3)=6 位提升到 token_hex(5)=10 位——
+  适配①：new_id 随机段从 token_hex(3)=6 位提升到 token_hex(5)=10 位——
       方案底线「ID ≥10 位 hex」（4 位实测 1000 块撞 6 个）；规范原文的 6 位是
       雏形期占位，AGENT 侧按底线收紧。
-  适配②（M3a）：新增 EventLog 适配层（canonical_bytes/record_hash/tail_guard_jsonl/
+  适配②：新增 EventLog 适配层（canonical_bytes/record_hash/tail_guard_jsonl/
       verify_chain）——AGENT 采用 legacy 双文件镜像方案（L0_ledger.jsonl 真相源不动 +
       L0_events.jsonl 带链影子），链根锚定 legacy 尾行 sha256，与内核「单文件全链」
       的差异是迁移期刻意保守化，验收通过后才谈切换。
 
-M3c 曾用 CoreSlot：L3 双写镜像容器（legacy L3_core.json 一直是真相源）。
-2026-11-29 按 P17 到期裁定撤回双写接线，本模块按裁定保留存档：CoreSlot 类不再被
-任何运行路径调用（仅 tools/smoke_m3c.py 对类本身做单元冒烟）；M3a/M3b 仍在用
-EventLog 适配层与 ids。
+ CoreSlot 曾被用作 L3 双写镜像容器（legacy L3_core.json 一直是真相源）。
+2026-11-29 撤回双写接线，本模块保留存档：CoreSlot 类不再被任何运行路径调用；
+EventLog 适配层与 ids 仍在用。
 """
 import datetime
 import hashlib
@@ -28,7 +27,7 @@ import secrets
 import shutil
 
 
-# ===================== EventLog（spec/01，M3a） =====================
+# ===================== EventLog（spec/01 适配层） =====================
 # legacy L0_ledger.jsonl（{role,content,ts} 裸行）仍是唯一真相源；带 ID+哈希链的
 # 新记录镜像进 L0_events.jsonl（schema/01 全字段）。链锚：首条带链记录的 prev_hash
 # = legacy 文件最后一完整行的 sha256（链根 visibly 长在旧库尾巴上，可对账）。
@@ -56,7 +55,7 @@ def tail_guard_jsonl(path: str) -> dict:
       尾部是残缺半行 → 坏尾段备份 .corrupt-<ts> + 截到最后一行边界 + 复核 + 告警不拒启动。
     返回 {"ok", "last_line", "last_obj", "last_raw_sha", "repaired",
           "truncated_bytes", "error"}。
-    last_raw_sha = 最后一完整行的字节 sha256（M3a 用它做新链的 legacy 锚）。"""
+    last_raw_sha = 最后一完整行的字节 sha256（ 用它做新链的 legacy 锚）。"""
     res = {"ok": True, "last_line": None, "last_obj": None, "last_raw_sha": "",
            "repaired": False, "truncated_bytes": 0, "error": ""}
     if not os.path.exists(path):
@@ -114,7 +113,7 @@ def tail_guard_jsonl(path: str) -> dict:
 
 
 def verify_chain(path: str):
-    """全链校验（spec/01 §5）：返回第一个坏记录 {"broken_id","line_no","why"}，完好返回 None。
+    """全链校验（spec/01 §4 哈希链）：返回第一个坏记录 {"broken_id","line_no","why"}，完好返回 None。
     无 hash 字段的行（legacy 段）跳过；hash 与内容不符或 prev_hash 断链即报。
     全文件 O(n) 扫描——校验工具用，不在每轮热路径上。"""
     if not os.path.exists(path):
@@ -140,13 +139,13 @@ def verify_chain(path: str):
     return None
 
 
-# ===================== 启动链自检（M3a 适配，2026-11-30 批） =====================
+# ===================== 启动链自检（2026-11-30） =====================
 # verify_chain 只报第一个断点——登记断点（方案 B：L0_events.jsonl 第 581 行）之后
 # 若再出新断点会被遮蔽。启动自检需要「全量扫描 + 登记豁免」：scan_chain_breaks
 # 收集全部断点，startup_chain_report 分类。两函数只依赖标准库，内核保持可独立。
 
 # 登记为永久已知边界的断点（键=文件名，值={行号: 断点类型}）。
-# L0_events 第 581 行：M3a 断点修复（2026-11-29）开发者裁定方案 B——原行含随机 id
+# L0_events 第 581 行：断点修复（2026-11-29）人工核对选定方案 B——原行含随机 id
 # 逐字节不可复原，末尾补录新链；此行 prev_hash 指向已不在文件里的行，断点永久保留。
 KNOWN_CHAIN_BREAKS = {
     "L0_events.jsonl": {581: "prev_hash_break"},
@@ -199,7 +198,7 @@ def startup_chain_report(path: str, known: dict = None) -> dict:
     return {"ok": not new, "known": known_hits, "new": new, "lines": lines}
 
 
-# ===================== 稳定 ID（spec/01 §3，适配①见文件头） =====================
+# ===================== 稳定 ID（spec/01 §3，随机段宽度适配见文件头） =====================
 
 def new_id(prefix: str, now: datetime.datetime = None) -> str:
     """生成形如 l0_20261110_231500_<10位hex> 的稳定 ID。

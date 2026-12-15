@@ -2,16 +2,16 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""运行时退化监控（记录型，零 LLM）—— runtime-degeneration-monitoring.md §4.1/§4.2 落码。
+"""运行时退化监控（记录型，零 LLM）—— 退化监控设计文档落码。
 
-定位：P24 家族的运行侧急诊灯。三种退化形态（周期重复/无周期洗牌/短语池重排）在生成文本里
+定位：结构化告警 家族的运行侧急诊灯。三种退化形态（周期重复/无周期洗牌/短语池重排）在生成文本里
 可机械测量：复读率 rep / 行词汇集中度 conc / MATTR(50)。先记录不切断；不进 L2（宪法①）、
 不进任何分数（防 Goodhart）；第一版无告警，跑两周看分布再定阈值。
 
 硬约束（验收条）：
 - 每行日志必带 len_tokens / len_bucket / seg_n / kind，缺字段=实现失败；
 - 短段不过滤：「好。/发。/好。」恰是头号退化形态（seg_n<4 但 rep>0.5 仍标 flag——
-  报告 §3"seg_n<4 只记录不判定"与 §2.1"短段正是要抓的"矛盾，按评审修正：flag 看 rep 绝对值）；
+  报告 "seg_n<4 只记录不判定"与 "短段正是要抓的"矛盾，按评审修正：flag 看 rep 绝对值）；
 - 分句两层切：全角标点 + 英文句点后跟空白（小数/版本号不被切碎）——8 条用例不过=分句废。
 """
 import json
@@ -23,7 +23,7 @@ from runtime.config import DATA_ROOT
 # 落盘目录：c:\AGENT\logs\（不是 agent_memory/，不算存储文件，不破"不加第 10 文件"冻结线）
 LOG_DIR = os.path.join(DATA_ROOT, "logs")
 
-# ===== 分句（报告 §2.1，8 条用例先跑 selftest）=====
+# ===== 分句（报告 ，8 条用例先跑 selftest）=====
 _SEG_RE = re.compile(r"[^。！？!?…；;\n]+[。！？!?…；;]*")
 _EN_SPLIT = re.compile(r"(?<=[.!?])\s+")
 _TOK_RE = re.compile(r"[a-z]+|[\u4e00-\u9fff]")   # 英文整词 + 中文单字
@@ -148,7 +148,7 @@ def summarize(m: dict) -> str:
             f"flag={m['flag']} tool_rep={m['tool_repeat_flag']}")
 
 
-# ===== 自测：报告 §2.1 的 8 条分句用例 + 复读验收（没跑这几条就不算实现完）=====
+# ===== 自测：报告  的 8 条分句用例 + 复读验收（没跑这几条就不算实现完）=====
 _CASES = [
     ("好。发。好。", 3),
     ("这是一句没有标点的中文回复它很长很长", 1),

@@ -69,7 +69,7 @@ def backup_list_text() -> str:
 
 def manual_rollback(timestamp: str, delay: float = 3.0) -> tuple:
     """接口函数：手动回滚到指定时间戳的备份。
-    仅在开发者显式调用时执行；系统任何自动流程都不会调用本函数。
+    仅在部署者显式调用时执行；系统任何自动流程都不会调用本函数。
     回滚进程会暂停本进程、覆盖文件、校验后重启主程序。"""
     if not re.match(r"^\d{8}_\d{6}$", str(timestamp or "")):
         return False, "时间戳格式应为 YYYYMMDD_HHMMSS（例如 20261025_040000）"

@@ -2,7 +2,7 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""runtime.diary —— 滚动槽位 rolling/月记/sessions.jsonl 原文留档/recall_sessions 召回（M4 三层，S9 拆分自 coc_pc_napcat.py，2026-11-21）。逻辑零改动，仅物理搬移。"""
+"""runtime.diary —— 滚动槽位 rolling/月记/sessions.jsonl 原文留档/recall_sessions 召回（ 三层， 拆分自 coc_pc_napcat.py，2026-11-21）。逻辑零改动，仅物理搬移。"""
 
 import asyncio
 import datetime
@@ -14,12 +14,12 @@ from runtime.config import AGENT_MEMORY_DIR, BJ_TZ, MODEL  # BJ_TZ / AGENT_MEMOR
 from runtime.logging_sec import log_msg
 from runtime.llm import llm_post
 from runtime.webfetch import now_bj_str
-from runtime.common import _ctr, _hit_label, _clamp_int, secret_redact  # S9 补：secret_redact 为 _append_sessions_jsonl 脱敏用（任务清单遗漏）
-from runtime.state import get_qa_summary  # S9：qa_summary 经 state hook 现取（load_state 会重绑定，from-import 会分叉）
+from runtime.common import _ctr, _hit_label, _clamp_int, secret_redact  #  补：secret_redact 为 _append_sessions_jsonl 脱敏用（任务清单遗漏）
+from runtime.state import get_qa_summary  # ：qa_summary 经 state hook 现取（load_state 会重绑定，from-import 会分叉）
 from runtime.integrity import _integrity_seal_record  # _append_sessions_jsonl 落盘后封链用
 
-# ========= M4：qa_summary → 第三个笔记（滚动槽位 + 会话目录 + 原文留档）=========
-# 形态（对应 AGENT_记忆系统方案 §5.2）：
+# ========= ：qa_summary → 第三个笔记（滚动槽位 + 会话目录 + 原文留档）=========
+# 形态（对应 记忆系统设计）：
 #   · 滚动槽位：最近 14 天、每天最多三行「· YYYY-MM-DD 时段｜概要」，按 (日期,时段) 去重，
 #     当天行滚动重写、隔天封行；单行软上限 QA_ROLLING_LINE_MAX 字（提示词约束，不硬截断），
 #     注入按整行取舍、封顶 QA_ROLLING_MAX_CHARS 字（宁可少看几天也不截断单行）。
@@ -68,13 +68,13 @@ def _load_qa_rolling() -> list:
     except OSError as e:
         print(f"[滚动槽位] 读取失败: {e}", flush=True)
     if not lines and get_qa_summary().strip():
-        # M4 迁移：旧摘要已是「· 日期｜正文」日行格式，全部拷入目录；qa_summary.txt 冻结不再更新
+        #  迁移：旧摘要已是「· 日期｜正文」日行格式，全部拷入目录；qa_summary.txt 冻结不再更新
         lines = [l.strip() for l in get_qa_summary().strip().splitlines() if l.strip()]
         try:
             _save_qa_rolling(lines)
-            log_msg(f"[M4迁移] 旧摘要 {len(lines)} 行并入滚动槽位目录；qa_summary.txt 冻结")
+            log_msg(f"[迁移] 旧摘要 {len(lines)} 行并入滚动槽位目录；qa_summary.txt 冻结")
         except OSError as e:
-            print(f"[M4迁移] 写入失败: {e}", flush=True)
+            print(f"[迁移] 写入失败: {e}", flush=True)
     _qa_rolling_lines = lines
     return lines
 
@@ -100,7 +100,7 @@ def _rolling_line_key(line: str) -> tuple:
     return ("", s)
 
 
-# =====================【月记（T1，2026-11-21，§6b.3）：tidy 把上月日行串成角色的月线】=====================
+# =====================【月记（，2026-11-21，）：tidy 把上月日行串成角色的月线】=====================
 # 用户建议"睡眠整理增加把记忆串起来的功能"的正解：叙事由角色写（tidy 流水线的人格化产物，
 # 与「当日概要」同法律地位），机器只做目录。低频（每月至多一次）、幂等（已有即跳过）、失败静默。
 # 月记行格式 '· YYYY-MM 月记｜…'：_rolling_line_key 用原文作键互不覆盖，_rolling_line_date 不匹配
@@ -233,7 +233,7 @@ def _append_sessions_jsonl(entries: list) -> str:
                 "count": len(entries),
                 "entries": safe_entries,
             }, ensure_ascii=False) + "\n")
-        _integrity_seal_record("sessions.jsonl")   # P20：追加后封链（§3.2）
+        _integrity_seal_record("sessions.jsonl")   # 追加后封链
     except OSError as e:
         print(f"[留档] sessions.jsonl 写入失败: {e}", flush=True)
     return ts
@@ -246,7 +246,7 @@ def _recall_terms(query: str) -> list:
     if not q:
         return []
     terms, seen = [q], {q}
-    for part in re.split(r"[，,。．.？?！!、；;：:\s（）()\[\]「」『』\"'“”]+", q):
+    for part in re.split(r"[，,。．.？?！!、；;：:\s()\[\]「」『』\"'“”]+", q):
         p = part.strip()
         if len(p) >= 2 and p not in seen:
             terms.append(p)
@@ -256,16 +256,16 @@ def _recall_terms(query: str) -> list:
 
 def recall_sessions(query: str, limit: int = 10) -> str:
     """按关键词翻原始对话留档（sessions.jsonl，压缩前的逐字原文）。
-    M1「按需翻原文」通道：摘要丢的细节、待核记忆的原文核对，都从这里查。
+    「按需翻原文」通道：摘要丢的细节、待核记忆的原文核对，都从这里查。
     D3 三层召回：① 整句精确 ② 拆词 OR 计分 ③ 全未命中时给「相邻内容」提示。
     每条命中截断 300 字，默认最多列 10 条（相关度优先，同分时最新在前）。
-    P5：limit 入口钳制；B 三档：整句完整包含=已命中 / 仅拆词=像是命中（宁可松口，别装笃定）。"""
+    ：limit 入口钳制；B 三档：整句完整包含=已命中 / 仅拆词=像是命中（宁可松口，别装笃定）。"""
     query = (query or "").strip()
     if not query:
         return "（要传关键词，比如 recall_sessions('眼睛颜色')；关键词短一点命中率更高）"
     if not os.path.exists(SESSIONS_JSONL):
         return "（原始对话留档还不存在）"
-    # P5 入口钳制：LLM 传参不可信（1e999/负数/超界一律夹回区间）
+    #  入口钳制：LLM 传参不可信（1e999/负数/超界一律夹回区间）
     limit = _clamp_int(limit, 1, 30, 10)
     terms = _recall_terms(query)
     hits = []           # (score, archived_at, role, content)

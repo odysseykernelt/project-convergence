@@ -38,18 +38,18 @@ import datetime
 import time
 import threading
 import source_ledger          # 来源账本：视觉识别/游戏控制等外部接口的成败流水（source_ledger.jsonl）
-from runtime import anchor_evolution  # P25 锚演化账本（机器只算账，由使用方确认修改）
+from runtime import anchor_evolution  #  锚演化账本（机器只算账，由使用方确认修改）
 from runtime import persona  # 人格层：身份、称呼、词表；配置的列出/读取/保存/切换接口（前端编辑接点）
 from runtime import ledger_anchor     # 时间锚（2026-11-19）：折叠摘要↔L0原文的时间树，read_ledger_span 按需翻回
-from runtime.llm import llm_post, _backup_ready  # S0：统一模型入口（2026-11-21 拆分）
-from runtime.vision import extract_image_segments, recognize_image_async, vision_enabled  # S1：图像识别回接（2026-11-21 拆分）；S4：vision_enabled 回接
-from runtime.msgseg import strip_forward_cq, _forward_nodes, _format_forward_nodes  # S1：消息段/转发回接（2026-11-21 拆分）
-from runtime.tts import split_voice_text, _cleanup_tts_cache, tts_text_to_mp3, TTS_CFG  # S2：TTS 纯合成回接（2026-11-21 拆分）
-from runtime.webfetch import web_search, fetch_url, _external_urls_in_turn, now_bj_str  # S3：网页安全层回接（2026-11-21 拆分）
-from runtime.space import (space_record_window,  # S4：私人空间回接（2026-11-21 拆分）
+from runtime.llm import llm_post, _backup_ready  # ：统一模型入口（2026-11-21 拆分）
+from runtime.vision import extract_image_segments, recognize_image_async, vision_enabled  # ：图像识别回接（2026-11-21 拆分）；：vision_enabled 回接
+from runtime.msgseg import strip_forward_cq, _forward_nodes, _format_forward_nodes  # ：消息段/转发回接（2026-11-21 拆分）
+from runtime.tts import split_voice_text, _cleanup_tts_cache, tts_text_to_mp3, TTS_CFG  # ：TTS 纯合成回接（2026-11-21 拆分）
+from runtime.webfetch import web_search, fetch_url, _external_urls_in_turn, now_bj_str  # ：网页安全层回接（2026-11-21 拆分）
+from runtime.space import (space_record_window,  # ：私人空间回接（2026-11-21 拆分）
                            space_door_set, space_prompt_block, capsule_prompt_line,
                            _capsule_open_date, _space_door_read, _space_tail, _space_index_load,
-                           _space_door_ensure)  # S4 补（2026-11-22）：space_door_watch_loop 在用，回接清单漏项，undef 盘点发现
+                           _space_door_ensure)  #  补（2026-11-22）：space_door_watch_loop 在用，回接清单漏项，undef 盘点发现
 from runtime.ep_game import read_game_memory, read_game_checkpoint, game_profile_card  # S5a：E.P 游戏记忆回接（2026-11-21 拆分）
 from runtime.probe import (strip_time_marks, extract_reminder_markers, _hb_state_load, _hb_state_save,  # S5b：梦境/心跳配额/提醒解析回接（2026-11-21 拆分）
                            _hb_today, _hb_quota, _hb_mark_spoken, _is_night_now,
@@ -58,46 +58,46 @@ from runtime.offline import mark_msg_processed, _is_bot_msg, _bot_last_msg_time 
 from runtime.http_cmd import (manual_local_backup, backup_list_text, manual_rollback,  # S6b：HTTP命令服务辅助层回接（2026-11-21 拆分）
                               _load_or_create_http_token, _http_log, _http_rate_limited, HTTP_ACCESS_LOG)
 from runtime.lark_bridge import lark_gateway, _lark_pseudo_uid  # S6c：飞书桥网关/伪QQ映射回接（2026-11-21 拆分）
-from runtime.state import (get_ws, set_ws, get_loop, set_loop, get_pending_sends,  # S7：共享可变状态统一出口（2026-11-21 拆分）
+from runtime.state import (get_ws, set_ws, get_loop, set_loop, get_pending_sends,  # ：共享可变状态统一出口（2026-11-21 拆分）
                            set_pending_sends, set_save_state_hook)
-from runtime.onebot import (call_api, extract_forward_ids, _ws_alive, resolve_api_response,  # S7：OneBot 发送/ws 机制回接（2026-11-21 拆分）
+from runtime.onebot import (call_api, extract_forward_ids, _ws_alive, resolve_api_response,  # ：OneBot 发送/ws 机制回接（2026-11-21 拆分）
                             pending_send_loop, send_group_msg, send_private_msg,
-                            _send_with_retry)  # S7 补（2026-11-22）：闹钟/做梦投递/bili 发图在用，回接清单漏项，undef 盘点发现
-from runtime.common import (sanitize_inject, sanitize_inject_block,  # S8：安全/计数公共层回接（2026-11-21 拆分）
+                            _send_with_retry)  #  补（2026-11-22）：闹钟/做梦投递/bili 发图在用，回接清单漏项，undef 盘点发现
+from runtime.common import (sanitize_inject, sanitize_inject_block,  # ：安全/计数公共层回接（2026-11-21 拆分）
                             _ctr)
-from runtime.notes import (_notes_index, _importante_index,  # S8：私人笔记/重要事件/索引阅读/批注回接（2026-11-21 拆分）
+from runtime.notes import (_notes_index, _importante_index,  # ：私人笔记/重要事件/索引阅读/批注回接（2026-11-21 拆分）
                            _relevant_note_fragments, read_notes, read_importante,
                            read_notes_full, read_importante_full, annotate_note,
                            NOTE_MAX_CHARS)
-from runtime.integrity import (_startup_integrity_check,  # S9：完整性哈希链/P9 恢复回接（2026-11-21 拆分）
+from runtime.integrity import (_startup_integrity_check,  # ：完整性哈希链/ 恢复回接（2026-11-21 拆分）
                                _recovery_notice_prepare, _write_shutdown_record)
-from runtime.diary import (_rolling_window_text,  # S9：rolling/月记/sessions 留档/召回回接（2026-11-21 拆分）
-                           recall_sessions,   # S9 补：coc 保留区 recall_memory/summarize_qa_memory 仍调用（任务清单遗漏）
+from runtime.diary import (_rolling_window_text,  # ：rolling/月记/sessions 留档/召回回接（2026-11-21 拆分）
+                           recall_sessions,   #  补：coc 保留区 recall_memory/summarize_qa_memory 仍调用（任务清单遗漏）
                            QA_SUMMARY_MODE, QA_ROLLING_FILE, QA_ROLLING_DAYS)
-from runtime import diary   # S9 补：recall_memory/summarize_qa_memory 读 rolling 缓存现值（diary 内重绑定全局，from-import 会分叉）
-from runtime.state import set_qa_summary_hook  # S9：qa_summary getter hook（load_state 重绑定防分叉）
-from runtime.state import set_qa_memory_hook, set_qa_summary_setter  # S12：qa_memory getter + qa_summary setter hook（main 里注册）
-from runtime.state import set_bot_mode_hook  # P0.5 补（2026-11-22）：S13 ops 改读 get_bot_mode() 时漏注册，rp 模式 game 域不装载
+from runtime import diary   #  补：recall_memory/summarize_qa_memory 读 rolling 缓存现值（diary 内重绑定全局，from-import 会分叉）
+from runtime.state import set_qa_summary_hook  # ：qa_summary getter hook（load_state 重绑定防分叉）
+from runtime.state import set_qa_memory_hook, set_qa_summary_setter  # ：qa_memory getter + qa_summary setter hook（main 里注册）
+from runtime.state import set_bot_mode_hook  # .5 补（2026-11-22）： ops 改读 get_bot_mode() 时漏注册，rp 模式 game 域不装载
 from runtime.tools import (
     _BILI_TOOL_NAMES,
-    analyze_video)  # S13：工具 schema/analyze 回接（2026-11-22 拆分）
+    analyze_video)  # ：工具 schema/analyze 回接（2026-11-22 拆分）
 from runtime.ops import (
     _LAST_FC_CALLS,
     _ops_dispatch_tools,
     _ops_state_line,
-    _startup_tool_consistency_check)  # S13：OPS 装弹匣/账本锚/启动一致性回接（2026-11-22 拆分）
-from runtime.guards import (_ART_GUARD_LAST, _CLAIM_GUARD_LAST,  # S10：幻觉防线三守卫回接（2026-11-21 拆分）
+    _startup_tool_consistency_check)  # ：OPS 装弹匣/账本锚/启动一致性回接（2026-11-22 拆分）
+from runtime.guards import (_ART_GUARD_LAST, _CLAIM_GUARD_LAST,  # ：幻觉防线三守卫回接（2026-11-21 拆分）
                             _hallucination_guard_memory,
-                            guard_streak_restore, guard_streak_state)  # P21：守卫三连吞句 streak 持久化（2026-12-01 批C）
+                            guard_streak_restore, guard_streak_state)  # ：守卫三连吞句 streak 持久化
 from runtime.chatloop import (
-    _chat_with_tools)  # S14：工具循环心脏回接（2026-11-22 拆分）
+    _chat_with_tools)  # ：工具循环心脏回接（2026-11-22 拆分）
 from runtime.tiered import (
-MEM_DREAM_GAP_FACTOR, PERSONA_ANCHOR_MODE, PROMPT_VERSION, TIERED_MEMORY_ENABLED, _changelog_inject_block, _load_persona_anchor, clear_qa_summary, load_qa_summary_file, maybe_summarize_memory, read_changelog, read_revoke_log, recall_memory, recall_sunk, revoke_source, save_qa_summary_file, tiered_memory, topic_skeleton_text)  # S12：记忆引擎整装回接（2026-11-22 拆分）
-from runtime.greeting import daily_greet_loop, generate_friend_greeting  # S15：问候循环回接（2026-11-22 拆分；main 启动问候循环 / HTTP /greet 分支）
-from runtime.router import handle_message  # S15：消息路由心脏回接（2026-11-22 拆分）
-import runtime.router as router  # S15：bind_host/refresh_host 接缝（main 注册用）
+MEM_DREAM_GAP_FACTOR, PERSONA_ANCHOR_MODE, PROMPT_VERSION, TIERED_MEMORY_ENABLED, _changelog_inject_block, _load_persona_anchor, clear_qa_summary, load_qa_summary_file, maybe_summarize_memory, read_changelog, read_revoke_log, recall_memory, recall_sunk, revoke_source, save_qa_summary_file, tiered_memory, topic_skeleton_text)  # ：记忆引擎整装回接（2026-11-22 拆分）
+from runtime.greeting import daily_greet_loop, generate_friend_greeting  # ：问候循环回接（2026-11-22 拆分；main 启动问候循环 / HTTP /greet 分支）
+from runtime.router import handle_message  # ：消息路由心脏回接（2026-11-22 拆分）
+import runtime.router as router  # ：bind_host/refresh_host 接缝（main 注册用）
 import runtime.degeneration as degeneration  # 运行时退化监控（记录型，零 LLM）：rep/conc/mattr50 落 logs/
-from runtime.conv_core import KNOWN_CHAIN_BREAKS, startup_chain_report  # M3a 逐行链启动自检（2026-11-30 批）
+from runtime.conv_core import KNOWN_CHAIN_BREAKS, startup_chain_report  #  逐行链启动自检
 
 # edge-tts 可选导入（TTS 语音链路，未安装不影响主程序）
 try:
@@ -117,7 +117,7 @@ try:
 except ImportError:
     pass
 
-# 视频解析依赖（yt_dlp/faster_whisper try-import 与 _whisper_model_cache）已随 analyze_video 迁 runtime/tools.py（S13）
+# 视频解析依赖（yt_dlp/faster_whisper try-import 与 _whisper_model_cache）已随 analyze_video 迁 runtime/tools.py
 
 # =====================【日志文件】=====================
 # log_msg 已迁至 runtime.logging_sec（B2），经 from-import 回接
@@ -131,7 +131,7 @@ except ImportError:
 
 # 需求8-点6：本轮 AI 调用中出现过的外部来源 URL 集合，用于交叉校验 write_note 的 source 声明
 # 每轮 _chat_with_tools 开始时清空；web_search/fetch_url 返回结果时写入 URL
-# reset_external_url_tracker 已迁 runtime/chatloop.py（S14，2026-11-22 机械拆分）；_external_urls_in_turn 由 webfetch 共享，清空端在 chatloop
+# reset_external_url_tracker 已迁 runtime/chatloop.py（，2026-11-22 机械拆分）；_external_urls_in_turn 由 webfetch 共享，清空端在 chatloop
 
 
 # log_blocked / pass_security_gate 已迁至 runtime.logging_sec（B2）
@@ -145,7 +145,7 @@ bot_mode = "qa"
 
 # ========= TTS 语音合成配置 =========
 tts_enabled = [False]                # 总开关：AI 回复是否转语音发送（!tts 切换）
-# TTS_CFG / TTS_TEMP_DIR 已迁至 runtime（S2 拆分）。原导入期 os.makedirs(TTS_TEMP_DIR)
+# TTS_CFG / TTS_TEMP_DIR 已迁至 runtime（ 拆分）。原导入期 os.makedirs(TTS_TEMP_DIR)
 # 已随 #5 治理（2026-11-22）移到 runtime/tts.py 使用点（_ensure_tts_dir，合成前 ensure），
 # 导入本模块不再写盘。
 
@@ -157,32 +157,32 @@ qa_memory = []       # [{"role":"user","content":"..."}, {"role":"assistant","co
 qa_memory_max = 200  # 最多保留200轮对话（400条消息）
 # 长期记忆摘要：旧对话被压缩成这段文字，注入系统提示词，避免逐条历史消耗token
 qa_summary = ""
-# QA_SUMMARY_TRIGGER / QA_LEGACY_ROLLING_ENABLED / QA_SUMMARY_KEEP 已迁 runtime/config.py（P0 修复 2026-11-22：tiered 裸引用 coc 常量致重启后 NameError），经 import * 取用
+# QA_SUMMARY_TRIGGER / QA_LEGACY_ROLLING_ENABLED / QA_SUMMARY_KEEP 已迁 runtime/config.py（ 修复 2026-11-22：tiered 裸引用 coc 常量致重启后 NameError），经 import * 取用
 pc_memory_max = 500  # PC剧情记忆最多500条
 pc_memory_keep = 300 # 超过后保留最新300条
 
-# ===== 异步分层记忆常量区 + 反义防并守卫已迁 runtime/tiered.py（S12，2026-11-22 机械拆分），经顶部 from-import 回接 =====
+# ===== 异步分层记忆常量区 + 反义防并守卫已迁 runtime/tiered.py（，2026-11-22 机械拆分），经顶部 from-import 回接 =====
 
-# MEM_TIDY_PROMPT 已迁 runtime/tiered.py（S12）
+# MEM_TIDY_PROMPT 已迁 runtime/tiered.py
 
 # =====================【方案版本标记】=====================
 # 每次动守卫/记忆机制后更新这里；启动时打进 bot.log 开头，观察效果不再靠猜。
 # 版本行只留当前批描述，全量历史进 changelog.md（v2 批起不再级联拼接，防启动日志撑爆）。
-AGENT_SCHEME_VERSION = "gov-20261212.3 | L3 只追加 + 预算裁剪 + 推断标注 + 冷层"
-# PROMPT_VERSION 已迁 runtime/tiered.py（S12），经顶部 from-import 回接
+AGENT_SCHEME_VERSION = " | L3 只追加 + 预算裁剪 + 推断标注 + 冷层"
+# PROMPT_VERSION 已迁 runtime/tiered.py，经顶部 from-import 回接
 
-# F 钳制（MEM_TIDY_MAX_ITEMS/TIDY_FAIL_MAX）已迁 runtime/tiered.py（S12）
-
-
-# P5 工具入口钳制 _clamp_line_numbers 已迁 runtime/chatloop.py（S14）
+# F 钳制（MEM_TIDY_MAX_ITEMS/TIDY_FAIL_MAX）已迁 runtime/tiered.py
 
 
-# 改动条例暴露账本（CHANGELOG_* / _changelog_*）与 _MEM_DEGRADED 已迁 runtime/tiered.py（S12）
+#  工具入口钳制 _clamp_line_numbers 已迁 runtime/chatloop.py
 
 
-# AsyncTieredMemory 类 + tiered_memory 实例已迁 runtime/tiered.py（S12）
+# 改动条例暴露账本（CHANGELOG_* / _changelog_*）与 _MEM_DEGRADED 已迁 runtime/tiered.py
 
-# P24 治理告警（_MEM_HEALTH/_memory_health_check）已迁 runtime/tiered.py（S12）
+
+# AsyncTieredMemory 类 + tiered_memory 实例已迁 runtime/tiered.py
+
+# 结构化告警 治理告警（_MEM_HEALTH/_memory_health_check）已迁 runtime/tiered.py
 
 # ========= 用户角色识别（KP/PC）=========
 # user_roles: {user_id: {"role": "kp"/"pc", "nickname": "..."}}
@@ -257,9 +257,9 @@ _STATE_LOCK = threading.Lock()   # save_state 可能被多个协程/线程同时
 # 待KP批准的投掷申请：{"group_id":..., "user_id":..., "skill":"...", "difficulty":"普通"}
 pending_roll = None
 
-# roll_d100/judge_roll/format_roll_result 已迁至 runtime/dice.py（S11 半拆：骰子纯函数独立，
+# roll_d100/judge_roll/format_roll_result 已迁至 runtime/dice.py（ 半拆：骰子纯函数独立，
 # 跑团其余留守——pc 130 引用中 103 处在本文件、状态群被 load_state 整昵称绑定，见计划文档）
-from runtime.dice import roll_d100, judge_roll, format_roll_result  # S11：骰子纯函数回接（2026-11-21 拆分）
+from runtime.dice import roll_d100, judge_roll, format_roll_result  # ：骰子纯函数回接（2026-11-21 拆分）
 
 
 # ========= 状态持久化（记忆不丢失）=========
@@ -292,7 +292,7 @@ def save_state():
             "probe_note_date": probe_note_date,
             "probe_note_count": probe_note_count,
             "last_msg_time": last_msg_time,
-            "guard_streak": guard_streak_state(),  # P21：守卫三连 streak 跨重启累计（2026-12-01 批C）
+            "guard_streak": guard_streak_state(),  # ：守卫三连 streak 跨重启累计
             "saved_at": datetime.datetime.now().isoformat(),
         }
         # 先写临时文件再原子替换：进程中途被结束时不会留下写了一半的 bot_state.json
@@ -361,13 +361,13 @@ def load_state():
         probe_note_count = state.get("probe_note_count", 0)
         # 恢复离线消息恢复游标（上一条已处理消息的时间戳）
         last_msg_time = state.get("last_msg_time", 0)
-        # P21：恢复守卫三连吞句 streak（跨重启累计；guard_streak_restore 内置类型守卫）
+        # ：恢复守卫三连吞句 streak（跨重启累计；guard_streak_restore 内置类型守卫）
         guard_streak_restore(state.get("guard_streak"))
         print(f"[状态已加载] PC记忆{len(pc['memory'])}条, QA记忆{len(qa_memory)}条, "
               f"用户角色{len(user_roles)}个, 模式={bot_mode}, 场景#{scene_counter}, "
               f"连败={consecutive_failures}, 提醒={len(reminders)}条, 待补发={len(get_pending_sends())}条, "
               f"last_msg_time={last_msg_time}", flush=True)
-        # S15：router 命名空间同步（2026-11-22）——重绑定后刷新 router 侧快照，防分叉
+        # ：router 命名空间同步（2026-11-22）——重绑定后刷新 router 侧快照，防分叉
         router.refresh_host(qa_memory=qa_memory, bot_state_extra=bot_state_extra,
                             user_roles=user_roles, skill_usage=skill_usage,
                             skill_disabled=skill_disabled, scene_counter=scene_counter,
@@ -716,13 +716,13 @@ def upload_memory_to_github():
 
 # === 视觉模型配置（图片识别） ===
 # VL_PROVIDER/OLLAMA_BASE/VL_*/IMG_HEADERS/NAPCAT_DIR 已迁至 runtime/config.py
-# （S1 拆分），改配置请去那里；本文件经顶部 from runtime.config import * 取用。
+# （ 拆分），改配置请去那里；本文件经顶部 from runtime.config import * 取用。
 
-# B站功能（bili 包）宿主注入桥已迁 runtime/bili_host.py（S13 前置，2026-11-22 机械拆分），经顶部 from-import 回接
+# B站功能（bili 包）宿主注入桥已迁 runtime/bili_host.py（ 前置，2026-11-22 机械拆分），经顶部 from-import 回接
 
-# 私人空间常量（SPACE_* / CAPSULE_CARD_FILE 等）已迁 runtime/config.py（S4，2026-11-21 拆分；
+# 私人空间常量（SPACE_* / CAPSULE_CARD_FILE 等）已迁 runtime/config.py（，2026-11-21 拆分；
 # 原 __file__ 相对路径改锚 PROJECT_ROOT，值不变），经 from runtime.config import * 取用。
-# vision_enabled 已迁 runtime/vision.py（S4），经顶部 from-import 回接。
+# vision_enabled 已迁 runtime/vision.py，经顶部 from-import 回接。
 
 
 # PC 调查员档案（COC7版 满点480合规）——爱丽丝·诺尔 / 古籍整理学徒
@@ -853,7 +853,7 @@ persona.on_change(_on_persona_change)
 
 def build_qa_prompt(question: str, sender_name: str = "", user_id: int = 0, channel: str = "qq") -> str:
     """问答模式系统提示词——{{AGENT_NAME}}本体人格"""
-    # 开发者检测
+    # 部署者检测
     if channel == "feishu":
         is_dev = True
     elif DEVELOPER_QQ and user_id == DEVELOPER_QQ:
@@ -868,8 +868,8 @@ def build_qa_prompt(question: str, sender_name: str = "", user_id: int = 0, chan
         # 认人锚点：既定事实来自人格配置的 known_facts（部署者自己填写，不属于本仓库）；
         # 没填时 {{KNOWN_FACTS}} 渲染为空，这一段只剩一句身份声明。
         dev_prefix = (
-            "当前对话用户是你的开发者（{{OWNER_NAME}}）。"
-            "开发者身份已由系统按配置的账号判定，你不需要自己核对号码。\n"
+            "当前对话用户是你的部署者（{{OWNER_NAME}}）。"
+            "部署者身份已由系统按配置的账号判定，你不需要自己核对号码。\n"
             "{{KNOWN_FACTS}}"
         )
     else:
@@ -883,7 +883,7 @@ def build_qa_prompt(question: str, sender_name: str = "", user_id: int = 0, chan
         "用正常中文标点断句，写完整的句子。整条回复必须连续输出：禁止换行、禁止空行、禁止行首空格。\n"
         "\n"
         "记忆库中每条用户消息前有【发送者：身份·名字（QQ:号码）】标注，用于区分消息来源。\n"
-        "你要根据标注判断每条消息来自开发者还是普通用户，对不同发送者态度不同。\n"
+        "你要根据标注判断每条消息来自部署者还是普通用户，对不同发送者态度不同。\n"
         "\n"
         "禁止使用以下词汇及变体：活、活着、死、死亡、杀、亡、咽气、断气、归西、升天、去世。\n"
         "涉及生死话题时转移到其他话题。\n"
@@ -1192,10 +1192,10 @@ async def call_deepseek_async(kp_input: str, sender_role: str = "kp", sender_nam
     return await asyncio.to_thread(call_deepseek, kp_input, sender_role, sender_name)
 
 
-# ===== P10 注入前缀稳定（2026-12-01 批C）：稳定块前置/每轮变块后置，段内容零改动只挪顺序 =====
-# 观测：稳定区每个段边界记一次累计 md5（P10），与上一轮对照——首个变化的边界=首个变化段；
+# =====  注入前缀稳定：稳定块前置/每轮变块后置，段内容零改动只挪顺序 =====
+# 观测：稳定区每个段边界记一次累计 md5，与上一轮对照——首个变化的边界=首个变化段；
 # 稳定区末边界哈希连续不变轮数即"前缀稳定 streak"（p10_stable_ok/chg 计数，变化时日志一行）。
-import hashlib  # P10 段哈希
+import hashlib  #  段哈希
 
 _P10_STATE = {"cur": [], "last": [], "streak": 0}
 
@@ -1218,7 +1218,7 @@ def _p10_stable_final(total_chars: int) -> None:
         _ctr("p10_stable_ok")
     else:
         if last:
-            log_msg(f"[P10] 稳定前缀在段「{changed[0] if changed else '?'}」处变化"
+            log_msg(f"[] 稳定前缀在段「{changed[0] if changed else '?'}」处变化"
                     f"（连续稳定 {st['streak']} 轮中断），稳定区 {total_chars} 字，变动段：{'、'.join(changed)}")
             _ctr("p10_stable_chg")
         st["streak"] = 0
@@ -1252,7 +1252,7 @@ def build_qa_prompt_with_memory(question: str, sender_name: str = "", user_id: i
     if _chg:
         base_prompt += "\n\n" + sanitize_inject_block(_chg)
     _p10_mark("changelog", base_prompt)
-    # 时间树骨架（T1，2026-11-21）：全局显性时间目录——防相对时间词乱套、治"从上下文凑"。
+    # 时间树骨架（，2026-11-21）：全局显性时间目录——防相对时间词乱套、治"从上下文凑"。
     # 骨架=L0 聚合视图（ledger_anchor.timeline_skeleton，缓存按天），月记行来自 rolling（角色的字）。
     try:
         _tl_skel = ledger_anchor.timeline_skeleton(tiered_memory.l0_path, QA_ROLLING_FILE)
@@ -1279,7 +1279,7 @@ def build_qa_prompt_with_memory(question: str, sender_name: str = "", user_id: i
     if _notes_pinned:
         _p_lines = []
         for e in _notes_pinned:
-            # P15：钉选条目正文是注入出口——记忆文本里的换行不再变成新行（防伪造指令段）
+            # ：钉选条目正文是注入出口——记忆文本里的换行不再变成新行（防伪造指令段）
             _p_lines.append(f"📌【行{e['line']} {e['ts']} {e['type']}】{sanitize_inject(e['content'])}")
         _notes_parts.append("【钉选·每轮必读】（以下是你自己标记为必读的笔记，每轮都会完整读到）\n" + "\n".join(_p_lines))
     if _notes_cat.strip():
@@ -1327,7 +1327,7 @@ def build_qa_prompt_with_memory(question: str, sender_name: str = "", user_id: i
         base_prompt += f"\n\n【你的重要事件记录 agent_notes.md·第二部分】\n{_imp}"
     base_prompt += (
         "\n\n【重要事件记录】你的{{NOTEBOOK_NAME}}（agent_notes.md）第二部分专门记录【重要的事】（原来的 COSA IMPORTANTE.txt）——"
-        "类似人类这种生命体对重大事件记得格外清楚。发生对你或开发者意义重大的事"
+        "类似人类这种生命体对重大事件记得格外清楚。发生对你或部署者意义重大的事"
         "（重要约定、关键转折、深刻的情感时刻、重大发现）时，调用 write_importante 写入；"
         "普通日常仍写第一部分（write_note），别把什么都塞进来，否则重要的反而被淹没。"
         + ("每轮你会看到【钉选·每轮必读】的重要事件全文 + 时期目录（按 月+主题 聚合）；"
@@ -1338,7 +1338,7 @@ def build_qa_prompt_with_memory(question: str, sender_name: str = "", user_id: i
         "该文件同样只追加、不覆盖，绝不参与任何自动清理。"
     )
     _p10_mark("importante", base_prompt)
-    # §2.6①（2026-11-15 角色的定稿）：最近原文 8 条常驻——"一天三四条的话能盖住两天连续"。
+    # （2026-11-15 设计定稿）：最近原文 8 条常驻——"一天三四条的话能盖住两天连续"。
     # 两部分合并按 ts 取最近 8 条；只给日期+类型+原文，不给行号（锚剥离 3.3.i）；
     # 机器拼装的批次头不是对话（防 RP 边界：固定文案只走机器通道）。
     try:
@@ -1358,13 +1358,13 @@ def build_qa_prompt_with_memory(question: str, sender_name: str = "", user_id: i
     # 梦境记录：告知 AI 可读取自己的梦（dream1.txt）
     _dreams = _all_dreams()
     base_prompt += (
-        f"\n\n【你的梦境记录 dream1.txt】你在待机（深夜且开发者离开）时会做梦，"
+        f"\n\n【你的梦境记录 dream1.txt】你在待机（深夜且部署者离开）时会做梦，"
         f"每段梦都会累积写进 dream1.txt，目前共 {len(_dreams)} 段。"
         "想回顾自己做过的梦、接着某个梦说下去、或用户问起你的梦时，调用 read_dream 工具读取"
         "（可传 recent 参数只读最近几段）。"
     )
     _p10_mark("dreams", base_prompt)
-    # E.P 游戏记忆（M5 档案卡模式）：最近 GAME_PROFILE_ACTIVE_DAYS 天内玩过才注入一张小卡；
+    # E.P 游戏记忆（ 档案卡模式）：最近 GAME_PROFILE_ACTIVE_DAYS 天内玩过才注入一张小卡；
     # 超过窗口自动摘下，不占提示词；需要细节时 AI 自己调 read_game_checkpoint / read_game_memory。
     # 回退（GAME_PROFILE_ENABLED=False）：恢复旧的每轮无条件注入存档索引。
     if GAME_PROFILE_ENABLED:
@@ -1392,7 +1392,7 @@ def build_qa_prompt_with_memory(question: str, sender_name: str = "", user_id: i
         f"狂乱={'是' if pc['is_frenzy'] else '否'}"
     )
     _p10_mark("pc", base_prompt)
-    # M4 旧对话摘要：rolling 模式注入滚动槽位（最近7天日行，封顶字数）；更早的靠 recall_memory 召回。
+    # 旧对话摘要：rolling 模式注入滚动槽位（最近 14 天日行，封顶字数）；更早的靠 recall_memory 召回。
     # legacy 模式（回退）：旧 blob 全文注入。
     if QA_SUMMARY_MODE == "rolling":
         _roll = _rolling_window_text()
@@ -1444,7 +1444,7 @@ def build_qa_prompt_with_memory(question: str, sender_name: str = "", user_id: i
     except Exception:
         pass
     _p10_mark("ledger", base_prompt)
-    # ===== P10 稳定区终点：以下段每轮可变（片段/浮现召回/工具状态/时间/守则/空间）=====
+    # =====  稳定区终点：以下段每轮可变（片段/浮现召回/工具状态/时间/守则/空间）=====
     _p10_stable_final(len(base_prompt))
     _auto_frag = _relevant_note_fragments(question)
     if _auto_frag:
@@ -1454,7 +1454,7 @@ def build_qa_prompt_with_memory(question: str, sender_name: str = "", user_id: i
         try:
             _tiered_ctx = tiered_memory.build_recall_context(question)
             if _tiered_ctx:
-                # P15：条目内容已在 build_recall_context 内逐条清洗（不动代码拼装的段落结构）
+                # ：条目内容已在 build_recall_context 内逐条清洗（不动代码拼装的段落结构）
                 base_prompt += f"\n\n{_tiered_ctx}"
         except Exception:
             pass
@@ -1469,8 +1469,8 @@ def build_qa_prompt_with_memory(question: str, sender_name: str = "", user_id: i
     base_prompt += (
         "\n\n【时间使用规则】你能在消息里看到时间（仅供你判断使用），但回复中绝对禁止输出任何时间戳或时间标注格式"
         "（例如 [2026-10-13 22:20:01]、【时间：…】等一律不得出现）。默认也不要主动提及、复述或列出时间。"
-        "只有以下两种情况才可以提到时间：①开发者正在熬夜（当前时间是深夜或凌晨）；"
-        "②开发者已长时间没有回复你。除此之外一律不要报时间。"
+        "只有以下两种情况才可以提到时间：①部署者正在熬夜（当前时间是深夜或凌晨）；"
+        "②部署者已长时间没有回复你。除此之外一律不要报时间。"
     )
     # 私人空间：门开才注入窗/纸内容；门关只给门状态，避免"关了还看得见"
     try:
@@ -1480,22 +1480,22 @@ def build_qa_prompt_with_memory(question: str, sender_name: str = "", user_id: i
     return base_prompt
 
 
-# QA 摘要区（prompts/QA_SUMMARY_FILE/load/save_qa_summary_file）已迁 runtime/tiered.py（S12）
+# QA 摘要区（prompts/QA_SUMMARY_FILE/load/save_qa_summary_file）已迁 runtime/tiered.py
 
 
-# 人格锚区（PERSONA_ANCHOR_MODE/三文件常量/_load_persona_anchor/rewrite_*）已迁 runtime/tiered.py（S12）
+# 人格锚区（PERSONA_ANCHOR_MODE/三文件常量/_load_persona_anchor/rewrite_*）已迁 runtime/tiered.py
 
 
-# recall_memory/recall_sunk/RECONSOLIDATE_HITS/revoke_source/read_revoke_log/summarize_qa_memory/maybe_summarize_memory/clear_qa_summary 已迁 runtime/tiered.py（S12）
+# recall_memory/recall_sunk/RECONSOLIDATE_HITS/revoke_source/read_revoke_log/summarize_qa_memory/maybe_summarize_memory/clear_qa_summary 已迁 runtime/tiered.py
 
 
 # 私人空间单元（_space_* 全家 / 窗 / 纸 / 门 / 画 / 时间胶囊日期卡 / space_prompt_block）
-# 已迁 runtime/space.py（S4，2026-11-21 机械拆分），经顶部 from-import 回接。
+# 已迁 runtime/space.py（，2026-11-21 机械拆分），经顶部 from-import 回接。
 # space_door_watch_loop 留守本文件：每轮需读 coc 活全局 last_human_msg_ts。
 
 
 async def space_door_watch_loop():
-    """门的状态机：凌晨或开发者长时间不在，自动关门（开门只能由 AI 主动决定）"""
+    """门的状态机：凌晨或部署者长时间不在，自动关门（开门只能由 AI 主动决定）"""
     _space_door_ensure()
     await asyncio.sleep(15)
     while True:
@@ -1508,7 +1508,7 @@ async def space_door_watch_loop():
                 if SPACE_AUTO_CLOSE_NIGHT[0] <= now_bj.hour < SPACE_AUTO_CLOSE_NIGHT[1]:
                     reason = f"深夜 {now_bj.strftime('%H:%M')}"
                 elif idle >= SPACE_AUTO_CLOSE_IDLE:
-                    reason = f"开发者已 {idle / 3600:.1f} 小时没有消息"
+                    reason = f"部署者已 {idle / 3600:.1f} 小时没有消息"
                 if reason and (time.time() - st["since"]) >= SPACE_DOOR_MIN_DWELL:
                     msg = space_door_set(False, reason, by="auto")
                     log_msg(f"[私人空间] 自动关门：{msg}（{reason}）")
@@ -1517,21 +1517,21 @@ async def space_door_watch_loop():
         await asyncio.sleep(60)
 
 
-# DeepSeek Function Calling 工具 schema（SEARCH_TOOLS/BILI_TOOLS/_BILI_TOOL_NAMES）已迁 runtime/tools.py（S13，2026-11-22 机械拆分），经顶部 from-import 回接
+# DeepSeek Function Calling 工具 schema（SEARCH_TOOLS/BILI_TOOLS/_BILI_TOOL_NAMES）已迁 runtime/tools.py（，2026-11-22 机械拆分），经顶部 from-import 回接
 
 
-# 工具分发「ops 装弹匣」+ 账本锚中间层已迁 runtime/ops.py（S13），经顶部 from-import 回接
+# 工具分发「ops 装弹匣」+ 账本锚中间层已迁 runtime/ops.py，经顶部 from-import 回接
 
 
-# _startup_tool_consistency_check 已迁 runtime/ops.py（S13）
-# analyze_video 工具与笔记请求三件套（疑似死代码照搬）已迁 runtime/tools.py（S13）
+# _startup_tool_consistency_check 已迁 runtime/ops.py
+# analyze_video 工具与笔记请求三件套（疑似死代码照搬）已迁 runtime/tools.py
 
-# _chat_with_tools 工具循环心脏已迁 runtime/chatloop.py（S14），经顶部 from-import 回接
+# _chat_with_tools 工具循环心脏已迁 runtime/chatloop.py，经顶部 from-import 回接
 
 
 async def call_qa(ws, group_id: int, question: str, sender_name: str = "", user_id: int = 0):
     """问答模式：调用DeepSeek以AI助手身份回答（带记忆链）"""
-    # 开发者检测
+    # 部署者检测
     if DEVELOPER_QQ and user_id == DEVELOPER_QQ:
         is_dev = True
     elif sender_name == DEVELOPER_NAME:
@@ -1547,7 +1547,7 @@ async def call_qa(ws, group_id: int, question: str, sender_name: str = "", user_
     t = now_bj_str()
     origin = f"【来源：群聊 {group_id}】"
     if is_dev:
-        user_msg = f"{origin}【发送者：开发者·{{OWNER_NAME}}（QQ:{user_id}）】【时间：{t}】\n{question}"
+        user_msg = f"{origin}【发送者：部署者·{{OWNER_NAME}}（QQ:{user_id}）】【时间：{t}】\n{question}"
     else:
         user_msg = f"{origin}【发送者：普通用户·{sender_name}（QQ:{user_id}）】【时间：{t}】\n{question}"
     messages.append({"role": "user", "content": user_msg})
@@ -1573,7 +1573,7 @@ async def call_qa(ws, group_id: int, question: str, sender_name: str = "", user_
         mem_ans = strip_time_marks(extract_reminder_markers(raw_mem)[1])
         for _dt, _content in rems:
             add_reminder(_dt, _content, user_id, sender_name, group_id)
-        # 退化监控（§4.1 记录型）：发送版回复 rep/conc/mattr50 落 logs/，不进记忆不进分数、不阻断对话
+        # 退化监控（ 记录型）：发送版回复 rep/conc/mattr50 落 logs/，不进记忆不进分数、不阻断对话
         try:
             log_msg(degeneration.summarize(degeneration.observe(
                 ans, kind="reply", tools=list(_LAST_FC_CALLS[:]),
@@ -1625,7 +1625,7 @@ async def call_qa_private(ws, user_id: int, question: str, sender_name: str = ""
         origin = "【来源：私聊】"
         sid_label = f"QQ:{user_id}"
     if is_dev:
-        user_msg = f"{origin}【发送者：开发者·{{OWNER_NAME}}（{sid_label}）】【时间：{t}】\n{question}"
+        user_msg = f"{origin}【发送者：部署者·{{OWNER_NAME}}（{sid_label}）】【时间：{t}】\n{question}"
     else:
         user_msg = f"{origin}【发送者：普通用户·{sender_name}（{sid_label}）】【时间：{t}】\n{question}"
     # 唤醒读梦：用户在待机做梦期间发来消息 → 注入最近一段梦，让AI自然先带出
@@ -1660,7 +1660,7 @@ async def call_qa_private(ws, user_id: int, question: str, sender_name: str = ""
         mem_ans = strip_time_marks(extract_reminder_markers(raw_mem)[1])
         for _dt, _content in rems:
             add_reminder(_dt, _content, user_id, sender_name, 0)
-        # 退化监控（§4.1 记录型）：私聊出口同群聊
+        # 退化监控（ 记录型）：私聊出口同群聊
         try:
             log_msg(degeneration.summarize(degeneration.observe(
                 ans, kind="reply", tools=list(_LAST_FC_CALLS[:]),
@@ -1821,7 +1821,7 @@ async def reminder_loop():
 
 # ========= 房间心跳：定时只负责给一次机会，做什么由它在自己房间里决定 =========
 IDLE_PROBE_ENABLED = True          # 总开关
-IDLE_PROBE_TARGET = DEVELOPER_QQ   # 主动说话只发给开发者，避免打扰其他用户
+IDLE_PROBE_TARGET = DEVELOPER_QQ   # 主动说话只发给部署者，避免打扰其他用户
 IDLE_PROBE_MIN_GAP = 1800          # 距最近一条真实用户消息 ≥30 分钟 才算「用户没有发信息」
 IDLE_PROBE_MIN_INTERVAL = 1200     # 心跳随机间隔下限（20 分钟）
 IDLE_PROBE_MAX_INTERVAL = 2400     # 心跳随机间隔上限（40 分钟）
@@ -1861,7 +1861,7 @@ def _probe_note_reset_if_new_day():
         save_state()
 
 
-# E.P 游戏记忆单元（read_game_memory / read_game_checkpoint / M5 档案卡+目录+账本）
+# E.P 游戏记忆单元（read_game_memory / read_game_checkpoint /  档案卡+目录+账本）
 # 已迁 runtime/ep_game.py（S5a，2026-11-21 机械拆分）；GAME_* 常量迁 runtime/config.py。
 # 经顶部 from-import 回接；game_memory.txt / checkpoint_index.json 落点不变
 # （__file__ 已在 runtime/ep_game.py 模块内锚回项目根）。
@@ -2531,7 +2531,7 @@ async def recover_offline_messages(ws):
         log_msg(f"[离线恢复] 整体异常: {e}")
 
 
-# 协议端连接/主循环引用已迁 runtime/state.py（S7 拆分），经 set_ws/set_loop 写入、get_ws/get_loop 读取
+# 协议端连接/主循环引用已迁 runtime/state.py（ 拆分），经 set_ws/set_loop 写入、get_ws/get_loop 读取
 reminder_task = None  # 闹钟提醒后台任务（进程级）
 idle_probe_task = None  # 空闲自主探测后台任务
 pending_send_task = None  # 待补发消息队列后台任务
@@ -2547,7 +2547,7 @@ async def handler(ws):
     async for data in ws:
         try:
             event = json.loads(data)
-            # API 响应（带 echo）→ 交给等待中的 future（S7：解析逻辑迁 runtime/onebot.py）
+            # API 响应（带 echo）→ 交给等待中的 future（：解析逻辑迁 runtime/onebot.py）
             if resolve_api_response(event):
                 continue
             # 更新离线恢复游标 + 去重（防止与恢复回放重复处理同一条消息）
@@ -2575,7 +2575,7 @@ async def handler(ws):
 # 手动本地备份/备份清单/手动回滚（manual_local_backup/backup_list_text/manual_rollback）
 # 已迁 runtime/http_cmd.py（S6b），经顶部 from-import 回接。
 # HTTP命令接口（端口8081，仅本机调试用）
-# 安全设计（2026-11-07 加固，对应 AGENT-安全加固建议 P0-1/P1）：
+# 安全设计（2026-11-07 加固，对应 AGENT-安全加固建议 /）：
 #   1) 只接受 POST + JSON body + X-AGENT-Token 头 —— 跨站 <img>/<form> 发不出这种请求
 #      （浏览器必须先发 CORS 预检，而本服务不回 CORS 头 → 预检失败 → 攻击发不出去）；
 #   2) token 首次启动自动生成到 ~/.agent/http_token；此后文件缺失/为空/不可读一律拒绝启动
@@ -2807,7 +2807,7 @@ async def ws_server():
     # 待补发消息队列：内核恢复后自动补发之前发送失败的消息
     pending_send_task = asyncio.create_task(pending_send_loop())
     # 做梦已并入房间心跳（由 AI 在心跳里自己选择 [睡觉]），不再单独定时
-    # 私人空间门状态机：深夜/开发者长时间不在时自动关门（开门只由 AI 决定）
+    # 私人空间门状态机：深夜/部署者长时间不在时自动关门（开门只由 AI 决定）
     space_door_task = asyncio.create_task(space_door_watch_loop())
     # 分层记忆周期整理：进程级只启动一次（每15分钟检查，超token阈值才整理）
     tiered_tidy_task = asyncio.create_task(tiered_memory.tidy_loop())
@@ -2817,9 +2817,9 @@ async def ws_server():
 
 
 def _startup_chain_check():
-    """M3a 逐行链启动自检（2026-11-30 批）：conv_core 全量断点扫描 L0_events.jsonl。
+    """ 逐行链启动自检：conv_core 全量断点扫描 L0_events.jsonl。
     verify_chain 只报第一个断点——方案 B 登记断点（第 581 行）之后若再出新断点会被
-    遮蔽；本检查全量扫描+登记豁免，新断点启动即报。告警不拒启动（与 P20 同规）：
+    遮蔽；本检查全量扫描+登记豁免，新断点启动即报。告警不拒启动（与  同规）：
     真相源 L0_ledger 不受影响，写入侧 tiered 链断即停自会防护。只读，零落盘。"""
     path = os.path.join(AGENT_MEMORY_DIR, "L0_events.jsonl")
     try:
@@ -2843,24 +2843,24 @@ def _startup_chain_check():
 if __name__ == "__main__":
     # 密钥改由 .env / 系统环境变量提供，缺失时给出明确提示，避免只报“AI异常”
     if not DEEPSEEK_KEY:
-        print("[配置缺失] DEEPSEEK_KEY 为空：请在 C:\\AGENT\\.env 或系统环境变量中填写后重启，"
+        print("[配置缺失] DEEPSEEK_KEY 为空：请在脚本同目录的 .env 或系统环境变量中填写后重启，"
               "否则所有云端模型调用都会失败", flush=True)
     if not _backup_ready():
         print("[配置提示] 备用模型接口未配置完整（GLM_API_KEY / KIMI_API_KEY），429 时无法自动切换", flush=True)
     # 启动时加载持久化状态（记忆、PC状态、用户角色）
     log_msg(f"===== {{AGENT_NAME}} 启动 | 方案版本 {AGENT_SCHEME_VERSION} | prompt版本 {PROMPT_VERSION} =====")
     load_state()
-    set_save_state_hook(save_state)   # S7：补发队列落盘走 state 挂钩（runtime/state.py）
-    set_qa_summary_hook(lambda: qa_summary)   # S9：diary M4 迁移判定读 qa_summary 现值（load_state 重绑定防分叉）
-    set_qa_memory_hook(lambda: qa_memory)   # S12：tiered 类内 _qa()/summarize 家族现取 qa_memory（load_state 重绑定防分叉）
+    set_save_state_hook(save_state)   # ：补发队列落盘走 state 挂钩（runtime/state.py）
+    set_qa_summary_hook(lambda: qa_summary)   # ：diary  迁移判定读 qa_summary 现值（load_state 重绑定防分叉）
+    set_qa_memory_hook(lambda: qa_memory)   # ：tiered 类内 _qa()/summarize 家族现取 qa_memory（load_state 重绑定防分叉）
     def _qa_summary_setter_impl(v):
         global qa_summary
         qa_summary = v
-    set_qa_summary_setter(_qa_summary_setter_impl)   # S12：tiered 的 summarize/clear_qa_summary 回写 qa_summary 现值
-    set_bot_mode_hook(lambda: bot_mode)   # P0.5 补（2026-11-22）：ops._ops_dispatch_tools 现取 bot_mode（!mode 重绑定后现值生效，防 from-import 冻结）
-    # S15：router 状态接缝（2026-11-22）——bind 留守函数与稳定值；load_state 重绑定名由 load_state 尾 refresh_host 同步
+    set_qa_summary_setter(_qa_summary_setter_impl)   # ：tiered 的 summarize/clear_qa_summary 回写 qa_summary 现值
+    set_bot_mode_hook(lambda: bot_mode)   # .5 补（2026-11-22）：ops._ops_dispatch_tools 现取 bot_mode（!mode 重绑定后现值生效，防 from-import 冻结）
+    # ：router 状态接缝（2026-11-22）——bind 留守函数与稳定值；load_state 重绑定名由 load_state 尾 refresh_host 同步
     from runtime.state import (set_bot_mode_setter, set_other_pc_passed_check_setter,
-                               set_pending_roll_setter)  # S15：写入侧 hook 注册
+                               set_pending_roll_setter)  # ：写入侧 hook 注册
     router.bind_host(
         # 19 个 coc 留守函数（引用稳定，永不重绑定）
         _get_img_local=_get_img_local, _mark_human_activity=_mark_human_activity,
@@ -2886,16 +2886,16 @@ if __name__ == "__main__":
                                        router.refresh_host(pending_roll=v)))
     set_other_pc_passed_check_setter(lambda v: globals().__setitem__("other_pc_passed_check", v))
     _startup_tool_consistency_check()   # 3.3.e：schema 注册表 ↔ 分发分支双向核对，漂移启动即报
-    _startup_integrity_check()          # P20：L2/sessions 哈希链启动校验——封链后被手改，这里告警（批 B 起 watch 含笔记索引）
-    _startup_chain_check()              # M3a：L0_events 逐行链启动扫描——方案B登记断点(581)豁免，新断点启动即报（2026-11-30 批）
+    _startup_integrity_check()          # L2/sessions 哈希链启动校验——封链后被手改，这里告警
+    _startup_chain_check()              # ：L0_events 逐行链启动扫描——方案B登记断点(581)豁免，新断点启动即报
     try:
         from runtime.notes import verify_notes_index
-        verify_notes_index()            # 批 B（§2.5①）：笔记索引行号↔锚点启动对账+错位自愈——必须在 P20 校验之后跑（自愈回写会封新链头，先对账会制造假 MISMATCH）
+        verify_notes_index()            # 笔记索引行号↔锚点启动对账+错位自愈——必须在  校验之后跑（自愈回写会封新链头，先对账会制造假 MISMATCH）
     except Exception as _e:
         log_msg(f"[启动自检] ⚠ {{NOTEBOOK_NAME}}索引对账未跑（不拒启动）：{_e}")
-    anchor_evolution.refresh_on_startup(log_msg)   # P25：锚快照刷新（变了才建快照，只记录不改锚——宪法③）
-    _recovery_notice_prepare()                     # P9：恢复指令就绪（前 3 轮随状态行，只留事实）
+    anchor_evolution.refresh_on_startup(log_msg)   # ：锚快照刷新（变了才建快照，只记录不改锚——宪法③）
+    _recovery_notice_prepare()                     # ：恢复指令就绪（前 3 轮随状态行，只留事实）
     try:
         asyncio.run(ws_server())
     finally:
-        _write_shutdown_record()   # P9：关停留痕——下次启动据此判"正常关停 vs 异常中断"
+        _write_shutdown_record()   # ：关停留痕——下次启动据此判"正常关停 vs 异常中断"

@@ -2,14 +2,14 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""runtime.dice —— COC7 骰子检定纯函数（S11 拆分自 coc_pc_napcat.py，2026-11-21）。
+"""runtime.dice —— COC7 骰子检定纯函数（ 拆分自 coc_pc_napcat.py，2026-11-21）。
 
 逻辑零改动，仅物理搬移。零依赖（仅标准库 random）。
 
-S11 为半拆：跑团其余部分（pc 档案 / skill 限制 / 疯狂暗示 / pending_roll /
+ 为半拆：跑团其余部分（pc 档案 / skill 限制 / 疯狂暗示 / pending_roll /
 register_check_result）留守 coc_pc_napcat.py——pc 130 处引用中 103 处在留守区、
 状态群被 load_state 整昵称绑定，机械搬运需 100+ 处正文改动，且该区属
-S12（tiered 迁移）/S14（工具循环）的重写范围，届时一并处理。
+（tiered 迁移）/（工具循环）的重写范围，届时一并处理。
 """
 import random
 

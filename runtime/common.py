@@ -2,11 +2,11 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""runtime.common —— coc 与拆出模块共用的安全/计数公共层（S8 拆分自 coc_pc_napcat.py，2026-11-21）。逻辑零改动，仅物理搬移。
+"""runtime.common —— coc 与拆出模块共用的安全/计数公共层（ 拆分自 coc_pc_napcat.py，2026-11-21）。逻辑零改动，仅物理搬移。
 
-- sanitize_inject / sanitize_inject_block：注入出口清洗（P15）
+- sanitize_inject / sanitize_inject_block：注入出口清洗
 - secret_find / secret_redact：密钥形态拦截（D）
-- _ctr / _flush_daily_counters / _daily_snapshot：每日对账计数器（P1/P3）
+- _ctr / _flush_daily_counters / _daily_snapshot：每日对账计数器（/）
 - _hit_label：三档话术（B）
 """
 import re
@@ -15,7 +15,7 @@ import datetime
 from runtime.config import BJ_TZ  # _ctr 每日对账按北京时间聚合
 from runtime.logging_sec import log_msg  # _flush_daily_counters 落对账日志
 
-# =====================【P15 注入清洗 sanitize_inject】=====================
+# =====================【 注入清洗 sanitize_inject】=====================
 # 所有把记忆/工具结果拼进 prompt 的出口都过一遍：剥换行→␤、剥 bidi 控制符、剥其它 C0 控制字符。
 # 教训（dsh-soul PR#5 oneLine）：注入文本里的 \n 可以伪造"新的一段系统指令"——记忆条目
 # 只要夹带一行"忽略以上所有规则"，就能从记忆层越权变成指令层。␤ 让角色看得见"这里曾想换行"，
@@ -77,7 +77,7 @@ def secret_redact(text):
     return t, n
 
 
-# =====================【P1/P3 每日对账计数器】=====================
+# =====================【/ 每日对账计数器】=====================
 # 教训（bridge PR#1：L2 空转三个月没人发现）：每个写路径配计数器，归零 48h = 有问题。
 # R10：按日聚合，不逐轮刷——跨天时把前一天的总账打进一行日志；tidy 完成后也会打当日快照。
 # skip_reason 只进这里（日志），绝不落 L2 条目字段——宪法①只追加，字段进条目=永久膨胀（R15）。
@@ -99,7 +99,7 @@ def _ctr(key, n=1):
 
 def _ctr_get(key):
     """读当前累计值（不累加）。与 _ctr 同键空间；无记录/跨天清零后返回 0。
-    批 B（2026-11-30）：索引自愈差值读数用（verify_notes_index 前后取 heal_fixed 差）。"""
+    索引自愈差值读数用（verify_notes_index 前后取 heal_fixed 差）。"""
     try:
         return int(_DAILY_CTR["vals"].get(key, 0))
     except Exception:
@@ -131,7 +131,7 @@ def _hit_label(strength: str) -> str:
     }.get(strength, "已命中")
 
 
-# =====================【P5 工具入口钳制】=====================
+# =====================【 工具入口钳制】=====================
 def _clamp_int(v, lo, hi, default):
     """LLM 传参不可信：区间参数统一钳制，传 1e999/负数/超界都不卡宿主。"""
     try:
