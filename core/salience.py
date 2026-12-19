@@ -34,16 +34,14 @@ L1_FILL_FLOOR = 0.4    # 预算填充下限
 
 def compute_salience(kind: str, tags=None, explicit=None,
                      referenced: bool = False, weights: dict = None) -> float:
-    """按 spec/04 §2.1 的优先级返回 0.0~1.0。
+    """按 spec/04 §2.1 的优先级返回 0.0~1.0 的重要性分数。
 
-    覆盖顺序（命中即停）：
-      主动标记 (1.0) > 纠正/教训 (0.8) > note 常量 > 被引用 (0.5) > 默认 (0.2) > 过程性 (0.1)
+    命中即停，顺序为：主动标记 1.0 > 纠正 / 教训 0.8 > note 常量 > 被引用 0.5
+    > 默认 0.2 > 过程性 0.1。
 
-    - referenced=True 表示这条 message 被后续记录 refs 引用（§2.1 第 4 行）
-    - weights 覆盖缺省权重表（实例配置口径）；只影响 0.8/0.6/0.5/0.2/0.1 五档，
-      主动标记恒为 1.0
-    - explicit 是宿主已定值直通（含 0~1 任意值，钳到 [0,1]）；「主动标记重要」
-      按约定传 explicit=1.0
+    referenced=True 表示该条 message 被后续记录 refs 引用（§2.1 第 4 行）。
+    weights 覆盖缺省权重表，只影响 0.8 / 0.6 / 0.5 / 0.2 / 0.1 五档，主动标记恒为 1.0。
+    explicit 非 None 时直接作为结果（钳到 [0,1]），表示宿主已定值；主动标记按约定传 1.0。
     """
     if explicit is not None:
         return _clamp(float(explicit))
@@ -77,22 +75,21 @@ def _clamp(v: float) -> float:
 
 
 def should_reflow(salience: float) -> bool:
-    """任务实例的事件能否回流到人格实例（门槛判定）。"""
+    """判断任务实例的事件能否回流到人格实例：门槛为 REFLOW_MUST。"""
     return salience >= REFLOW_MUST
 
 
 def reflow_required(record: dict) -> bool:
-    """按 salience 判断这条任务实例记录是否**必须**回流。"""
+    """按 salience 判断这条任务实例记录是否必须回流。"""
     return should_reflow(float(record.get("salience") or 0.0))
 
 
 def reflow_to_persona(record: dict, persona_log) -> dict:
-    """把一条任务实例记录回流写入人格 L0（spec/04 §3：≥REFLOW_MUST 必须回流）。
+    """把一条任务实例记录回流写入人格 L0，返回新记录。见 spec/04 §3
 
-    - actor = 原 actor；refs 带来源 ID（来源身份跨实例保留）
-    - kind 用 note（人格侧的回流记录本质是「值得记住的事」）
-    - 来源实例与原 kind 记进 meta，不丢溯源
-    调用方先用 reflow_required / should_reflow 过门槛；本函数不做门槛判断。
+    actor 沿用原记录的 actor，refs 带来源 ID；kind 固定为 note；来源实例与原 kind
+    写入 meta 以便溯源。门槛判断由调用方的 reflow_required / should_reflow 完成，
+    本函数不做判断。
     """
     return persona_log.append(
         "note",
@@ -106,7 +103,7 @@ def reflow_to_persona(record: dict, persona_log) -> dict:
 
 
 def reflow_if_required(record: dict, persona_log):
-    """门槛 + 回落一步做完：必须回流则写入并返回新记录，否则返回 None。"""
+    """门槛判断与写入合并执行：达到门槛则写入并返回新记录，否则返回 None。"""
     if reflow_required(record):
         return reflow_to_persona(record, persona_log)
     return None

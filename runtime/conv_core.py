@@ -2,22 +2,10 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""runtime.conv_core —— convergence 内核的宿主落地件。
+"""runtime.conv_core —— convergence 内核的宿主落地实现：EventLog 适配层与稳定 ID。
 
-来源：C:\\project-convergence\\core\\（自家原型，37 用例全绿；spec/03-core-slot.md、
-spec/01-l0-event-log.md）。本模块按 AGENT 底线做了两处显式适配，其余逐字保留：
-
-  适配①：new_id 随机段从 token_hex(3)=6 位提升到 token_hex(5)=10 位——
-      方案底线「ID ≥10 位 hex」（4 位实测 1000 块撞 6 个）；规范原文的 6 位是
-      雏形期占位，AGENT 侧按底线收紧。
-  适配②：新增 EventLog 适配层（canonical_bytes/record_hash/tail_guard_jsonl/
-      verify_chain）——AGENT 采用 legacy 双文件镜像方案（L0_ledger.jsonl 真相源不动 +
-      L0_events.jsonl 带链影子），链根锚定 legacy 尾行 sha256，与内核「单文件全链」
-      的差异是迁移期刻意保守化，验收通过后才谈切换。
-
- CoreSlot 曾被用作 L3 双写镜像容器（legacy L3_core.json 一直是真相源）。
-2026-11-29 撤回双写接线，本模块保留存档：CoreSlot 类不再被任何运行路径调用；
-EventLog 适配层与 ids 仍在用。
+EventLog 采用 legacy 双文件镜像：L0_ledger.jsonl 是唯一真相源，L0_events.jsonl 写入
+带 ID 与哈希链的镜像记录。ID 随机段为 10 位 hex。CoreSlot 仅保留存档，当前无运行路径调用。
 """
 import datetime
 import hashlib
@@ -27,17 +15,16 @@ import secrets
 import shutil
 
 
-# ===================== EventLog（spec/01 适配层） =====================
-# legacy L0_ledger.jsonl（{role,content,ts} 裸行）仍是唯一真相源；带 ID+哈希链的
-# 新记录镜像进 L0_events.jsonl（schema/01 全字段）。链锚：首条带链记录的 prev_hash
-# = legacy 文件最后一完整行的 sha256（链根 visibly 长在旧库尾巴上，可对账）。
+# ---------- EventLog（spec/01 适配层） ----------
+# legacy L0_ledger.jsonl（{role,content,ts} 裸行）仍是唯一数据源；带 ID 与哈希链的
+# 新记录镜像写入 L0_events.jsonl（schema/01 全字段）。链锚：首条带链记录的 prev_hash
+# 等于 legacy 文件最后一个完整行的 sha256，可用于与旧数据比对。
 
 GENESIS = "0" * 64
 
 
 def canonical_bytes(record: dict) -> bytes:
-    """spec/01 §4：canonical bytes = 键排序 + 紧凑分隔符 + UTF-8。
-    所有实现必须逐字节一致，哈希才可比对。"""
+    """canonical bytes = 键排序 + 紧凑分隔符 + UTF-8；各实现须逐字节一致，哈希才可比对。"""
     return json.dumps(record, sort_keys=True, separators=(",", ":"),
                       ensure_ascii=False).encode("utf-8")
 
@@ -48,14 +35,14 @@ def record_hash(record: dict) -> str:
 
 
 def tail_guard_jsonl(path: str) -> dict:
-    """JSONL 尾行防护（pitfalls #33）：检查尾行完整性，返回诊断 dict。
-    三态：
-      尾行完整（\n 结尾且最后完整行是合法 JSON）→ 原样放行；
-      尾行只是缺结尾换行但本身是完整 JSON → 补一个换行放行（不截断，防误杀）；
-      尾部是残缺半行 → 坏尾段备份 .corrupt-<ts> + 截到最后一行边界 + 复核 + 告警不拒启动。
-    返回 {"ok", "last_line", "last_obj", "last_raw_sha", "repaired",
-          "truncated_bytes", "error"}。
-    last_raw_sha = 最后一完整行的字节 sha256（ 用它做新链的 legacy 锚）。"""
+    """检查 JSONL 尾行完整性，返回诊断 dict。三种情况：
+    尾行完整（以换行结尾且最后一整行是合法 JSON）→ 原样返回；
+    缺结尾换行但本身是完整 JSON → 补一个换行，不截断；
+    尾部是残缺半行 → 坏尾段备份为 .corrupt-<ts>，截到最后一行边界后复核，
+    复核失败只记录 error，不阻止启动。
+    返回键：{"ok", "last_line", "last_obj", "last_raw_sha", "repaired",
+    "truncated_bytes", "error"}；last_raw_sha 是最后完整行的字节 sha256，用作哈希链的 legacy 锚。
+    """
     res = {"ok": True, "last_line": None, "last_obj": None, "last_raw_sha": "",
            "repaired": False, "truncated_bytes": 0, "error": ""}
     if not os.path.exists(path):
@@ -113,9 +100,9 @@ def tail_guard_jsonl(path: str) -> dict:
 
 
 def verify_chain(path: str):
-    """全链校验（spec/01 §4 哈希链）：返回第一个坏记录 {"broken_id","line_no","why"}，完好返回 None。
+    """全链校验：返回第一个坏记录 {"broken_id","line_no","why"}，完好返回 None。
     无 hash 字段的行（legacy 段）跳过；hash 与内容不符或 prev_hash 断链即报。
-    全文件 O(n) 扫描——校验工具用，不在每轮热路径上。"""
+    全文件 O(n) 扫描，供校验工具使用，不在每轮热路径上。"""
     if not os.path.exists(path):
         return None
     prev = None
@@ -139,14 +126,14 @@ def verify_chain(path: str):
     return None
 
 
-# ===================== 启动链自检（2026-11-30） =====================
-# verify_chain 只报第一个断点——登记断点（方案 B：L0_events.jsonl 第 581 行）之后
-# 若再出新断点会被遮蔽。启动自检需要「全量扫描 + 登记豁免」：scan_chain_breaks
-# 收集全部断点，startup_chain_report 分类。两函数只依赖标准库，内核保持可独立。
+# ---------- 启动链自检 ----------
+# verify_chain 只报第一个断点，登记断点之后若出现新断点会被遮蔽。启动自检需要
+# 全量扫描加登记豁免：scan_chain_breaks 收集全部断点，startup_chain_report 分类。
+# 两函数只依赖标准库，可独立使用。
 
 # 登记为永久已知边界的断点（键=文件名，值={行号: 断点类型}）。
-# L0_events 第 581 行：断点修复（2026-11-29）人工核对选定方案 B——原行含随机 id
-# 逐字节不可复原，末尾补录新链；此行 prev_hash 指向已不在文件里的行，断点永久保留。
+# L0_events.jsonl 第 581 行：原行含随机 id，逐字节不可复原，改为末尾追加新链；
+# 该行 prev_hash 指向文件中已不存在的记录，断点永久保留。
 KNOWN_CHAIN_BREAKS = {
     "L0_events.jsonl": {581: "prev_hash_break"},
 }
@@ -185,7 +172,7 @@ def startup_chain_report(path: str, known: dict = None) -> dict:
     """启动自检报告：全量扫描 + 登记断点豁免 + 新断点分类。
     known: {行号: why}（调用方按文件名从 KNOWN_CHAIN_BREAKS 取）。
     返回 {"ok": 新断点为零, "known": 已豁免断点, "new": 新断点, "lines": 总行数}。
-    只读零落盘，不拒启动——断点的危害是「静默」，不是存在。"""
+    只读不落盘，不阻止启动：断点本身不会造成可见故障，风险在于被忽略。"""
     known = known or {}
     breaks = scan_chain_breaks(path)
     known_hits, new = [], []
@@ -198,7 +185,7 @@ def startup_chain_report(path: str, known: dict = None) -> dict:
     return {"ok": not new, "known": known_hits, "new": new, "lines": lines}
 
 
-# ===================== 稳定 ID（spec/01 §3，随机段宽度适配见文件头） =====================
+# ---------- 稳定 ID（spec/01 §3；随机段宽度见模块 docstring） ----------
 
 def new_id(prefix: str, now: datetime.datetime = None) -> str:
     """生成形如 l0_20261110_231500_<10位hex> 的稳定 ID。
@@ -215,7 +202,7 @@ def now_iso() -> str:
     return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
 
 
-# ===================== CoreSlot（spec/03，M0 rewrite-only） =====================
+# ---------- CoreSlot（spec/03，M0 rewrite-only） ----------
 
 class CoreSlotError(Exception):
     """写入被拒绝（容量、无变化、碎片追加、版本冲突）"""
@@ -224,7 +211,7 @@ class CoreSlotError(Exception):
 class CoreSlot:
     """容量受限、整篇读写、rewrite-only 的核心槽位。
 
-    三条性质（spec/03 §1）：
+    三条性质：
       1. 全量读：read() 永远返回完整内容，不支持局部读/分页读；
       2. 容量受限：超限写入被拒（不静默截断）；
       3. 可追溯：每次成功写入都归档旧版本（保留最近 keep_versions 份）。

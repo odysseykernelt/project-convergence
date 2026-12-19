@@ -2,24 +2,9 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""runtime.probe —— 梦境记录 / 房间心跳配额 / 提醒时间解析（纯数据与判定函数）。
-
-自 coc_pc_napcat.py 机械搬移（S5b 批，2026-11-21），函数体逐行一致，仅新增顶部集中
-import；常量 DREAM_*/SPACE_MSG_*/SPACE_HEARTBEAT_STATE 已迁 runtime/config.py。
-
-留守 coc_pc_napcat.py 的相关函数（及原因）：
-- parse 之外的全部提醒链路（add_reminder/_consult_overdue_reminder/reminder_loop）：
-  reminders 列表被 coc 的 save_state/load_state 序列化，且发送依赖 OneBot；
-- _mark_human_activity/_probe_note_reset_if_new_day：写 coc 核心可变全局
-  （last_human_msg_ts/dream_*/ai_sleeping_until/probe_note_*，与 save_state、
-  call_qa_private 共享同一命名空间）；
-- _idle_probe_question：读 coc 活全局 last_human_msg_ts；
-- _generate_dream/run_dream：依赖 coc 的 build_qa_prompt_with_memory、tiered_memory、
-  MEM_DREAM_GAP_FACTOR、last_human_msg_ts、dream_next_ts；
-- _probe_deliver/run_idle_probe/idle_probe_loop：OneBot 发送 + call_qa_private +
-  napcat_ws + ep_player 联动；
-- _capsule_open_day_allowance：唯一调用方 run_idle_probe 留守，且调本模块 _hb_state_load。
-"""
+"""梦境记录、房间心跳配额与提醒时间解析。
+本模块只放纯数据与判定函数：提醒标记与时间解析、主动说话配额、梦境文件读写。
+依赖 OneBot 发送或可变全局的函数（add_reminder / reminder_loop / run_dream / run_idle_probe 等）仍留在 coc_pc_napcat.py。"""
 import datetime
 import json
 import os
@@ -30,17 +15,17 @@ from .config import (
     BJ_TZ, DREAM_FILE, DREAM_NIGHT_END, DREAM_NIGHT_START,
     SPACE_HEARTBEAT_STATE, SPACE_MSG_DAILY_MAX, SPACE_MSG_MIN_GAP, SPACE_MSG_QUIET_END,
     SPACE_MSG_QUIET_START,
-)          # BJ_TZ/DREAM_*/SPACE_MSG_*/SPACE_HEARTBEAT_STATE
+)
 from .logging_sec import log_msg
 from .webfetch import now_bj_str
 from .space import _space_atomic_write_text
 
-# ========= 闹钟/提醒功能（标记解析）=========
+# ---------- 提醒标记解析 ----------
 REMINDER_RE = re.compile(r"[\[［]\s*提醒\s*[|｜]\s*([^|｜\]]+?)\s*[|｜]\s*([^\]］]+?)\s*[\]］]")
 
 
 def parse_reminder_time(tstr):
-    """解析提醒时间，返回带北京时间时区的datetime；无法解析返回None"""
+    """解析提醒时间，返回带北京时间时区的 datetime；无法解析时返回 None。"""
     if not tstr:
         return None
     s = (tstr.replace("年", "-").replace("月", "-").replace("日", " ")
@@ -79,8 +64,10 @@ def parse_reminder_time(tstr):
 
 
 def extract_reminder_markers(text):
-    """从AI回复中提取 [提醒|YYYY-MM-DD HH:MM|内容] 标记
-    返回 (提醒列表[(datetime, 内容)], 去掉标记后的文本)"""
+    """从模型回复中提取 [提醒|YYYY-MM-DD HH:MM|内容] 标记。
+
+    返回 (提醒列表 [(datetime, 内容)], 去掉标记后的文本)；时间或内容为空的标记不收集。
+    """
     if not text:
         return [], text
     found = []
@@ -92,7 +79,7 @@ def extract_reminder_markers(text):
     return found, REMINDER_RE.sub("", text).strip()
 
 
-# ========= 房间心跳：主动说话配额状态（计数跨重启保留在 SPACE_HEARTBEAT_STATE）=========
+# ---------- 房间心跳：主动说话配额状态（计数跨重启保留在 SPACE_HEARTBEAT_STATE） ----------
 def _hb_state_load() -> dict:
     default = {"date": "", "spoken": 0, "last_spoke_ts": 0.0, "capsule_day_spoken": ""}
     try:
@@ -127,7 +114,7 @@ def _hb_in_quiet(now: datetime.datetime) -> bool:
 
 
 def _hb_quota() -> dict:
-    """主动说话配额：每天 2 次、间隔 ≥2 小时、夜间静默。计数跨重启保留。"""
+    """主动说话配额：每天 2 次、间隔不少于 2 小时、夜间静默；计数跨重启保留。"""
     st = _hb_state_load()
     if st.get("date") != _hb_today():
         st["date"] = _hb_today()
@@ -157,7 +144,7 @@ def _hb_mark_spoken():
 
 
 def strip_time_marks(text):
-    """去掉AI回复中可能泄露的时间标注/时间戳/来源标注（这些只给AI看，不发给用户）"""
+    """去掉模型回复中可能泄露的时间标注、时间戳与来源标注；这些只供内部使用，不发给用户。"""
     if not text:
         return text
     # 【…】/[…]/（…）形式的 时间/来源/发送者 标注
@@ -177,7 +164,7 @@ def strip_time_marks(text):
 
 
 def _is_night_now() -> bool:
-    """北京时间是否处于深夜时段"""
+    """判断北京时间当前是否处于深夜时段。"""
     h = datetime.datetime.now(BJ_TZ).hour
     if DREAM_NIGHT_START <= DREAM_NIGHT_END:
         return DREAM_NIGHT_START <= h < DREAM_NIGHT_END
@@ -185,7 +172,7 @@ def _is_night_now() -> bool:
 
 
 def append_dream(text: str) -> str:
-    """把一段梦追加写入 dream1.txt（只追加、不覆盖，段间用 --- 分隔）"""
+    """把一段梦追加写入 dream1.txt，段间以 --- 分隔；只追加，不覆盖已有内容。"""
     text = strip_time_marks((text or "").strip())
     if not text:
         return ""
@@ -195,7 +182,7 @@ def append_dream(text: str) -> str:
 
 
 def read_last_dream() -> str:
-    """读取 dream1.txt 里最近一段梦（用于唤醒时注入上下文）"""
+    """读取 dream1.txt 中最近一段梦，供唤醒时注入上下文。"""
     try:
         if not os.path.exists(DREAM_FILE):
             return ""
@@ -210,7 +197,7 @@ def read_last_dream() -> str:
 
 
 def _all_dreams() -> list:
-    """返回 dream1.txt 里全部梦（已剥离时间戳），按时间先后排列"""
+    """返回 dream1.txt 中的全部梦，按时间先后排列，已剥离时间戳。"""
     try:
         if not os.path.exists(DREAM_FILE):
             return []
@@ -224,7 +211,7 @@ def _all_dreams() -> list:
 
 
 def read_dreams(recent: int = 0) -> str:
-    """读取自己的梦（供 AI 调用 read_dream 工具）。recent>0 时只取最近 recent 段，否则返回全部。"""
+    """读取梦境记录，供 read_dream 工具调用；recent>0 时只取最近 recent 段，否则返回全部。"""
     dreams = _all_dreams()
     if not dreams:
         return "（dream1.txt 目前还没有记录，你还没有做过梦）"

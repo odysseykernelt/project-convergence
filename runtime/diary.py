@@ -2,29 +2,30 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""runtime.diary —— 滚动槽位 rolling/月记/sessions.jsonl 原文留档/recall_sessions 召回（ 三层， 拆分自 coc_pc_napcat.py，2026-11-21）。逻辑零改动，仅物理搬移。"""
+"""滚动日行槽位、月记、sessions.jsonl 原文留档与 recall_sessions 召回。"""
 
 import asyncio
 import datetime
 import json
 import os
 import re
+import uuid
 
 from runtime.config import AGENT_MEMORY_DIR, BJ_TZ, MODEL  # BJ_TZ / AGENT_MEMORY_DIR / MODEL
 from runtime.logging_sec import log_msg
 from runtime.llm import llm_post
 from runtime.webfetch import now_bj_str
-from runtime.common import _ctr, _hit_label, _clamp_int, secret_redact  #  补：secret_redact 为 _append_sessions_jsonl 脱敏用（任务清单遗漏）
+from runtime.common import _ctr, _hit_label, _clamp_int, secret_redact  # secret_redact 供 _append_sessions_jsonl 脱敏使用
 from runtime.state import get_qa_summary  # ：qa_summary 经 state hook 现取（load_state 会重绑定，from-import 会分叉）
-from runtime.integrity import _integrity_seal_record  # _append_sessions_jsonl 落盘后封链用
+from runtime.integrity import _integrity_seal_record  # _append_sessions_jsonl 落盘后用于追加哈希链
 
-# ========= ：qa_summary → 第三个笔记（滚动槽位 + 会话目录 + 原文留档）=========
-# 形态（对应 记忆系统设计）：
+# ---------- qa_summary → 滚动槽位 + 会话目录 + 原文留档 ----------
+# 结构：
 #   · 滚动槽位：最近 14 天、每天最多三行「· YYYY-MM-DD 时段｜概要」，按 (日期,时段) 去重，
 #     当天行滚动重写、隔天封行；单行软上限 QA_ROLLING_LINE_MAX 字（提示词约束，不硬截断），
 #     注入按整行取舍、封顶 QA_ROLLING_MAX_CHARS 字（宁可少看几天也不截断单行）。
 #   · 会话目录：qa_rolling.txt 保存全部历史日行，更早的靠 recall_memory 按关键词召回。
-#   · 原文留档：sessions.jsonl 只追加，压缩前的原始对话整段落盘（verbatim 层，摘要丢的细节永远可回查）。
+#   · 原文留档：sessions.jsonl 只追加，压缩前的原始对话整段落盘（verbatim 层，摘要丢的细节可回查）。
 #   · 旧 blob 迁移：qa_summary.txt 冻结不动（legacy 回退时原路径原样可用）；其日行首次上线时
 #     全部拷入 qa_rolling.txt 目录（每天一行天然可召回，冻结原件作 verbatim 备份）。
 #   · 回退：QA_SUMMARY_MODE 改回 "legacy"，注入/压缩/!clear 全部恢复旧行为。
@@ -48,7 +49,7 @@ def _slot_of_hour(hour: int) -> str:
     return "深夜"
 
 
-_qa_rolling_lines = []        # 内存缓存（启动后首次使用时加载）；coc 保留区（recall_memory/summarize_qa_memory）经 `from runtime import diary` + diary._qa_rolling_lines 读现值（重绑定防分叉）
+_qa_rolling_lines = []        # 内存缓存（启动后首次使用时加载）；recall_memory / summarize_qa_memory 经 `from runtime import diary` 读现值（重绑定防分叉）
 
 
 def _rolling_line_date(line: str) -> str:
@@ -57,18 +58,23 @@ def _rolling_line_date(line: str) -> str:
     return m.group(1) if m else ""
 
 
-def _load_qa_rolling() -> list:
-    """加载滚动槽位目录（全部历史日行）。首次上线时把冻结旧 blob 的日行并入目录。"""
+def _load_qa_rolling(path=None) -> list:
+    """加载滚动日行文件（全部历史日行）。全局模式下会把旧摘要的行并入目录。
+    path=None 时读全局 QA_ROLLING_FILE（旧行为，含旧摘要迁移）；显式传 path 时只读
+    该文件（上下文存储用，不触碰全局缓存、不做旧摘要迁移）。"""
     global _qa_rolling_lines
     lines = []
+    target = QA_ROLLING_FILE if path is None else path
     try:
-        if os.path.exists(QA_ROLLING_FILE):
-            with open(QA_ROLLING_FILE, "r", encoding="utf-8") as f:
+        if os.path.exists(target):
+            with open(target, "r", encoding="utf-8") as f:
                 lines = [l.rstrip("\n") for l in f if l.strip()]
     except OSError as e:
         print(f"[滚动槽位] 读取失败: {e}", flush=True)
+    if path is not None:
+        return lines
     if not lines and get_qa_summary().strip():
-        #  迁移：旧摘要已是「· 日期｜正文」日行格式，全部拷入目录；qa_summary.txt 冻结不再更新
+        # 旧摘要已是「· 日期｜正文」日行格式，全部拷入目录；qa_summary.txt 冻结不再更新
         lines = [l.strip() for l in get_qa_summary().strip().splitlines() if l.strip()]
         try:
             _save_qa_rolling(lines)
@@ -79,17 +85,22 @@ def _load_qa_rolling() -> list:
     return lines
 
 
-def _save_qa_rolling(lines: list):
-    """滚动槽位目录落盘（原子替换；目录本身是全量日行，注入时才切窗口）。"""
-    tmp = QA_ROLLING_FILE + ".tmp"
+def _save_qa_rolling(lines: list, path=None):
+    """滚动日行文件落盘（原子替换；文件本身是全量日行，注入时才切窗口）。
+    path=None 写全局 QA_ROLLING_FILE（旧行为）；显式 path 写指定文件（上下文存储用）。"""
+    target = QA_ROLLING_FILE if path is None else path
+    tmp = target + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
-    os.replace(tmp, QA_ROLLING_FILE)
+    os.replace(tmp, target)
 
 
 def _rolling_line_key(line: str) -> tuple:
     """去重键 (日期, 时段)：同一天不同时段可共存，同一时段被新行替换。
-    无日期的行用原文作键，避免互相覆盖。"""
+    无日期的行用原文作键，避免互相覆盖。
+    手写行（append_manual_line）的时段位形如「上午·写#<8位id>」，正则把整个时段位
+    （不含竖线与空白）捕获进键：id 唯一则键唯一，因此任何汇总/upsert/重写都不会
+    合并或删除带唯一 id 的手写行；自动线的「上午」键去重逻辑不受影响。"""
     s = line.strip()
     m = re.match(r"·?\s*(\d{4}-\d{2}-\d{2})\s*([^｜\s]*)\s*｜", s)
     if m:
@@ -100,11 +111,51 @@ def _rolling_line_key(line: str) -> tuple:
     return ("", s)
 
 
-# =====================【月记（，2026-11-21，）：tidy 把上月日行串成角色的月线】=====================
-# 用户建议"睡眠整理增加把记忆串起来的功能"的正解：叙事由角色写（tidy 流水线的人格化产物，
-# 与「当日概要」同法律地位），机器只做目录。低频（每月至多一次）、幂等（已有即跳过）、失败静默。
-# 月记行格式 '· YYYY-MM 月记｜…'：_rolling_line_key 用原文作键互不覆盖，_rolling_line_date 不匹配
-# （不入 14 天日行注入），时间树骨架按前缀单独捞取。
+def append_manual_line(rolling_path, text: str, date=None, slot=None, now=None) -> dict:
+    """上下文版随手记：往指定 rolling 文件追加一条手写日行（不依赖全局路径与缓存）。
+    行格式 `· YYYY-MM-DD <slot>·写#<8位hex>｜<text>`：时段位带唯一 id，
+    _rolling_line_key 据此生成唯一键，同日同时段的两次手记各自保留（追加语义），
+    自动线的去重与重写不会覆盖它。
+    返回 {"line", "id", "replaced": False, "date", "slot"}。
+    date 缺省为北京时间今天（展示层统一 Asia/Shanghai）；slot 缺省按 now（缺省当前时刻）
+    的小时取时段。"""
+    text = str(text or "").strip()
+    if not text:
+        raise ValueError("内容不能为空")
+    if len(text) > 400:
+        raise ValueError("单条随手记不能超过 400 字")
+    moment = now if now is not None else datetime.datetime.now(BJ_TZ)
+    if isinstance(moment, (int, float)):
+        moment = datetime.datetime.fromtimestamp(moment, BJ_TZ)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=BJ_TZ)
+    moment = moment.astimezone(BJ_TZ)
+    if date is None:
+        date = moment.strftime("%Y-%m-%d")
+    date = str(date)
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", date):
+        raise ValueError("date 要是 YYYY-MM-DD 格式")
+    if slot is None:
+        slot = _slot_of_hour(moment.hour)
+    slot = str(slot)
+    if slot not in ROLLING_SLOTS:
+        raise ValueError("slot 要是 %s 之一" % "/".join(ROLLING_SLOTS))
+    line_id = uuid.uuid4().hex[:8]
+    line = f"· {date} {slot}·写#{line_id}｜{text}"
+    lines = _load_qa_rolling(rolling_path)
+    key = _rolling_line_key(line)
+    kept = [l for l in lines if _rolling_line_key(l) != key]  # id 唯一 ⇒ 实际不会删到旧行
+    kept.append(line)
+    merged = sorted(kept, key=lambda l: (_rolling_line_date(l) == "", _rolling_line_date(l)))
+    _save_qa_rolling(merged, rolling_path)
+    return {"line": line, "id": line_id, "replaced": False, "date": date, "slot": slot}
+
+
+# ---------- 月记：tidy 把上月日行串成一段月记 ----------
+# 月记由模型生成（tidy 流水线的产物，与「当日概要」同一来源），机器只维护目录结构。
+# 低频（每月至多一次）、幂等（已有即跳过）、失败静默。
+# 月记行格式 '· YYYY-MM 月记｜…'：_rolling_line_key 用原文作键互不覆盖，_rolling_line_date
+# 不匹配该格式（不进 14 天日行注入），时间树结构按前缀单独提取。
 
 def _rolling_month_diary_state():
     """扫描 rolling 内存缓存 → (最大日行月, 已有月记集合, 该月日行列表)。"""
@@ -125,8 +176,8 @@ def _rolling_month_diary_state():
 
 
 async def maybe_month_diary():
-    """跨月首次整理成功后触发：把上月日行串成一段月记，追加进 rolling（角色的字）。
-    触发条件：存在更早月的日行 + 该月尚无月记 + 当前已跨入新月。失败静默不阻塞 tidy。"""
+    """跨月后首次整理触发：把上月日行汇总成一段月记并追加进 rolling。
+    触发条件：存在更早月份的日行、该月尚无月记、当前已跨入新月。失败静默，不阻塞 tidy。"""
     try:
         now_m = datetime.datetime.now(BJ_TZ).strftime("%Y-%m")
         last_m, diaries, lines = _rolling_month_diary_state()
@@ -176,9 +227,9 @@ def _upsert_qa_rolling(new_lines: list):
 
 
 def _rolling_window_text() -> str:
-    """注入用滚动槽位：最近 QA_ROLLING_DAYS 天的日行，封顶 QA_ROLLING_MAX_CHARS 字。
-    预算策略：**整行取舍**——从最新行往回装，装不下就整行舍弃（不做行内截断，
-    宁可少看几天也不要每天都看不全）。被舍弃的仍可用 recall_memory 召回。"""
+    """注入用滚动窗口：最近 QA_ROLLING_DAYS 天的日行，字符数封顶 QA_ROLLING_MAX_CHARS。
+    预算策略为整行取舍：从最新行往回装入，超出预算则整行舍弃，不做行内截断。
+    被舍弃的行仍可用 recall_memory 召回。"""
     if not _qa_rolling_lines:
         _load_qa_rolling()
     today = datetime.datetime.now(BJ_TZ).date()
@@ -201,17 +252,17 @@ def _rolling_window_text() -> str:
         used += cost
     out.reverse()
     if len(out) < len(rows):
-        _ctr("inj_roll_trimmed", len(rows) - len(out))   # R10：注入侧截断必须可见（按日聚合）
+        _ctr("inj_roll_trimmed", len(rows) - len(out))   # 注入侧截断需可见（按日聚合）
         log_msg(f"[滚动槽位] 预算 {QA_ROLLING_MAX_CHARS} 字：注入最近 {len(out)} 行，"
                 f"更早 {len(rows) - len(out)} 行靠 recall_memory 召回")
     return "\n".join(out)
 
 
 def _append_sessions_jsonl(entries: list) -> str:
-    """原文留档：压缩前的原始对话整段落盘（只追加，绝不修改已有行）。
-    返回落档时间戳——L2 的 derived 锚用它回查这段原文。
-    D 敏感词（sessions 特例）：整段落档，整段丢弃会违"原文永不丢"——改为逐条脱敏
-    密钥形态串（替换为[已脱敏]），原文结构保留，替换处数进对账。"""
+    """原文留档：压缩前的原始对话整段追加落盘（只追加，不修改已有行）。
+    返回落档时间戳，供 L2 的 derived 锚回查该段原文。
+    敏感词处理：本文件按整段落档，不能整段丢弃，改为逐条脱敏密钥形态串
+    （替换为[已脱敏]），保留原文结构，替换处数计入对账。"""
     ts = now_bj_str()
     n_red = 0
     safe_entries = []
@@ -233,15 +284,16 @@ def _append_sessions_jsonl(entries: list) -> str:
                 "count": len(entries),
                 "entries": safe_entries,
             }, ensure_ascii=False) + "\n")
-        _integrity_seal_record("sessions.jsonl")   # 追加后封链
+        _integrity_seal_record("sessions.jsonl")   # 追加后写入哈希链记录
     except OSError as e:
         print(f"[留档] sessions.jsonl 写入失败: {e}", flush=True)
     return ts
 
 
 def _recall_terms(query: str) -> list:
-    """D3：召回用词切分——整句 + 按标点/空白切开的子词（≥2字），去重保序。
-    「昵称多少」整句在原文里一个字都不沾，但「昵称」「斤」能沾上；整句放第一位保证精确优先。"""
+    """召回的用词切分：整句 + 按标点或空白切开的子词（≥2 字），去重保序。
+    整句放在首位以保证精确匹配优先；「昵称多少」整句在原文中不命中，但子词
+    「昵称」可以命中。"""
     q = (query or "").strip()
     if not q:
         return []
@@ -255,17 +307,17 @@ def _recall_terms(query: str) -> list:
 
 
 def recall_sessions(query: str, limit: int = 10) -> str:
-    """按关键词翻原始对话留档（sessions.jsonl，压缩前的逐字原文）。
-    「按需翻原文」通道：摘要丢的细节、待核记忆的原文核对，都从这里查。
-    D3 三层召回：① 整句精确 ② 拆词 OR 计分 ③ 全未命中时给「相邻内容」提示。
+    """按关键词检索原始对话留档（sessions.jsonl，压缩前的逐字原文）。
+    用于查摘要丢掉的细节，或核对待审记忆的原文。
+    三层召回：① 整句精确匹配 ② 拆词 OR 计分 ③ 全未命中时返回相邻内容提示。
     每条命中截断 300 字，默认最多列 10 条（相关度优先，同分时最新在前）。
-    ：limit 入口钳制；B 三档：整句完整包含=已命中 / 仅拆词=像是命中（宁可松口，别装笃定）。"""
+    limit 在入口钳制；命中质量分三档：整句完整包含记为已命中，仅拆词命中记为疑似命中。"""
     query = (query or "").strip()
     if not query:
         return "（要传关键词，比如 recall_sessions('眼睛颜色')；关键词短一点命中率更高）"
     if not os.path.exists(SESSIONS_JSONL):
         return "（原始对话留档还不存在）"
-    #  入口钳制：LLM 传参不可信（1e999/负数/超界一律夹回区间）
+    # 入口钳制：模型传参不可信（1e999、负数、超界一律夹回区间）
     limit = _clamp_int(limit, 1, 30, 10)
     terms = _recall_terms(query)
     hits = []           # (score, archived_at, role, content)
@@ -292,7 +344,7 @@ def recall_sessions(query: str, limit: int = 10) -> str:
     except OSError as e:
         return f"（读取留档失败：{e}）"
     if not hits:
-        # ③ 相邻提示：按二字组重合度找最接近的几条，供角色联想换词，不许当正文用
+        # ③ 相邻提示：按二字组重合度找最接近的几条，供使用方换词参考，不可当作正文引用
         grams = {query[i:i + 2] for i in range(len(query) - 1)} if len(query) >= 2 else set()
         near = []
         for _at, _role, c in all_entries:
@@ -310,7 +362,7 @@ def recall_sessions(query: str, limit: int = 10) -> str:
         return "\n".join(out)
     hits.sort(key=lambda x: -x[0])            # 相关度优先
     top = hits[:limit]
-    # B 三档：整句完整包含 = 强命中；只有拆词分数 = 中档「像是命中」（纯函数标注，R2）
+    # 整句完整包含 = 强命中；仅拆词命中 = 中档「像是命中」（纯函数标注）
     strong_cnt = sum(1 for s, _at, _role, c in top if query in c)
     if strong_cnt == len(top):
         _label = _hit_label("strong")

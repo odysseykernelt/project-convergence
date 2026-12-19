@@ -15,8 +15,8 @@ from .salience import compute_salience
 
 GENESIS = "sha256:" + "0" * 64
 
-# spec/01 §2 的三个枚举。kind 白名单可按账本扩展（宿主专用账本传入自己的
-# allowed_kinds，如约束账只认 pin/veto/approve/reject/slider）；
+# spec/01 §2 的三个枚举。kind 白名单可按日志实例扩展（宿主专用日志传入自己的
+# allowed_kinds，如约束日志只认 pin/veto/approve/reject/slider）；
 # visibility / portability 全局统一，不开放扩展。
 KINDS = ("message", "event", "tool_result", "note", "state_change")
 VISIBILITY = ("private", "team", "global")

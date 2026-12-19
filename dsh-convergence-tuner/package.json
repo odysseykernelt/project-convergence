@@ -1,0 +1,46 @@
+{
+  "name": "dsh-convergence-tuner",
+  "version": "0.1.0",
+  "private": false,
+  "type": "module",
+  "license": "MPL-2.0",
+  "description": "DSH Memory Tuning settings panel: manage project/persona memory stores and tune memory behavior in plain language.",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "dsh-plugin",
+    "project-convergence",
+    "memory",
+    "tuning"
+  ],
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "lib/**",
+    "python/**",
+    "locale/**",
+    "cordis.patch.yml",
+    "README.md",
+    "icon.svg",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  }
+}

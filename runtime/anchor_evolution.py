@@ -2,20 +2,11 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""锚演化账本——机器只算账，使用方确认修改。
+"""锚演化记录：机器只生成快照与差异事实，是否修改锚由使用方决定。
 
-机器做的事：①锚变了就自动快照 ②逐字差异报告（动了哪里/多少处/ρk 幅度）
-③每月提醒一次看账（看不看、动不动由使用方定）。
-
-规格（违一条即实现错误）：
-① 节奏=「有事」触发：账随时算着，随时看；每月只提醒一次，不按自然月强推。
-② 报告给逐字差异，不只给幅度数。
-③ （ 合并，在 coc 侧实现）恢复指令只留事实。
-④ 禁"建议修改"标注——报告只报事实（动了/新增/删除），永不写"建议改为"。
-⑤ ρk 不进任何别的账——不进每日对账、不进 结构化告警、不进任何分数，
-   独立 state.json。
-
-宪法③：机器只读锚、只建快照、只算账——锚的字一个都不改。
+约束：锚变化时自动快照；报告给出逐字差异与 ρk 幅度，只陈述事实、不写修改建议；
+每月最多提醒一次（距上次提醒、距上次查看均 ≥30 天）；ρk 独立存于 state.json，
+不进每日对账、结构化告警或任何评分；本模块只读锚、只建快照，不修改锚的文本。
 """
 import difflib
 import hashlib
@@ -24,23 +15,23 @@ import os
 import re
 from datetime import datetime, timedelta
 
-# 项目根/记忆目录改锚共享定义（#4 重复常量合并，2026-11-22）：值与原自算逐字节等值。
-# 注意：沙箱重绑定（set_memory_dir 的 global AGENT_MEMORY_DIR）语义不变——
-# global 重绑定的仍是本模块命名空间的名字，config 侧值不受影响。
+# 项目根与记忆目录共用 paths/config 中的定义，取值与原自算结果逐字节相同。
+# 沙箱重绑定（set_memory_dir 的 global AGENT_MEMORY_DIR）语义不变：
+# 重绑定的是本模块命名空间中的名字，config 侧的取值不受影响。
 from .paths import PROJECT_ROOT
 from .config import AGENT_MEMORY_DIR
 STATE_PATH = os.path.join(AGENT_MEMORY_DIR, "anchor_evolution", "state.json")
 SNAP_DIR = os.path.join(AGENT_MEMORY_DIR, "anchor_evolution")
 
-# 锚三件套（agent_memory 下相对路径）：display 名用使用方的语言
+# 三个锚文件（agent_memory 下相对路径）：第二项为展示名
 ANCHOR_FILES = [
     ("agent_preface.txt", "自我前言"),
     ("agent_profile.txt", "人设锚"),
     ("agent_rules.txt", "守则"),
 ]
 SNAP_KEEP = 12          # 每文件最多保留快照份数
-REMINDER_DAYS = 30      # 月度提醒间隔（使用方的裁定①：每月提醒一次，看不看动不动使用方定）
-VIEW_SILENCE_DAYS = 30  # 最近看过账的话，提醒顺延
+REMINDER_DAYS = 30      # 月度提醒间隔（每月最多提醒一次，是否查看与修改由使用方决定）
+VIEW_SILENCE_DAYS = 30  # 最近查看过记录时，提醒顺延
 
 _BY_TIME = re.compile(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2})")
 
@@ -82,8 +73,8 @@ def _prune_snapshots(path_prefix: str) -> None:
 
 
 def refresh_on_startup(log_fn=None) -> str:
-    """启动钩子：锚 hash 与上次快照对比——变了就自动快照并记变化。
-    只记录，绝不改锚（宪法③）。返回一行启动简报。"""
+    """启动钩子：对比锚 hash 与上次快照，变化时自动快照并记录。只记录，不修改锚。
+    返回一行启动简报。"""
     st = _load_state()
     changed = []
     for fname, disp in ANCHOR_FILES:
@@ -127,7 +118,7 @@ def _snap_text(fname: str, st: dict) -> str:
 
 
 def _diff_facts(old: str, new: str):
-    """逐行 diff，只产出事实（处数/每处旧→新摘录/字符幅度）。永不产出建议（裁定④）。"""
+    """逐行 diff，只产出事实（处数/每处旧→新摘录/字符幅度），不产出建议。"""
     if old == new:
         return 0, [], 0
     old_lines = old.splitlines() or [""]
@@ -143,7 +134,7 @@ def _diff_facts(old: str, new: str):
         removed_chars += sum(len(s) for s in old_lines[i1:i2])
         added_chars += sum(len(s) for s in new_lines[j1:j2])
         spots.append((old_seg, new_seg))
-    spots = spots[:8]  # 报告只列前 8 处，超出提示"其余见快照"
+    spots = spots[:8]  # 报告只列前 8 处，其余见快照
     # ρk 幅度：净变化字符近似 = (新增+删除)/2，除以当前总字符
     total = max(1, sum(len(s) for s in new_lines))
     rho = round((added_chars + removed_chars) / 2 / total, 4)
@@ -151,7 +142,7 @@ def _diff_facts(old: str, new: str):
 
 
 def diff_report() -> str:
-    """使用方随时可调：锚演化账——逐字差异 + ρk 幅度。只报事实，无建议（裁定④）。"""
+    """使用方随时可调用的锚演化报告：逐字差异 + ρk 幅度。只报事实，无建议。"""
     st = _load_state()
     if not st.get("files"):
         # 还没有快照：建基线说明
@@ -200,8 +191,8 @@ def diff_report() -> str:
 
 
 def monthly_reminder_fragment() -> str:
-    """状态行月度提醒（裁定①）：距上次提醒 ≥30 天且使用方 ≥30 天没看过账 → 一行提醒。
-    立即记 reminder_ts，防每轮刷屏。异常静默空串。"""
+    """状态行月度提醒：距上次提醒 ≥30 天且使用方 ≥30 天未查看过时输出一行提醒。
+    同时写入 reminder_ts，避免每轮重复。异常时返回空串。"""
     try:
         st = _load_state()
         now = datetime.now()
@@ -237,7 +228,7 @@ def monthly_reminder_fragment() -> str:
 
 
 def selftest() -> None:
-    """临时目录全链路自测：快照/diff 事实/建议禁令/ρk/提醒节流。"""
+    """临时目录全链路自测：快照、diff 事实、建议禁令、ρk、提醒节流。"""
     global AGENT_MEMORY_DIR, STATE_PATH, SNAP_DIR
     import tempfile, shutil
     td = tempfile.mkdtemp()

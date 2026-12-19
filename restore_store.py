@@ -3,13 +3,13 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """
-{{AGENT_NAME}} 手动回滚工具（只在显式调用时运行，绝不自动触发）
-=========================================================
+手动回滚工具：只在显式调用时运行，不自动触发。
+
 流程：
   1. 定位并校验指定时间戳的加密备份包；
-  2. 暂停当前运行的模型进程（挂起，不写入任何东西）；
-  3. 解压备份包，按 manifest 校验 SHA-256；
-  4. 先把当前文件快照到 pre_rollback（回滚本身也可撤销）；
+  2. 挂起运行中的主程序进程，不写入任何内容；
+  3. 解压备份包，按 manifest 校验文件大小与 SHA-256；
+  4. 把当前文件快照到 pre_rollback，使本次回滚可再撤销；
   5. 覆盖运行目录下的对应文件并逐个校验；
   6. 结束旧进程，重新拉起主程序，等待 HTTP 接口就绪。
 
@@ -59,9 +59,9 @@ def _write_result(data: dict):
         pass
 
 
-# ============ 进程控制 ============
+# ---------- 进程控制 ----------
 def find_bot_processes() -> list:
-    """查找正在运行的主程序进程（python + coc_pc_napcat.py）"""
+    """返回正在运行的主程序进程列表（命令行含 coc_pc_napcat.py 的 python 进程）。"""
     ps = ("$p = Get-CimInstance Win32_Process | "
           "Where-Object { $_.Name -like 'python*' -and $_.CommandLine -like '*coc_pc_napcat.py*' } | "
           "Select-Object ProcessId, ExecutablePath, CommandLine; "
@@ -134,7 +134,7 @@ def kill_pids(pids: list):
 
 
 def pid_alive(pid: int) -> bool:
-    """进程是否仍在运行（不依赖父进程；tasklist 优先，避免沙箱/权限影响 OpenProcess）"""
+    """判断进程是否仍在运行。优先用 tasklist 查询，避免沙箱或权限限制导致 OpenProcess 失败。"""
     try:
         r = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
                            capture_output=True, text=True, encoding="utf-8",
@@ -155,8 +155,8 @@ def pid_alive(pid: int) -> bool:
 
 def start_bot(exe: str) -> int:
     """启动主程序并返回 PID。
-    优先用 WMI Win32_Process::Create，脱离当前进程树/作业对象，
-    避免回滚进程退出时把新启动的机器人一起带走。"""
+    优先用 WMI Win32_Process::Create 启动，使新进程脱离当前进程树与作业对象，
+    避免回滚进程退出时一并结束；该方式失败或进程未存活时改用 Popen。"""
     script = os.path.join(bk.BASE_DIR, "coc_pc_napcat.py")
     cmdline = f'"{exe}" "{script}"'
     ps = ("$x = Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
@@ -198,7 +198,7 @@ def wait_http(timeout: float = 30.0) -> bool:
     return False
 
 
-# ============ 解压与覆盖 ============
+# ---------- 解压与覆盖 ----------
 def extract(pack: str, pw: str, dest: str) -> bool:
     r = subprocess.run([bk.SEVENZIP, "x", f"-p{pw}", "-y", f"-o{dest}", pack],
                        capture_output=True, text=True, encoding="utf-8",
@@ -216,7 +216,8 @@ def load_manifest(tmp: str) -> dict:
 
 
 def snapshot_current(tag: str) -> str:
-    """覆盖前把当前文件另存一份，回滚本身也能撤销"""
+    """覆盖前把当前文件与目录另存到 pre_rollback/<tag> 并写入 manifest，
+    使本次回滚可再撤销。返回快照目录。"""
     dest = os.path.join(bk.PRE_ROLLBACK_DIR, tag)
     os.makedirs(dest, exist_ok=True)
     meta = {"created_at": bk._bj_now().strftime("%Y-%m-%d %H:%M:%S"), "files": []}
@@ -229,7 +230,7 @@ def snapshot_current(tag: str) -> str:
         shutil.copy2(src, dst)
         meta["files"].append({"name": name, "size": os.path.getsize(dst),
                               "sha256": bk.sha256_file(dst)})
-    # 目录项（2026-11-30 起的 BACKUP_DIRS）：整个目录另存，回滚本身也能撤销
+    # 目录项：整个目录另存，回滚本身也能撤销
     for name, _desc in getattr(bk, "BACKUP_DIRS", ()):
         src = os.path.join(bk.BASE_DIR, name)
         if not os.path.isdir(src):
@@ -255,7 +256,9 @@ def verify_extracted(tmp: str, manifest: dict) -> bool:
 
 
 def restore_files(tmp: str, manifest: dict) -> tuple:
-    """覆盖运行目录文件并逐个校验"""
+    """按 manifest 覆盖运行目录中的文件与目录，覆盖后逐个校验 SHA-256。
+    涉及 agent_notes.txt 时先临时移除「拒绝写入数据(WD)」ACL，结束时重新应用。
+    返回 (是否全部成功, 已处理项的名称列表)。"""
     ok_all = True
     # 笔记有「仅追加」ACL，覆盖前必须临时移除
     if any(e["original"] == "agent_notes.txt" for e in manifest.get("files", [])):
@@ -371,7 +374,7 @@ def do_restore(timestamp: str, delay: float = 3.0) -> int:
         return 2
     except Exception as e:
         _log(f"回滚异常：{e}", "ERROR")
-        # 未走到杀进程阶段：恢复挂起的进程，避免机器人一直冻结
+        # 尚未结束进程：恢复挂起的进程，避免主程序保持冻结
         if not kill_done:
             for h in handles:
                 resume_process(h)

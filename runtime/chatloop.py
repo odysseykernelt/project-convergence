@@ -2,34 +2,27 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""runtime.chatloop —— _chat_with_tools 工具循环心脏（ 拆分，2026-11-22）。
+"""runtime.chatloop —— Function Calling 工具循环 _chat_with_tools。
 
-从 coc_pc_napcat.py 机械搬出，逻辑零改动（拆分批禁改行为）。承载：
-  - reset_external_url_tracker（每轮清空外部 URL 追踪器，webfetch 共享 set 的 .clear() 端）
-  - _clamp_line_numbers（ 工具入口钳制：行号列表防巨型输入）
-  - _chat_with_tools（Function Calling 循环：ops 装弹匣 → 工具执行分发 → 守卫三线对账 →
-    账本锚登记/兑付 → 强制写笔记补唤 → 最终文本返回）
-
-依赖方向说明：coc（call_qa/call_qa_private）经顶部 from-import 调用本模块；
-本模块依赖 - 全部拆出模块（tools/ops/guards/notes/tiered/diary/space/ep_game/
-probe/webfetch/llm/common/state/bili_host/anchor_evolution/ledger_anchor/source_ledger）。
-ops._startup_tool_consistency_check 的分发分支自读改为含本文件（ 适配）。
+循环流程：装载工具清单 → 分发执行工具调用 → 事实校验（画作编号/产出声明/引用出处）→
+锚注册与回执改写 → 必要时强制写入 → 返回最终文本。另含每轮清空外部 URL 追踪集合的
+reset_external_url_tracker 与行号列表钳制 _clamp_line_numbers。
 """
 import asyncio
 import json
 import re
 
-import source_ledger          # 来源账本：视觉识别/游戏控制等外部接口的成败流水（source_ledger.jsonl）
+import source_ledger          # 来源记录：视觉识别/文字游戏等外部接口的成败流水（source_ledger.jsonl）
 
-from runtime.config import (DEEPSEEK_KEY, DEEPSEEK_URL, MODEL, MODEL_THINK, OLLAMA_BASE,
-                            SEARCH_MAX_ROUND, SPACE_PAPER_FILE, SPACE_PROMPT_TAIL,
-                            SPACE_WINDOW_FILE, VL_MODEL)
+from runtime.config import (MODEL_THINK, SEARCH_MAX_ROUND, SPACE_PAPER_FILE,
+                            SPACE_PROMPT_TAIL, SPACE_WINDOW_FILE)
 from runtime.logging_sec import log_msg
 from runtime.llm import llm_post, _net_probe, _backup_ready, llm_last_local
 from runtime.webfetch import web_search, read_search_history, fetch_url, _external_urls_in_turn
 from runtime.space import (space_door_set, space_draw_art, space_list_arts, space_view_art,
                            space_write_paper, _space_door_read, _space_tail, _SP_ART_LOCK)
-from runtime.ep_game import read_game_memory, read_game_checkpoint, list_game_checkpoints
+from runtime import text_game
+from runtime.text_game import read_game_memory, read_game_checkpoint, list_game_checkpoints
 from runtime.probe import read_dreams
 from runtime.common import _ctr, _clamp_int
 from runtime.notes import (_notes_index, _importante_index, _auto_rebuild_index, annotate_note,
@@ -44,7 +37,7 @@ from runtime.guards import (_art_claim_in, _art_fake_ids, _annotate_art_claim, _
                             _ART_GUARD_LAST, _claim_violations, _annotate_claim, _sanitize_claim,
                             _CLAIM_GUARD_LAST, _quote_violations, _QUOTE_WRITE_HINT_RE,
                             _DRAW_SCAFFOLD_NONE, _DRAW_SCAFFOLD_OK, _CLAIM_READ_TOOLS,
-                            _GUARD_SWALLOW_RECEIPT,  # ：守卫三连吞句
+                            _GUARD_SWALLOW_RECEIPT,  # 守卫连续三次拦截
                             guard_round_begin, guard_round_end, guard_trip,
                             guard_should_swallow, guard_swallowed)
 from runtime.ops import (_ops_dispatch_tools, _ops_handle, _ops_state, _OPS_LOST_PENDING,
@@ -57,8 +50,8 @@ from runtime.state import get_loop
 from runtime import ledger_anchor, anchor_evolution
 
 
-# _external_urls_in_turn / track_external_url 已迁至 runtime/webfetch.py（ 拆分），
-# 经顶部 from-import 回接共享同一 set 对象，本文件 .clear() 与迭代照常生效
+# _external_urls_in_turn / track_external_url 定义在 runtime/webfetch.py，
+# 经顶部 from-import 共享同一 set 对象，本文件 .clear() 与迭代照常生效
 
 
 def reset_external_url_tracker() -> None:
@@ -66,13 +59,13 @@ def reset_external_url_tracker() -> None:
     _external_urls_in_turn.clear()
 
 
-# =====================【 工具入口钳制】=====================
-# _clamp_int 已迁至 runtime/common.py（ 拆分），经顶部 from-import 回接
+# ---------- 工具入口钳制 ----------
+# _clamp_int 定义在 runtime/common.py，经顶部 from-import 导入
 
 
 def _clamp_line_numbers(lines, max_n: int = 20) -> list:
     """read_note_entries / read_importante_entries 的行号列表钳制：
-    正整数、去重保序、最多 max_n 个——防 LLM 传一个巨型列表把宿主拖死。"""
+    只保留正整数、去重保序、最多 max_n 个，避免超长列表造成资源占用。"""
     if not isinstance(lines, list):
         return []
     out, seen = [], set()
@@ -91,32 +84,32 @@ def _clamp_line_numbers(lines, max_n: int = 20) -> list:
 
 
 def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False, note_ctx: dict = None) -> str:
-    """带 Function Calling 的 DeepSeek 调用，自动执行搜索/笔记工具并循环，返回最终文本。
-    force_note=True 时强制 write_note；为字符串（如 "write_importante"）时强制调用该工具；
-    若强制轮仍未调用工具，会补一条强硬提示再强制一次（最多 2 次），避免"嘴上说写了"。"""
+    """带 Function Calling 的模型调用：执行工具并循环，返回最终文本。
+    force_note=True 时强制 write_note；传字符串（如 "write_importante"）时强制调用该工具；
+    强制轮未调用工具时会补一条指令再强制一次（最多 2 次），避免只声明未写入。"""
     force_tool = force_note if isinstance(force_note, str) else ("write_note" if force_note else None)
     _ART_GUARD_LAST["fired"] = False
     _ART_GUARD_LAST["memory_text"] = None
     _CLAIM_GUARD_LAST["fired"] = False
     _CLAIM_GUARD_LAST["memory_text"] = None
-    guard_round_begin()   # ：本轮 dirty 标记清零（streak 清零在各出口做）
-    # 点6：每轮 AI 调用开始时清空外部来源 URL 追踪器
+    guard_round_begin()   # 本轮 dirty 标记清零（streak 清零在各出口做）
+    # 每轮 AI 调用开始时清空外部来源 URL 追踪器
     reset_external_url_tracker()
-    _avail_tools = set()    # D1：本轮请求实际携带的工具名——纠正语必须指向角色此刻真能调的东西
-    _rej_count = {}         # 3.3.d 连拒升级：同一工具名连续被校验门拒绝的次数（本次调用内）
-    _round_call_names: list = []   # 3.3.h③：本轮实际调用的工具名（收尾写进 _LAST_FC_CALLS）
-    _tool_ctx = {"round": _round_call_names, "last": _LAST_FC_CALLS}  # 3.3.h 工具声明对账的账本
+    _avail_tools = set()    # 本轮请求实际携带的工具名：纠正语只能指向本轮确实可用的工具
+    _rej_count = {}         # 同一工具名连续被校验门拒绝的次数（本次调用内）
+    _round_call_names: list = []   # 本轮实际调用的工具名（收尾写进 _LAST_FC_CALLS）
+    _tool_ctx = {"round": _round_call_names, "last": _LAST_FC_CALLS}  # 工具声明比对所用的本轮/上轮调用记录
     search_count = 0
     art_count = 0            # 一回合最多画一张，避免一次对话里连着画很多
-    art_ok = False           # 本轮 draw_art 是否真的成功产出（用于拦截"嘴上画好了"）
+    art_ok = False           # 本轮 draw_art 是否真的成功产出（用于拦截画作声明）
     art_retry = 0            # 画作幻觉重来次数（最多 1 次）
     claim_retry = 0          # 产出声明幻觉重来次数（最多 1 次）
-    quote_retry = 0          #  出口查（引用对账）重来次数（最多 1 次）
-    read_used = False        # F3 账本：本轮是否真的执行过读取类工具（"翻了/查了"对账用）
+    quote_retry = 0          # 引用校验重试次数（最多 1 次）
+    read_used = False        # 本轮是否真的执行过读取类工具（"翻了/查了"比对用）
     wrote_note = False
     force_attempts = 0
     need_force = bool(force_tool)
-    # 走本地兜底模型时按只读白名单过滤（ops 分发：core + 已装载域 + ops 调度器）
+    # 走本地回退模型时按只读白名单过滤（ops 分发：core + 已装载域 + ops 调度器）
     for _ in range(SEARCH_MAX_ROUND + 6):
         _local_mode = llm_last_local() or (not _net_probe() and not _backup_ready())
         _mode = "forced" if (need_force and not _local_mode) else "auto"
@@ -126,8 +119,8 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
         _payload_tools = _ops_dispatch_tools(_local_mode)
         _avail_tools = {t.get("function", {}).get("name", "")
                         for t in _payload_tools if isinstance(t, dict)}
-        # 3.3.b 卸载感知：刚清空的包 → 下一轮上下文写一条一次性 system 消息列出"刚失去哪些工具"。
-        # （messages 本轮内持久、轮间不持久，天然一次性；her 原话："我这边最缺的就是「刚失去」这个事实"）
+        # 卸载感知：刚清空的包在下一轮上下文写一条一次性 system 消息，列出失去的工具。
+        # （messages 本轮内持久、轮间不持久，因此该消息天然只出现一次）
         if _OPS_LOST_PENDING.get("domains"):
             _lost = _OPS_LOST_PENDING["domains"]
             _lost_tools = sorted(t for d in _lost
@@ -150,12 +143,12 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
         try:
             data = llm_post(payload, 80)
         except Exception as e:
-            guard_round_end()   # ：异常出口同样清零
+            guard_round_end()   # 异常出口同样清零
             return f"【AI异常】{e}"
         choice = data.get("choices", [{}])[0]
         msg = choice.get("message", {})
         tool_calls = msg.get("tool_calls")
-        # 诊断日志：记录每轮 tool_choice 模式 / finish_reason / 实际请求的工具，便于排查"嘴上说写了却没写"
+        # 诊断日志：记录每轮 tool_choice 模式 / finish_reason / 实际请求的工具，便于排查仅声明未调用的情况
         try:
             _names = [tc.get("function", {}).get("name", "?") for tc in (tool_calls or [])]
             log_msg(f"[FC] mode={_mode} finish={choice.get('finish_reason')} "
@@ -177,10 +170,10 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
             # 拦截「胡编编号」：本轮没有成功的 draw_art，文本里却出现索引中不存在的画作编号
             if not art_ok and _art_claim_in(_final_text):
                 _reason = f"引用了不存在的画作编号 {','.join(_art_fake_ids(_final_text))}"
-                _streak = guard_trip("art")   # ：本轮首次检出计 1 条 streak
+                _streak = guard_trip("art")   # 本轮首次检出计 1 条 streak
                 if guard_should_swallow("art"):
-                    #  三连吞句：同一守卫连续第 N 条消息触发，纠正语教不会——吞句止损。
-                    # 用户拿到固定机械回执；记忆层照旧落标注版（_ART_GUARD_LAST 机制不变）。
+                    # 连续拦截：同一守卫连续第 N 条消息触发、纠正语已无效，改为丢弃回复并返回固定回执。
+                    # 用户收到固定机械回执；记忆层仍落标注版（_ART_GUARD_LAST 机制不变）。
                     log_msg(f"[画作幻觉] 连续{_streak}条消息触发，不再喂纠正语——吞句改发机械回执")
                     _ART_GUARD_LAST["fired"] = True
                     _ART_GUARD_LAST["memory_text"] = _annotate_art_claim(_final_text)
@@ -189,8 +182,8 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                 elif art_retry < 1:
                     art_retry += 1
                     log_msg(f"[画作幻觉] 未调用 draw_art 却{_reason}，已拦下让它重来")
-                    # D1：纠正语按工具可用性改写——draw_art 不在装弹里时，"真正调用 draw_art"
-                    # 是一条角色不可能执行的指令，只会逼出下一个编造的编号（11:57 三连的根源）
+                    # 纠正语按工具可用性改写：draw_art 不在本轮工具表里时，"真正调用 draw_art"
+                    # 是模型无法执行的指令，只会引出下一个编造的编号
                     if "draw_art" in _avail_tools:
                         _fix = "要么现在真正调用 draw_art 画一张，要么如实说明。不要再引用不存在的编号。"
                     else:
@@ -207,13 +200,13 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                     _ART_GUARD_LAST["fired"] = True
                     _ART_GUARD_LAST["memory_text"] = _annotate_art_claim(_final_text)
                     _final_text = _sanitize_art_claim(_final_text)
-                    _ctr("guard_art_blocked")   # /：守卫拦截计数（拦了）
-            # F3 产出声明对账：说"记了/翻了/调了/装上了"但本轮没有对应工具调用 → 拦下重来（最多 1 次）
+                    _ctr("guard_art_blocked")   # 守卫拦截计数
+            # 产出声明比对：声称"记了/翻了/调了/装上了"但本轮没有对应工具调用时拦下重来（最多 1 次）
             _viol = _claim_violations(_final_text, wrote_note, read_used, art_ok, _tool_ctx)
             if _viol:
-                _streak = guard_trip("claim")   # ：本轮首次检出计 1 条 streak
+                _streak = guard_trip("claim")   # 本轮首次检出计 1 条 streak
             if _viol and guard_should_swallow("claim"):
-                #  三连吞句（声明守卫当前 CLAIM_GUARD_ENABLED=False 处于关闭，接线 dormant，重开即生效）
+                # 连续拦截（声明守卫当前由 CLAIM_GUARD_ENABLED=False 关闭，代码保留，开启即生效）
                 log_msg(f"[声明幻觉] 连续{_streak}条消息触发，不再喂纠正语——吞句改发机械回执")
                 _CLAIM_GUARD_LAST["fired"] = True
                 _CLAIM_GUARD_LAST["memory_text"] = _annotate_claim(_final_text, wrote_note, read_used, art_ok, _tool_ctx)
@@ -221,15 +214,14 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                 guard_swallowed("claim")
             elif _viol and claim_retry < 1:
                 claim_retry += 1
-                _ctr("guard_claim_blocked")   # /：守卫拦截计数（拦了）
+                _ctr("guard_claim_blocked")   # 守卫拦截计数
                 _kinds = "、".join(sorted({k for k, _ in _viol}))
                 log_msg(f"[声明幻觉] 未调用对应工具却声称已{_kinds}（{'；'.join(s[:30] for _, s in _viol[:3])}），拦下重来")
                 messages.append({"role": "assistant", "content": _final_text})
-                # 方案3（Harness 式错误回执）：机械指令、不邀请对话。旧版给过"如实改口"选项，
-                # 实测产出 6 条无账本支撑的改口声明（"这一轮我没调X"）全部通过守卫并落盘——
-                # 只给手的出路（调工具），不给嘴的出路。
-                # v2 分流（2026-11-15 飞书实测）：写声明给写路纠正（"对应工具"歧义会把角色带去 read_notes，
-                # 写任务漂移成读任务、复读上一答）；读/调类维持通用文本。
+                # 错误回执采用机械指令，不邀请对话：给"如实改口"选项会产生无调用记录支撑的改口声明，
+                # 这类声明能通过守卫并落盘，因此只提供调用工具这一条出路。
+                # 分流：写声明走写路径纠正（"对应工具"有歧义，会诱导模型改调 read_notes，
+                # 使写任务漂移成读任务并复读上一答）；读/调类维持通用文本。
                 if any(k in ("write", "bare_write") for k, _ in _viol):
                     messages.append({"role": "user", "content": (
                         "【系统】上一条回复声称写进{{NOTEBOOK_NAME}}/重要事件，但这一轮没有任何写工具调用，已丢弃。"
@@ -244,13 +236,13 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                 continue
             elif _viol:
                 log_msg(f"[声明幻觉] 重来后仍含未兑现声明，发用户/进记忆均为干净版，标注版只进审计日志")
-                _ctr("claim_gap")   # 3.3.h：漏网进计数，月度趋势+人工盯日志兜底
+                _ctr("claim_gap")   # 漏网计数，用于月度趋势与人工核查日志
                 _CLAIM_GUARD_LAST["fired"] = True
                 _CLAIM_GUARD_LAST["memory_text"] = _annotate_claim(_final_text, wrote_note, read_used, art_ok, _tool_ctx)
                 _final_text = _sanitize_claim(_final_text, wrote_note, read_used, art_ok, _tool_ctx)
-            #  出口查（引用对账）：日期/引语在上下文查无出处 → 拦下让角色先真翻。
-            # v2 底本补工具调用参数：角色刚写进 annotate_note 的批注正文在 arguments 里，
-            # 不拼进去就会把自己刚写的字当成无出处引用（2026-11-15 飞书实测）
+            # 引用核对：日期/引语在上下文中查无出处时拦下，要求先真实检索。
+            # 比对底本需拼入工具调用参数：刚通过 annotate_note 写下的批注正文在 arguments 里，
+            # 不拼进来会把刚写的字当成无出处引用
             _q_backed = "\n".join(
                 str(m.get("content") or "") +
                 "".join(str(((tc.get("function") or {}).get("arguments")) or "")
@@ -262,8 +254,8 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                 _ctr("guard_quote_blocked")
                 _is_write = any(_QUOTE_WRITE_HINT_RE.search(s) for s, _ in _qviol)
                 if _is_write:
-                    # 写声明走写路纠正：让角色真的调写工具，别被"先真翻"带去读（2026-11-15 飞书实测
-                    # 读路纠正把"记下来这画的想法"整个带丢，复读上一答）
+                    # 写声明走写路径纠正：让模型真的调用写工具，避免被"先真实检索"引到读路径，
+                    # 导致写任务丢失并复读上一答
                     log_msg(f"[引用对账] 写声明无账本（引用层），拦下要求真写：{'；'.join(s for s, _ in _qviol[:3])}")
                     messages.append({"role": "assistant", "content": _final_text})
                     messages.append({"role": "user", "content": (
@@ -280,10 +272,10 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                         "查证完把用户原本要办的事办完。不要道歉、不要复述刚才的话、不要解释。")})
                 continue
             if _qviol:
-                _ctr("quote_gap")   # 漏网计数：重来一次后仍无出处的引用，审计日志兜底
+                _ctr("quote_gap")   # 漏网计数：重来一次后仍无出处的引用，另由审计日志记录
                 log_msg(f"[引用对账] 重来后仍有无出处引用（{'；'.join(s for s, _ in _qviol[:3])}），计数放行")
-            _LAST_FC_CALLS[:] = _round_call_names   # 3.3.h③：空轮=上轮没有调用工具（诚实账本）
-            guard_round_end()   # ：本轮零检出的守卫 streak 清零
+            _LAST_FC_CALLS[:] = _round_call_names   # 空轮表示上一轮没有调用工具
+            guard_round_end()   # 本轮零检出的守卫 streak 清零
             return _final_text
         # 执行工具调用
         messages.append(msg)  # 保留 assistant 的 tool_calls 消息
@@ -293,9 +285,9 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                 args = json.loads(tc.get("function", {}).get("arguments", "{}"))
             except Exception:
                 args = {}
-            # 3.3.a 闭世界校验门：名字不在本轮 _avail_tools → 不执行任何逻辑。
-            # （arXiv:2609.19425：幻觉调用构造上不经过任何 gate，防御必须先于 gate 做闭世界校验；
-            #   未装载写类工具此前可被绕过装载门直接执行——安全洞在这刀焊死。）
+            # 闭世界校验：工具名不在本轮 _avail_tools 中时不执行任何逻辑。
+            # 幻觉调用不经过任何上游校验，因此必须先做闭世界校验再分发，
+            # 否则未装载的写类工具可被绕过装载检查直接执行。
             if func_name not in _avail_tools:
                 _ctr("tool_not_found")
                 if func_name in _UNLOADED_WRITE_RISK:
@@ -304,7 +296,7 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                 dom = _tool_meta_of(func_name).get("domain")
                 avail = "、".join(sorted(n for n in _avail_tools if n)) or "（无）"
                 if _rej_count.get(func_name, 0) >= 2:
-                    _ctr("gate_repeat")   # 3.3.d 连拒升级（Agents SDK tripwire）
+                    _ctr("gate_repeat")   # 连拒升级：同名工具第二次被拒
                     head = f"⛔第二次拒绝同一个名字：停止重试「{func_name}」——重试不会变，它不在这轮工具表里。"
                 else:
                     head = f"【工具未装载·未执行】「{func_name}」不在本轮工具表里，什么都没有执行。"
@@ -319,8 +311,8 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                 log_msg(f"[校验门] {func_name} 未装载被拒（第{_rej_count.get(func_name, 0)}次）")
                 messages.append({"role": "tool", "tool_call_id": tc.get("id"), "content": result})
                 continue
-            # 3.3.c 必填参数校验（LangGraph ToolNode / AutoGen ⑤层语义）：缺 required → 结构化错误，
-            # 替代原来的"静默空串执行、让工具函数自己猜"
+            # 必填参数校验：缺少 required 参数时返回结构化错误，
+            # 不再静默以空值执行、让工具函数自行猜测
             _missing = [k for k in _tool_meta_of(func_name)["required"]
                         if args.get(k) is None
                         or (isinstance(args.get(k), str) and not args.get(k).strip())]
@@ -332,12 +324,12 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                 messages.append({"role": "tool", "tool_call_id": tc.get("id"), "content": result})
                 continue
             _round_call_names.append(func_name)
-            # 3.3.i 引用侧：描述/序数（ref）→ 注册表机械解析成真锚；解析落空不执行
+            # 引用侧：描述/序数（ref）经注册表解析成真实锚；解析落空则不执行
             _ref_err = _anchor_apply_ref(func_name, args)
             if _ref_err is not None:
                 messages.append({"role": "tool", "tool_call_id": tc.get("id"), "content": _ref_err})
                 continue
-            _bili_note_session(messages)   # bili 工具要用：认出当前会话（群号/私聊QQ），其他工具无感
+            _bili_note_session(messages)   # bili 工具使用：识别当前会话（群号/私聊 QQ），其他工具不受影响
             if func_name == "ops":
                 result = _ops_handle(args, _local_mode)
                 log_msg(f"[ops] domain={args.get('domain', '')!r} mounted={sorted(_ops_state['mounted'])}")
@@ -371,12 +363,12 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                                              entry_type=args.get("type", ""),
                                              pinned=bool(args.get("pinned", False)))
                     except ValueError as e:
-                        # 点4：external 无 citation 等校验失败，作为工具结果回传给模型要求修正
+                        # external 缺 citation 等校验失败，作为工具结果回传给模型要求修正
                         result = f"⚠️写入被拒绝：{e}。请按提示修正 source/citation 后重新调用 write_note。"
                         log_msg(f"[笔记写入-校验异常] {e}")
                     if result.startswith("已追加"):
                         wrote_note = True
-                        # 3.3.i 写入侧：锚（起始行）进注册表，回执只留描述不带行号
+                        # 写入侧：锚（起始行）注册进注册表，回执只留描述不带行号
                         _m_start = re.search(r"起始行=(\d+)", result)
                         _sum = (args.get("summary") or args.get("content") or "").strip()[:40]
                         _anchor_register("write_note", "note_line", _sum,
@@ -405,7 +397,7 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                     _gp = int(args.get("page", 0) or 0)
                 except Exception:
                     _gp = 0
-                #  入口钳制：负数/巨型页码夹回正常区间，防循环扫描失控
+                # 入口钳制：负数/超大页码夹回正常区间，防止循环扫描失控
                 _gn = _clamp_int(_gn, 0, 200, 0)
                 _gs = _clamp_int(_gs, 0, 5000, 0)
                 _gp = _clamp_int(_gp, 0, 9999, 0)
@@ -424,22 +416,20 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                     _mins = 0
                 result = source_ledger.stats_text(_mins)
                 log_msg(f"[来源账本] 统计 minutes={_mins} 返回 {len(result)} 字")
-            elif func_name == "play_ep":
+            elif func_name == "play_game":
                 try:
-                    import ep_player
-                    if ep_player.PLAYING:
+                    ok, why = text_game.game_script_ready()
+                    if not ok:
+                        result = why
+                    elif text_game.PLAYING:
                         result = "已经在玩了，这次不用再开。"
                     else:
                         loop = asyncio.get_running_loop()
-                        loop.create_task(ep_player.play_session(
-                            send_func=None,
-                            deepseek_key=DEEPSEEK_KEY, deepseek_url=DEEPSEEK_URL, model=MODEL,
-                            ollama_base=OLLAMA_BASE, vl_model=VL_MODEL, log_fn=log_msg,
-                            resume=bool(args.get("resume"))))
+                        loop.create_task(text_game.play_session(resume=bool(args.get("resume"))))
                         result = "游戏已启动，我开始玩了。过程记在 game_memory.txt 里，玩完可以自己回看。"
                 except Exception as e:
                     result = f"没能启动游戏：{e}"
-                log_msg(f"[玩EP-工具] {result[:50]}")
+                log_msg(f"[文字游戏-工具] {result[:50]}")
             elif func_name == "write_importante":
                 result = append_importante(args.get("content", ""),
                                            summary=args.get("summary", ""),
@@ -448,7 +438,7 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                                            pinned=bool(args.get("pinned", False)))
                 if result.startswith("已追加"):
                     wrote_note = True
-                    # 3.3.i 写入侧：同 write_note——锚进注册表，回执剥行号
+                    # 写入侧：同 write_note——锚注册进注册表，回执去掉行号
                     _mi = re.search(r"起始行=(\d+)", result)
                     _sumi = (args.get("summary") or args.get("content") or "").strip()[:40]
                     _anchor_register("write_importante", "imp_line", _sumi,
@@ -460,7 +450,7 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                 result = read_importante(args.get("query", "") or "") or "（重要事件记录目前为空）"
                 log_msg(f"[重要事件] read_importante query={args.get('query', '')!r} 返回 {len(result)} 字")
             elif func_name == "read_changelog":
-                # ：mode 非法自动回落粗览；输出钳 12000 字
+                # mode 非法时回落到粗览；输出限制 12000 字
                 result = read_changelog(args.get("mode") or "粗览")
             elif func_name == "read_notes":
                 result = read_notes(args.get("query", "") or "")
@@ -477,14 +467,14 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                 log_msg(f"[原文回查] recall_sessions query={args.get('query', '')!r} 返回 {len(result)} 字")
             elif func_name == "read_note_entries":
                 try:
-                    #  入口钳制：行号列表 → 正整数、去重、最多20条（LLM 传参不可信）
+                    # 入口钳制：行号列表转正整数、去重、最多 20 条（LLM 传参不可信）
                     entries = _notes_index.read_entries(_clamp_line_numbers(args.get("lines", [])), part="note")
                     if not entries:
                         result = "（未找到对应行号的条目，可用 ref 传描述/序数——「我刚写的那条」「第2条」）"
                     else:
                         parts = []
                         for e in entries:
-                            # 3.3.i 读侧：条目注册进锚注册表（"搜索结果里的第二条"由此可解析），头部不露行号
+                            # 读侧：条目注册进锚注册表（"搜索结果里的第二条"由此可解析），头部不露行号
                             _anchor_register("read_note_entries", "note_line", e['summary'],
                                              {"part": "note", "summary": e['summary'], "start_line": e['line']})
                             parts.append(f"【条目 {e['ts']} {e['type']}】{e['summary']}\n{e['content']}")
@@ -494,14 +484,14 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                     result = f"读取笔记全文失败：{e}"
             elif func_name == "read_importante_entries":
                 try:
-                    #  入口钳制：同 read_note_entries
+                    # 入口钳制：同 read_note_entries
                     entries = _importante_index.read_entries(_clamp_line_numbers(args.get("lines", [])), part="importante")
                     if not entries:
                         result = "（未找到对应行号的条目，可用 ref 传描述/序数——「我刚写的那条」「第2条」）"
                     else:
                         parts = []
                         for e in entries:
-                            # 3.3.i 读侧：同 read_note_entries
+                            # 读侧：同 read_note_entries
                             _anchor_register("read_importante_entries", "imp_line", e['summary'],
                                              {"part": "importante", "summary": e['summary'], "start_line": e['line']})
                             parts.append(f"【条目 {e['ts']} {e['type']}】{e['summary']}\n{e['content']}")
@@ -510,13 +500,13 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                 except Exception as e:
                     result = f"读取重要事件全文失败：{e}"
             elif func_name == "recall_sunk":
-                # 2.i 沉底自翻（条件 E：时间+关键词两种都要）
+                # 冷层检索：时间与关键词两种模式都支持
                 result = recall_sunk(args.get("query", "") or "",
                                      args.get("mode") or "关键词",
                                      _clamp_int(args.get("limit"), 1, 15, 8))
                 log_msg(f"[沉底自翻] recall_sunk query={args.get('query', '')!r} mode={args.get('mode')!r} 返回 {len(result)} 字")
             elif func_name == "read_ledger_span":
-                # 时间锚（2026-11-19）：按时间窗翻 L0 原文——角色自发翻回的结构化路径
+                # 时间锚：按时间窗检索 L0 原文，是模型自行回查原文的结构化入口
                 result = ledger_anchor.read_ledger_span(
                     tiered_memory.l0_path, args.get("from"), args.get("to"),
                     _clamp_int(args.get("limit"), 1, 120, 40))
@@ -525,7 +515,7 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                     _ctr("read_ledger_span_empty")
                 log_msg(f"[原文锚] read_ledger_span from={args.get('from')!r} to={args.get('to')!r} 返回 {len(result)} 字")
             elif func_name == "read_timeline":
-                # 时间树（2026-11-21）：某月逐天目录——先看目录再翻原文，防从上下文凑
+                # 时间树：某月逐天目录，先看目录再翻原文，避免从上下文拼凑
                 result = ledger_anchor.timeline_month_detail(
                     tiered_memory.l0_path, QA_ROLLING_FILE, args.get("month"))
                 _ctr("timeline_calls")
@@ -533,8 +523,8 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                     _ctr("timeline_empty")
                 log_msg(f"[时间树] read_timeline month={args.get('month')!r} 返回 {len(result)} 字")
             elif func_name == "read_threads":
-                # 话题目录（批次 T 后半 + T3 翻页，2026-11-25）：某话题逐条目录——先看地图再按条翻原文
-                # N2 启用批（2026-12-12）：layer=L3 翻核心认知全部事实（含未常驻展示的——）
+                # 话题目录：某话题逐条目录，先看目录再按条翻原文
+                # layer=L3 时改为翻读核心认知的全部事实（含未常驻展示的部分）
                 if str(args.get("layer") or "").strip().upper() == "L3":
                     result = read_l3_facts_text(
                         tiered_memory.l3_core.get("facts", []),
@@ -554,14 +544,14 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                         _ctr("threads_empty")
                     log_msg(f"[话题目录] read_threads topic={args.get('topic')!r} before={args.get('before')!r} 返回 {len(result)} 字")
             elif func_name == "correct_topic":
-                # T4（2026-11-25）：角色纠正机器标注的 topic（八词内或空=撤销归档）
+                # 模型纠正机器标注的 topic（八词内；空值表示撤销归档）
                 result = tiered_memory.correct_topic(args.get("entry_id"), args.get("topic"))
             elif func_name == "verdict_feel":
-                # T4（2026-11-25）：角色验收 feel_ai 草稿（认=转正成角色的字 / 不认=永不转正）
+                # 模型确认 feel_ai 草稿（通过即转为正式内容，否则保持草稿）
                 result = tiered_memory.verdict_feel(args.get("entry_id"), args.get("verdict"))
             elif func_name == "annotate_note":
-                # 2.j 笔记批注（角色改口的事实，批注追加在对应条目后面）
-                # 3.3.i：line_no 传的是描述而非数字时，也走注册表解析（不给编号留字面通道）
+                # 笔记批注：批注追加在对应条目之后
+                # line_no 传入描述而非数字时同样走注册表解析（不保留编号的字面通道）
                 _ln = args.get("line_no")
                 if isinstance(_ln, str) and not _ln.strip().isdigit():
                     _res_ln = _anchor_resolve("note_line", _ln)
@@ -576,7 +566,7 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                                        args.get("why", "") or "")
                 log_msg(f"[{{NOTEBOOK_NAME}}批注] annotate_note line={args.get('line_no')} 返回 {len(result)} 字")
             elif func_name == "revoke_source":
-                # 2.f 来源撤销（触发词「那批不算」）；角色的边界①：LLM 调用=记提议不执行，执行只走 !销账
+                # 来源撤销（触发词「那批不算」）：模型调用只记录提议不执行，实际执行只走 !销账
                 result = revoke_source(args.get("batch", "") or "",
                                        args.get("by") or "用户",
                                        args.get("note", "") or "",
@@ -591,7 +581,7 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
             elif func_name == "read_notes_full":
                 try:
                     _mc = args.get("max_chars")
-                    #  入口钳制：整本通读的字数上限夹回 [200, TXT_FULL_READ_MAX_CHARS]
+                    # 入口钳制：整本通读的字数上限夹回 [200, TXT_FULL_READ_MAX_CHARS]
                     result = read_notes_full(_clamp_int(_mc, 200, TXT_FULL_READ_MAX_CHARS, TXT_FULL_READ_MAX_CHARS))
                     log_msg(f"[笔记全文] read_notes_full 返回 {len(result)} 字")
                 except Exception as e:
@@ -599,7 +589,7 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
             elif func_name == "read_importante_full":
                 try:
                     _mc = args.get("max_chars")
-                    #  入口钳制：同上
+                    # 入口钳制：同上
                     result = read_importante_full(_clamp_int(_mc, 200, TXT_FULL_READ_MAX_CHARS, TXT_FULL_READ_MAX_CHARS))
                     log_msg(f"[重要事件全文] read_importante_full 返回 {len(result)} 字")
                 except Exception as e:
@@ -648,9 +638,9 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                     result = f"索引写入失败：{e}"
                 log_msg(f"[重要事件索引] write_importante_index -> {result[:60]}")
             elif func_name == "rebuild_note_index":
-                # 2026-11-14 修：工具分发在线程池里跑（asyncio.to_thread），线程内没有事件循环，
-                # get_running_loop 必然 RuntimeError（角色调时收到"事件循环未建立"）。
-                # 改为投递回主循环 fire-and-forget，不阻塞工具线程。
+                # 工具分发在线程池中执行（asyncio.to_thread），线程内没有事件循环，
+                # 调用 get_running_loop 必然抛 RuntimeError；因此投递回主循环执行且不等待结果，
+                # 不阻塞工具线程。
                 try:
                     asyncio.run_coroutine_threadsafe(
                         _auto_rebuild_index(_notes_index, "agent_notes"), get_loop())
@@ -696,8 +686,8 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                 elif not _SP_ART_LOCK.acquire(blocking=False):
                     result = "上一幅还在画，这次先不画了，等它画完再说。"
                 else:
-                    # F1 修复（2026-11-13）：配额只在真正成功时消耗——
-                    # 以前失败也 +1，导致"门关着"白白烧掉名额，把角色逼进"要画→被拒→编造"的死角
+                    # 配额只在真正成功时消耗：失败也计数会白耗名额，
+                    # 并可能把模型逼进"要画→被拒→编造"的循环
                     try:
                         result = space_draw_art(args.get("title", ""), args.get("code", ""),
                                                 args.get("seed", 0) or 0)
@@ -707,17 +697,17 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                         art_count += 1
                 if result.startswith("画好了"):
                     art_ok = True
-                    # 3.3.i 写入侧：画作编号进注册表，回执只留画面描述不带编号
+                    # 写入侧：画作编号注册进注册表，回执只留画面描述不带编号
                     _mA = re.match(r"画好了：(\S+?)（", result)
                     if _mA:
                         _anchor_register("draw_art", "art_id", args.get("title") or "（无题）", _mA.group(1))
                         result = _sanitize_receipt_anchors(result)
                 else:
-                    # F2 失败脚手架：拒绝 + 交代话术一起给，堵死"编造成功"这条路。
-                    # 幻觉高发点正是这里——只回一句干巴巴的拒绝，角色会为了不让用户失望而编编号。
+                    # 失败时同时返回拒绝与说明文案：只回一句拒绝时，
+                    # 模型容易为了不让用户失望而编造编号
                     result += (_DRAW_SCAFFOLD_OK if art_ok else _DRAW_SCAFFOLD_NONE)
-                    # D1：门关着时的"下一步"也要按可用性给——space_door 在 game 包，
-                    # 没装载时"先调用 space_door"同样是条死路
+                    # 门关着时的"下一步"也按可用性改写：space_door 在 game 包中，
+                    # 未装载时提示"先调用 space_door"同样无法执行
                     if "门关着" in result:
                         if "space_door" in _avail_tools:
                             result += "\n【系统】下一步：先 space_door 开门，门开了再 draw_art。"
@@ -735,27 +725,27 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                 result = analyze_video(args.get("url", ""), need_visual=bool(args.get("need_visual")))
                 log_msg(f"[视频解析] url={args.get('url','')[:80]} need_visual={args.get('need_visual')} len={len(result)}")
             elif func_name in _BILI_TOOL_NAMES:
-                # B站工具：同步阻塞执行（同 analyze_video 待遇，本就在子线程）；结果里的
-                # image_paths 已在 _bili_tool_execute 里经注入的 send_image 发到当前会话
+                # B站工具：同步阻塞执行（与 analyze_video 相同，本就在子线程中运行）；
+                # 结果里的 image_paths 已在 _bili_tool_execute 中经注入的 send_image 发到当前会话
                 result = _bili_tool_execute(func_name, args)
                 log_msg(f"[bili] {func_name} -> len={len(result)} head={result[:60]!r}")
             else:
                 result = f"未知工具：{func_name}"
             if func_name in _CLAIM_READ_TOOLS:
-                read_used = True   # F3 账本：读取类工具本轮真的执行过
+                read_used = True   # 本轮确实执行过读取类工具
             messages.append({
                 "role": "tool",
                 "tool_call_id": tc.get("id"),
                 "content": result,
             })
-    # 3.3.h③：本轮实际执行过的工具名写进状态头账本（下一轮注入，事实校正"我刚才用过"惯性）
+    # 本轮实际执行过的工具名写入状态头记录（下一轮注入，用于校正"我刚才用过"的误记）
     _LAST_FC_CALLS[:] = _round_call_names
     # 循环结束仍未得到纯文本，再取一次
     try:
         payload = {"model": MODEL_THINK, "messages": messages, "temperature": temperature}
         _txt = llm_post(payload, 80)["choices"][0]["message"]["content"]
         if not art_ok and _art_claim_in(_txt or ""):
-            _streak = guard_trip("art")   # ：收尾轮检出也计 streak
+            _streak = guard_trip("art")   # 收尾轮检出也计 streak
             if guard_should_swallow("art"):
                 log_msg(f"[画作幻觉] 收尾轮连续{_streak}条消息触发——吞句改发机械回执")
                 _ART_GUARD_LAST["fired"] = True
@@ -764,13 +754,13 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                 guard_swallowed("art")
             else:
                 log_msg(f"[画作幻觉] 收尾轮仍含胡编编号（{_art_fake_ids(_txt or '')}），已吞掉")
-                _ctr("art_claim_gap")   # 3.3.h：漏网计数
+                _ctr("art_claim_gap")   # 漏网计数
                 _ART_GUARD_LAST["fired"] = True
                 _ART_GUARD_LAST["memory_text"] = _annotate_art_claim(_txt or "")
                 _txt = _sanitize_art_claim(_txt or "")
         _cviol = _claim_violations(_txt or "", wrote_note, read_used, art_ok, _tool_ctx)
         if _cviol:
-            _streak = guard_trip("claim")   # ：收尾轮检出也计 streak
+            _streak = guard_trip("claim")   # 收尾轮检出也计 streak
             if guard_should_swallow("claim"):
                 log_msg(f"[声明幻觉] 收尾轮连续{_streak}条消息触发——吞句改发机械回执")
                 _CLAIM_GUARD_LAST["fired"] = True
@@ -779,12 +769,12 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                 guard_swallowed("claim")
             else:
                 log_msg(f"[声明幻觉] 收尾轮仍含未兑现声明（{'；'.join(s[:30] for _, s in _cviol[:3])}），已改写为带标注版本")
-                _ctr("claim_gap")   # 3.3.h：漏网计数
+                _ctr("claim_gap")   # 漏网计数
                 _CLAIM_GUARD_LAST["fired"] = True
                 _CLAIM_GUARD_LAST["memory_text"] = _annotate_claim(_txt or "", wrote_note, read_used, art_ok, _tool_ctx)
                 _txt = _sanitize_claim(_txt or "", wrote_note, read_used, art_ok, _tool_ctx)
-        guard_round_end()   # ：本轮零检出的守卫 streak 清零
+        guard_round_end()   # 本轮零检出的守卫 streak 清零
         return _txt
     except Exception as e:
-        guard_round_end()   # ：异常出口同样清零
+        guard_round_end()   # 异常出口同样清零
         return f"【AI异常】{e}"

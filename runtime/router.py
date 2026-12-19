@@ -2,18 +2,10 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""runtime.router —— 消息路由心脏 handle_message（ 拆分自 coc_pc_napcat.py，2026-11-22）。
+"""runtime.router —— 消息路由入口 handle_message：处理通知、私聊与群聊事件分发。
 
-函数体逐字节搬移，唯一批准改写（跨模块 global 语义失效，写入改经 state setter
-回写 coc 真身，注册见 coc main）：
-- global 声明 4 行删除（L2530-2532 合并注释 / L3778 重复声明删除）
-- 写入 coc 状态 8 处赋值改 setter 调用：
-  pending_roll = {...} → set_pending_roll({...})（3 处多行 dict + 2 处 None）
-  bot_mode = "qa"/"rp" → set_bot_mode(...)（2 处）
-  other_pc_passed_check = True → set_other_pc_passed_check(True)（1 处）
-状态接缝（coc main 启动注册，load_state 尾部同步）：
-- bind_host(): 19 个 coc 留守函数（引用稳定）+ 7 个对象身份稳定值 注入本模块命名空间
-- refresh_host(): 9 个 load_state 重绑定名同步（防快照分叉；清单登记，多传即炸）
+宿主启动时经 bind_host 注入宿主函数与状态对象，load_state 之后经 refresh_host 同步
+本模块持有的快照；本模块不直接写宿主状态，统一走 runtime/state 的 setter。
 """
 import asyncio
 import random
@@ -34,9 +26,8 @@ from runtime.vision import (extract_image_segments, recognize_image_async,
                             vision_enabled)
 
 
-# ===== 注入名静态声明（仅 pyflakes 占位；运行时由 coc main bind_host/refresh_host 覆盖）=====
-# 名单 = bind_host（19 函数 + 7 稳定值 + bot_mode/pending_roll 快照）+ refresh_host（9 重绑定名）。
-# 小修批（2026-11-23）：原 L388 引用的未定义名 image_urls 已修（改用本分支 g_images），F821 归零。
+# ---------- 注入名静态声明（仅作 pyflakes 占位；运行时由宿主 bind_host / refresh_host 覆盖） ----------
+# 名单与 bind_host（19 函数 + 7 稳定值 + bot_mode/pending_roll 快照）及 refresh_host（9 重绑定名）一致。
 if False:  # pragma: no cover —— 静态占位，运行时永不执行
     _get_img_local = None
     _mark_human_activity = None
@@ -77,11 +68,11 @@ if False:  # pragma: no cover —— 静态占位，运行时永不执行
     madness_hint_cooldown = None
 
 
-# ===== 状态接缝（coc main 启动时 bind；load_state 尾部 refresh）=====
+# ---------- 宿主状态注入（宿主启动时 bind，load_state 尾部 refresh） ----------
 
 def bind_host(**kw):
-    """coc main 注入：19 留守函数（引用稳定）+ 7 对象身份稳定值（load_state 只 mutate）
-    + bot_mode/pending_roll 快照（写侧经 state setter 时由 coc 侧顺带 refresh 同步）。"""
+    """宿主启动时注入：19 个宿主函数（引用稳定）、7 个身份稳定的对象（load_state 原地修改）
+    以及 bot_mode / pending_roll 快照（写侧经 state setter 时由宿主顺带同步）。"""
     globals().update(kw)
 
 
@@ -92,7 +83,7 @@ _REFRESH_NAMES = ('qa_memory', 'bot_state_extra', 'user_roles', 'skill_usage',
 
 
 def refresh_host(**kw):
-    """coc load_state 尾部调用：重绑定后同步本模块快照（防旧 list/dict 分叉）。"""
+    """load_state 尾部调用：重绑定后同步本模块快照，避免仍持有旧的 list/dict。"""
     unknown = set(kw) - set(_REFRESH_NAMES)
     if unknown:
         raise ValueError('refresh_host 未登记名（清单漂移，需更新 _REFRESH_NAMES）: %s'
@@ -101,13 +92,13 @@ def refresh_host(**kw):
 
 
 async def handle_message(ws, event):
-    # ：原 global pending_roll/bot_mode/skill_disabled,other_pc_passed_check 已删——跨模块失效，写入走 state setter（见各赋值点）
-    # ===== 统一安全闸门（需求1/2/3）：所有入口在此拦截，不通过则直接返回，不解析、不调模型 =====
+    # 本函数不声明 global：跨模块赋值不可靠，状态写入统一走 state setter（见各赋值点）。
+    # ---------- 统一安全校验：所有入口在此拦截，不通过则直接返回，不解析、不调用模型 ----------
     if not pass_security_gate(event):
         return
     post_type = event.get("post_type")
 
-    # 处理通知事件（好友添加等）—— 实际已被闸门过滤，保留为兜底
+    # 处理通知事件（好友添加等）：实际已被安全校验过滤，保留为回退路径
     if post_type == "notice":
         notice_type = event.get("notice_type")
         log_msg(f"[通知事件] type={notice_type} raw={event}")
@@ -137,7 +128,7 @@ async def handle_message(ws, event):
 
     msg_type = event.get("message_type")
 
-    # ===== 私聊消息处理 =====
+    # ---------- 私聊消息处理 ----------
     if msg_type == "private":
         user_id = event["user_id"]
         raw_msg = event["raw_message"]
@@ -149,7 +140,7 @@ async def handle_message(ws, event):
         log_msg(f"[私聊原文] user={user_id} raw={raw_msg[:300]} segs={seg_types}")
         print(f"[私聊] user={user_id} nick={sender_nick} text={clean_text[:80]}", flush=True)
 
-        # 聊天记录（合并转发）解析：读取内容后交给AI
+        # 聊天记录（合并转发）解析：读取内容后交给模型
         p_forward_ids = extract_forward_ids(event)
         if p_forward_ids:
             log_msg(f"[私聊聊天记录] 检测到 {len(p_forward_ids)} 条 {[f['id'] for f in p_forward_ids]}")
@@ -187,7 +178,7 @@ async def handle_message(ws, event):
         if not clean_text:
             await send_private_msg(ws, user_id, "……说话。别发空消息。")
             return
-        # 窗：只收部署者的内容；门关着时这里什么都不做
+        # 记录窗口：只收部署者的内容；开关关闭时这里不做任何事
         space_record_window(clean_text, user_id, sender_nick)
 
         # 私聊 TTS 指令
@@ -224,7 +215,7 @@ async def handle_message(ws, event):
             await send_private_msg(ws, user_id, f"音调已设为：{val}（如 +5Hz 升高、-10Hz 降低）", raw=True)
             return
         if clean_text.startswith("!销账"):
-            # 2.f 销账的部署者按下通道·私聊版（角色的边界①：真执行只走部署者命令）
+            # 销账的部署者确认通道（私聊版）：实际执行只走部署者命令
             _t = clean_text.replace("！", "!")
             parts_ = _t[3:].strip().split(None, 1)
             if not parts_:
@@ -290,13 +281,13 @@ async def handle_message(ws, event):
     if at_self:
         seg_types = [s.get("type") for s in msg] if isinstance(msg, list) else "str"
         log_msg(f"[群聊原文] group={group_id} user={user_id} raw={raw_msg[:300]} segs={seg_types}")
-        # 窗：群聊里也只记部署者说的话；门关着时这里什么都不做
+        # 记录窗口：群聊里也只记部署者说的话；开关关闭时这里不做任何事
         _g_sender = event.get("sender", {})
         space_record_window(clean_text, user_id,
                             _g_sender.get("card") or _g_sender.get("nickname") or "",
                             group_id=group_id)
 
-    # ========= 聊天记录（合并转发）解析：读取内容后交给AI =========
+    # ---------- 聊天记录（合并转发）解析：读取内容后交给模型 ----------
     forward_ids = extract_forward_ids(event)
     if forward_ids and at_self:
         log_msg(f"[群聊聊天记录] 检测到 {len(forward_ids)} 条 {[f['id'] for f in forward_ids]}")
@@ -324,9 +315,7 @@ async def handle_message(ws, event):
         else:
             await call_qa(ws, group_id, question, fwd_nick, user_id)
         return
-    # ==============================
-
-    # ========= 图片识别处理 =========
+    # ---------- 图片识别处理 ----------
     g_images = extract_image_segments(event)
     if g_images and at_self:
         # @机器人 + 图片 = 识别图片
@@ -379,30 +368,26 @@ async def handle_message(ws, event):
                     threshold = skill_value if difficulty == "普通" else (skill_value // 2 if difficulty == "困难" else skill_value // 5)
                     await send_group_msg(ws, group_id, f"📝 {pc['name']} 申请进行 {skill_name}检定（{difficulty}）\n技能值：{skill_value}｜成功阈值：{threshold}\n\nKP请回复：\n  !yes 同意投掷\n  !no 拒绝投掷", raw=True)
         else:
-            # 问答模式：把图片描述交给AI，按{{AGENT_NAME}}人格作答
+            # 问答模式：把图片描述传给模型，按 {{AGENT_NAME}} 人格作答
             img_question = (clean_text + "\n\n[图片内容]\n" + img_result) if clean_text else ("[图片内容]\n" + img_result)
             img_sender = event.get("sender", {})
             img_nick = img_sender.get("card") or img_sender.get("nickname") or str(user_id)
             log_msg(f"[群聊图片] group={group_id} user={user_id} 张数={len(g_images)}")
             await call_qa(ws, group_id, img_question, img_nick, user_id)
         return
-    # ==============================
-
-    # ========= KP 管理指令（同时检查 raw_msg 和 clean_text）=========
+    # ---------- KP 管理指令（同时检查 raw_msg 与 clean_text） ----------
     # 全角感叹号转半角，统一指令格式
     cmd_text = (clean_text if clean_text else raw_msg).replace("！", "!")
 
-    # ========= 模式切换指令 =========
+    # ---------- 模式切换指令 ----------
     if cmd_text in ("!mode", "!模式", "!切换"):
         if bot_mode == "rp":
             set_bot_mode("qa")
             await send_group_msg(ws, group_id, "游戏结束。封印解除。\n\n{{AGENT_NAME}}本体意识已恢复。有什么想问的？", raw=True)
         else:
             set_bot_mode("rp")
-            await send_group_msg(ws, group_id, "游戏开始信号接收。封印本体自我，进入爱丽丝扮演模式。", raw=True)
+            await send_group_msg(ws, group_id, "游戏开始信号接收。进入角色扮演模式。", raw=True)
         return
-    # ==============================
-
     # TTS 语音开关
     if cmd_text in ("!tts", "!语音"):
         tts_enabled[0] = not tts_enabled[0]
@@ -437,10 +422,8 @@ async def handle_message(ws, event):
         TTS_CFG["pitch"] = val
         await send_group_msg(ws, group_id, f"音调已设为：{val}（如 +5Hz 升高、-10Hz 降低）", raw=True)
         return
-    # ==============================
-
     # 问答模式：不需要@机器人也回复（如果@了更优先）
-    # 【注意】"!"开头的指令优先走指令分支：否则 qa 模式下 @机器人 发 !记忆/!clear/!状态 会被当成问题丢给 AI
+    # 以 "!" 开头的指令优先走指令分支：否则 qa 模式下 @机器人 发 !记忆 / !clear / !状态 会被当成问题交给模型
     if bot_mode == "qa" and not cmd_text.startswith("!"):
         sender_info = event.get("sender", {})
         sender_nick = sender_info.get("card") or sender_info.get("nickname") or str(user_id)
@@ -460,8 +443,6 @@ async def handle_message(ws, event):
         if clean_text.startswith(("问", "？", "?", "请问", "AI", "ai")):
             await call_qa(ws, group_id, clean_text, sender_nick, user_id)
             return
-    # ==============================
-
     if cmd_text.startswith("!san "):
         try:
             val = int(cmd_text.split()[1])
@@ -481,16 +462,16 @@ async def handle_message(ws, event):
             await send_group_msg(ws, group_id, "❌格式：!hp -3 / !hp +2", raw=True)
         return
     if cmd_text.startswith("!clear"):
-        # 【注意】只清对话记忆，绝不触碰 agent_notes.md（AI私人笔记：第一部分+第二部分+批注，独立存在，永不参与清理）
+        # 只清对话记忆，不触碰 agent_notes.md（模型私人笔记：正文与批注独立存在，不参与清理）
         pc["memory"].clear()
         qa_memory.clear()
         clear_qa_summary()
-        await tiered_memory.record_clear_tombstone()  # 墓碑：L0事件+L2记录（L0/L2存量不动）
+        await tiered_memory.record_clear_tombstone()  # 写入清空标记（L0 事件 + L2 记录；L0/L2 存量数据不动）
         save_state()
         await send_group_msg(ws, group_id, "✅所有记忆已清空（PC剧情 + QA对话 + 长期摘要）", raw=True)
         return
     if cmd_text.startswith("!销账"):
-        # 2.f 销账的部署者按下通道（角色的边界①：真执行只在这里，LLM 调用只算提议）
+        # 销账的部署者确认通道：实际执行只在这里，模型调用只算提议
         # 用法：!销账 <批次号|last> [备注]
         parts_ = cmd_text[3:].strip().split(None, 1)
         if not parts_:
@@ -501,11 +482,11 @@ async def handle_message(ws, event):
         await send_group_msg(ws, group_id, _r, raw=True)
         return
     if cmd_text.startswith("!清空"):
-        # 【注意】只清对话记忆，绝不触碰 agent_notes.md（AI私人笔记：第一部分+第二部分+批注，独立存在，永不参与清理）
+        # 只清对话记忆，不触碰 agent_notes.md（模型私人笔记：正文与批注独立存在，不参与清理）
         pc["memory"].clear()
         qa_memory.clear()
         clear_qa_summary()
-        await tiered_memory.record_clear_tombstone()  # 墓碑：L0事件+L2记录（L0/L2存量不动）
+        await tiered_memory.record_clear_tombstone()  # 写入清空标记（L0 事件 + L2 记录；L0/L2 存量数据不动）
         save_state()
         await send_group_msg(ws, group_id, "✅所有记忆已清空（PC剧情 + QA对话 + 长期摘要）", raw=True)
         return
@@ -526,7 +507,7 @@ async def handle_message(ws, event):
         await send_group_msg(ws, group_id, f"✅ 场景已切换（场景#{scene_counter}），技能使用冷却已重置\n被禁用的技能已恢复，可重新使用。", raw=True)
         return
 
-    # ========= 用户角色声明（KP/PC识别）=========
+    # ---------- 用户角色声明（KP / PC 识别） ----------
     # !我是KP — 声明自己是KP（主持人）
     # !我是PC — 声明自己是PC（玩家）
     # !身份 / !角色 — 查看当前用户角色
@@ -539,7 +520,7 @@ async def handle_message(ws, event):
     if cmd_text in ("!我是PC", "!我是pc", "!我是Pc", "!PC", "!pc"):
         user_roles[str(user_id)] = {"role": "pc", "nickname": sender_nick}
         save_state()
-        await send_group_msg(ws, group_id, f"✅ 已登记【{sender_nick}】为 PC（玩家）\n机器人会将你的消息视为玩家行动，爱丽丝会与你互动。", raw=True)
+        await send_group_msg(ws, group_id, f"✅ 已登记【{sender_nick}】为 PC（玩家）\n机器人会将你的消息视为玩家行动，角色会与你互动。", raw=True)
         return
     if cmd_text in ("!身份", "!角色", "!我的身份", "!我的角色"):
         role_info = user_roles.get(str(user_id))
@@ -560,7 +541,7 @@ async def handle_message(ws, event):
             await send_group_msg(ws, group_id, "\n".join(lines))
         return
 
-    # ========= 其他PC管理 =========
+    # ---------- 其他 PC 管理 ----------
     # !nn 姓名 — 登记其他PC姓名
     # !st 姓名 技能名数值 技能名数值 ... — 录入其他PC技能
     # !pc列表 — 查看所有PC
@@ -677,9 +658,7 @@ async def handle_message(ws, event):
             lines.append(f"  {sname}: {sval}")
         await send_group_msg(ws, group_id, "\n".join(lines))
         return
-    # ==============================
-
-    # ========= GitHub 记忆上传 =========
+    # ---------- GitHub 记忆上传 ----------
     # !上传 / !备份 — 将记忆和PC状态上传到GitHub私人仓库
     if cmd_text in ("!上传", "!备份", "!upload", "!backup"):
         await send_group_msg(ws, group_id, "📤 正在上传记忆到GitHub私人仓库...")
@@ -689,10 +668,7 @@ async def handle_message(ws, event):
         else:
             await send_group_msg(ws, group_id, f"❌ 上传失败\n{msg}\n\n请检查GITHUB_TOKEN配置（GitHub已废弃密码认证，需使用Personal Access Token）", raw=True)
         return
-    # ==============================
-
-
-    # ========= 骰子检定指令 =========
+    # ---------- 骰子检定指令 ----------
     # !r 技能名 / !r 困难 技能名 — 申请投掷（其他PC用，按录入数值算）
     # !yes / !同意 — KP同意申请
     # !no / !拒绝 — KP拒绝申请
@@ -744,7 +720,7 @@ async def handle_message(ws, event):
                 await send_group_msg(ws, group_id, f"❌{pc_name}找不到技能：{skill_name}\n请用 !st {pc_name} 技能名数值 录入", raw=True)
                 return
         else:
-            # 没有录入其他PC数据，用爱丽丝的技能值
+            # 未录入其他 PC 数据，改用内置 PC 的技能值
             pc_name = pc["name"]
             skill_value = None
             if skill_name == "幸运":
@@ -806,9 +782,7 @@ async def handle_message(ws, event):
         await send_group_msg(ws, group_id, f"🚫KP拒绝了 {pc['name']} 的 {pending_roll['skill']}检定申请")
         set_pending_roll(None)
         return
-    # ==============================
-
-    # ========= 骰子机器人功能 =========
+    # ---------- 骰子机器人功能 ----------
     # !d  / !dice            — 投一个D100
     # !d2 / !d2 6            — 投N个D2
     # !d4 / !d4 3            — 投N个D4
@@ -985,7 +959,7 @@ async def handle_message(ws, event):
                             skill_name = k
                             break
             else:
-                # 用爱丽丝的技能值
+                # 使用内置 PC 的技能值
                 skill_value = None
                 if skill_name == "幸运":
                     skill_value = pc["attributes"]["LUK"]
@@ -1076,7 +1050,6 @@ async def handle_message(ws, event):
 
     if dice_match:
         return
-    # ==============================
     admin_keywords = {
         "!状态": (
             f"📋 {pc['name']} 状态报告\n"
@@ -1136,7 +1109,7 @@ async def handle_message(ws, event):
             "━━━━━━━━━━━━━━\n"
             "【模式切换】\n"
             "  !mode / !模式 — 游戏开始(封印本体)/游戏结束(恢复{{AGENT_NAME}})\n"
-            "  当前：{'🔴游戏中·爱丽丝扮演态' if bot_mode=='rp' else '🔵局外·{{AGENT_NAME}}本体态'}\n"
+            "  当前：{'🔴游戏中·角色扮演态' if bot_mode=='rp' else '🔵局外·{{AGENT_NAME}}本体态'}\n"
             "【KP管理指令】\n"
             "  !san -10    — SAN值增减\n"
             "  !hp -2      — HP值增减\n"
@@ -1193,7 +1166,7 @@ async def handle_message(ws, event):
             "【跑团指令】\n"
             "  @机器人+场景描述 — 触发PC演绎\n"
             "  KP消息：PC会对场景做出反应和行动\n"
-            "  PC消息：爱丽丝会与该玩家互动\n"
+            "  PC消息：角色会与该玩家互动\n"
             "  PC会自动判断是否需要检定并申请\n"
             "【{{AGENT_NAME}}本体态（局外）】\n"
             "  !mode 结束游戏 → 恢复{{AGENT_NAME}}本体意识\n"
@@ -1230,7 +1203,6 @@ async def handle_message(ws, event):
     if cmd_text in admin_keywords:
         await send_group_msg(ws, group_id, admin_keywords[cmd_text], raw=True)
         return
-    # ==============================
     if not at_self:
         return
     if not clean_text:
@@ -1253,7 +1225,7 @@ async def handle_message(ws, event):
         if any(kw in clean_text for kw in scene_keywords) and len(clean_text) > 15:
             reset_scene_skills()
 
-    # ========= KP直接投掷指令 =========
+    # ---------- KP 直接投掷指令 ----------
     # 当KP说"过侦查"/"过下侦查"/"过一个侦查"/"roll侦查"等，PC机器人自己投掷
     if sender_role == "kp":
         kp_roll = parse_kp_direct_roll(clean_text)
@@ -1282,7 +1254,7 @@ async def handle_message(ws, event):
                     skill_disabled.add(std_name)
                 # 记录检定结果（更新连续失败计数）
                 register_check_result("成功" in result)
-                # 让AI根据检定结果演绎反应（call_deepseek会自动存记忆）
+                # 让模型根据检定结果演绎反应（call_deepseek 会自动存记忆）
                 scene_for_ai = f"KP要求{pc['name']}进行{std_name}检定（{difficulty}），投掷结果：D100={roll_value}，{result}。请根据结果演绎你的反应。"
                 result_ai = await call_deepseek_async(scene_for_ai, "kp", sender_name)
                 reply_text = result_ai["text"]
@@ -1298,9 +1270,7 @@ async def handle_message(ws, event):
                     f"❓ 未在{pc['name']}的技能表中找到「{skill_name}」\n"
                     f"请检查技能名，或使用 !技能 查看技能表")
                 return
-    # ==============================
-
-    # ========= 其他PC自动投掷 =========
+    # ---------- 其他 PC 自动投掷 ----------
     # 当其他PC说"过一下侦查"/"过聆听"等，自动为他们投掷
     if sender_role == "pc" and str(user_id) in bot_state_extra.get("other_pcs", {}):
         pc_info = bot_state_extra["other_pcs"][str(user_id)]
@@ -1344,7 +1314,7 @@ async def handle_message(ws, event):
                 if "成功" in result:
                     set_other_pc_passed_check(True)
                 save_state()
-                # AI根据结果反应
+                # 模型根据结果反应
                 scene_for_ai = f"PC {pc_name} 进行了{std_name}检定（{difficulty}），投掷结果：D100={roll_value}，{result}。{pc_name}是另一名PC。"
                 result_ai = await call_deepseek_async(scene_for_ai, "pc", pc_name)
                 if result_ai["text"]:
@@ -1355,14 +1325,12 @@ async def handle_message(ws, event):
                     f"❓ 未在{pc_name}的技能表中找到「{skill_name}」\n"
                     f"请检查技能名，或确保已用 !st 录入该技能")
                 return
-    # ==============================
-
     result = await call_deepseek_async(clean_text, sender_role, sender_name)
     reply_text = result["text"]
     roll_request = result["roll_request"]
     # 先发送PC的回复
     await send_group_msg(ws, group_id, reply_text)
-    # 如果AI提出了检定申请，自动创建申请
+    # 如果模型提出了检定申请，自动创建申请
     if roll_request:
         skill_name = roll_request["skill"]
         difficulty = roll_request["difficulty"]

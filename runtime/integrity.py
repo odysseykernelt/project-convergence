@@ -2,7 +2,7 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""runtime.integrity —— 记忆文件完整性哈希链+  恢复指令（ 拆分自 coc_pc_napcat.py，2026-11-21）。逻辑零改动，仅物理搬移。"""
+"""记忆文件完整性校验（sha256 哈希链）与启动恢复提示。"""
 
 import hashlib
 import json
@@ -13,22 +13,21 @@ from runtime.logging_sec import log_msg
 from runtime.webfetch import now_bj_str
 from runtime.common import _ctr
 
-#  偏差修正（见拆分报告）：_recovery_notice_prepare 函数体逐字保留，其中要读 SESSIONS_JSONL
-# （原文留档账本）取最后一条留档。该常量定义在 runtime.diary（ 常量区），而 diary 已 import
-# 本模块的 _integrity_seal_record——本模块反向 import diary 会成环，故按同表达式在此本地定义
-# 一份（值恒等；diary 侧定义逐字不动、作为唯一定义点，本处仅为打破依赖环的只读副本）。
+# _recovery_notice_prepare 需要读 SESSIONS_JSONL 取最后一条留档。该常量定义在 runtime.diary，
+# 而 diary 已 import 本模块的 _integrity_seal_record，反向 import 会成环，故在此按同一表达式
+# 本地定义一份只读副本；diary 侧定义仍是唯一定义点，两处取值恒等。
 SESSIONS_JSONL = os.path.join(AGENT_MEMORY_DIR, "sessions.jsonl")
 
-# =====================【 账本防手改——哈希链（轻量版）】=====================
-# 方案 ：L2/sessions 每次落盘算整文件 SHA-256 链（上轮链头 + 本轮内容），链头进日志；
-# 文件在封链后被手改 → 下一轮启动校验即告警。纯机械零 LLM。
-# 诚实边界（轻量版定位）：integrity.json 是旁证不是保险柜——手改者连它一起伪造则发现不了；
-# 防的是"无意识误改/工具误写/运行间隙手改"，防篡改完整版（逐行哈希链）等 convergence  迁移落。
-# 对账失败降级为告警不拒启动（与 JSONL 尾行防护同哲学）；确认后按当前内容续链、rebuild 计数留痕。
+# ---------- 文件完整性哈希链 ----------
+# L2/sessions 每次落盘计算整文件 SHA-256 链（上一链头 + 本次内容），链头写入日志；
+# 文件在写入链记录后被改动时，下一次启动校验即告警。纯计算，不调用模型。
+# 局限：integrity.json 只是旁证；改动者连它一起伪造则无法发现。覆盖的是误改、工具误写
+# 与运行间隙的手改。逐行哈希链的完整方案留待后续迁移。
+# 校验失败只告警、不拒绝启动（与 JSONL 尾行防护一致）；确认后按当前内容续链并计入 rebuild 计数。
 INTEGRITY_FILE = os.path.join(AGENT_MEMORY_DIR, "integrity.json")
-# A3（2026-11-20）：watch 扩容——L3（人格核心）/activity_trace 入链（此前只罩 L2+sessions，
-# 最不该裸奔的 L3 被改/被截断无任何检测）。封链点在 _save_l3/_save_activity_trace。
-# agent_notes.md 暂不入链：写路径多（annotate/write_note 等），全接封链改动面大，等  迁移统一做。
+# 监视名单含 L3（人格核心）与 activity_trace：这两者被改动或被截断同样需要检测。
+# 链记录写入位置在 _save_l3 / _save_activity_trace。
+# agent_notes.md 暂不入链：写路径较多（annotate / write_note 等），改动面大，留待迁移统一处理。
 _INTEGRITY_WATCH = ("L2_long_term.json", "sessions.jsonl", "L3_core.json", "activity_trace.json")
 
 
@@ -45,8 +44,8 @@ def _integrity_load() -> dict:
 
 
 def _integrity_save(d: dict) -> None:
-    # （2026-11-20）：链状态文件自身也原子写——integrity.json 半截会让 _integrity_load
-    # 静默返回 {} → 下次启动全部文件重新打 baseline，链的"篡改可见"就被一次崩溃洗掉。
+    # 链状态文件自身也原子写：integrity.json 写坏会让 _integrity_load 静默返回 {}，
+    # 下次启动把全部文件重新打 baseline，篡改痕迹被一次崩溃抹掉。
     try:
         tmp = INTEGRITY_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -59,9 +58,11 @@ def _integrity_save(d: dict) -> None:
 
 
 def _integrity_seal_record(name: str, log_head: bool = True, persist: bool = True) -> str:
-    """封链：new_hash = sha256(prev + 当前文件字节)，prev=该文件上一次封存链头（首封为空串基线）。
-    persist=True（默认，供落盘点用）：独立 load/save integrity.json 并按 log_head 打链头行；
-    persist=False（启动校验用）：只算哈希不落盘——调用方统一维护状态后一次性 save，防外层旧状态覆盖。"""
+    """追加链记录：new_hash = sha256(prev + 当前文件字节)，prev 为该文件上一次记录的
+    链头（首次封存时为空串基线）。
+    persist=True（默认，供落盘点调用）：独立 load/save integrity.json，并按 log_head 追加
+    链头日志行；persist=False（启动校验用）：只计算哈希不落盘，由调用方统一维护状态后
+    一次性 save，避免外层旧状态覆盖。"""
     p = os.path.join(AGENT_MEMORY_DIR, name)
     if not os.path.exists(p):
         return ""
@@ -88,16 +89,15 @@ def _integrity_seal_record(name: str, log_head: bool = True, persist: bool = Tru
 
 
 def _startup_integrity_check() -> None:
-    """启动校验：重算 sha256(封存链头 + 当前内容) 与封存值比对，不符 = 上次封链后文件被改动。
-    告警不拒启动（人工对账兜底），确认后按当前内容续链（integrity_rebuild 留痕）。"""
+    """启动校验：重算 sha256(哈希链头 + 当前内容) 并与封存值比对，不一致表示上次写入哈希链后
+    文件被改动。只告警，不拒绝启动（由人工核对）；确认后按当前内容续链（integrity_rebuild 留痕）。"""
     st = _integrity_load()
     heads = []
-    # 笔记索引入完整性检查圈——文件在项目根不在 agent_memory/，
-    # 延迟 import 取单一来源路径（notes 顶层 import integrity，模块级反向 import 会成环）；
-    # os.path.join 对绝对路径返回其自身，封链/校验逻辑零改动兼容。
-    # 笔记正文（agent_notes.md）入圈——
-    # 指纹只记机器的（整文件哈希链），正文一个字不替使用方动，改动只告警到部署者
-    # （log_msg→bot.log，不进每轮注入），确认后按当前内容续链。
+    # 笔记索引文件在项目根、不在 agent_memory/ 下，故延迟 import 取其路径常量
+    # （notes 顶层 import 本模块，模块级反向 import 会成环）；
+    # os.path.join 对绝对路径返回其自身，链记录与校验逻辑无需改动。
+    # 笔记正文（agent_notes.md）同样入链：只记录整文件哈希，不改动正文内容；
+    # 变化只告警到部署者日志（log_msg → bot.log，不进每轮注入），确认后按当前内容续链。
     _watch = list(_INTEGRITY_WATCH)
     try:
         from runtime.notes import NOTES_INDEX_FILE
@@ -127,7 +127,7 @@ def _startup_integrity_check() -> None:
         try:
             with open(p, "rb") as f:
                 raw = f.read()
-            # 校验重算的前缀 = 封链时的 prev（封存时 hash = sha256(prev+当时字节)）；
+            # 校验重算的前缀 = 写入链记录时的 prev（写入时 hash = sha256(prev+当时字节)）；
             # 文件未动 → sha256(prev+现在字节) 仍等于封存 hash；动过 → 不等，告警。
             prev = str(rec.get("prev") or "")
             actual = hashlib.sha256(prev.encode("utf-8") + raw).hexdigest()
@@ -147,16 +147,16 @@ def _startup_integrity_check() -> None:
         log_msg("[完整性] 启动校验 " + " ".join(heads))
 
 
-# =====================【 恢复指令（要留话，只留事实）】=====================
-# "上次断在 X 点，账本最后一条是 Y"——不要机器替使用方报平安的口吻。
-# 异常中断判定：上一次启动后没写过关停记录（进程没走到 finally——被杀/崩溃/断电）。
+# ---------- 恢复指令 ----------
+# 恢复行只陈述事实（上次断点、留档最后一条），不做人性化解读。
+# 异常中断判定：上一次启动后没有写入关停记录（进程未走到 finally：被终止、崩溃或断电）。
 _LAST_SHUTDOWN_FILE = os.path.join(AGENT_MEMORY_DIR, "last_shutdown.json")
 _recovery_notice_text = ""
 _recovery_rounds_left = 0
 
 
 def _recovery_notice_prepare() -> None:
-    """启动时生成恢复行（前 3 轮对话随状态行带给角色），并落本次 boot 记录。失败留空不阻断。"""
+    """启动时生成恢复行（前 3 轮对话随状态行输出），并写入本次 boot 记录。失败留空，不阻断启动。"""
     global _recovery_notice_text, _recovery_rounds_left
     try:
         prev = {}
@@ -196,7 +196,7 @@ def _recovery_notice_prepare() -> None:
 
 
 def _write_shutdown_record() -> None:
-    """关停留痕：finally 里写 shutdown_ts——下次启动据此判"正常关停 vs 异常中断"。"""
+    """关停记录：在 finally 中写入 shutdown_ts，下次启动据此判断正常关停还是异常中断。"""
     try:
         st = {}
         if os.path.exists(_LAST_SHUTDOWN_FILE):
@@ -213,7 +213,7 @@ def _write_shutdown_record() -> None:
 
 
 def _recovery_notice_fragment() -> str:
-    """状态行恢复段：启动后前 3 轮带恢复行，之后不再带（留一句就够）。"""
+    """状态行的恢复段：启动后前 3 轮输出恢复行，之后不再输出。"""
     global _recovery_rounds_left
     if _recovery_rounds_left > 0 and _recovery_notice_text:
         _recovery_rounds_left -= 1

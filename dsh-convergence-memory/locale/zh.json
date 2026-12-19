@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "会话与项目记忆",
+    "description": "为每个 DSH 会话保存工作记忆，并按工作目录绑定可重命名、多 Agent 共享的项目记忆库。",
+    "detail": "README.md"
+  }
+}

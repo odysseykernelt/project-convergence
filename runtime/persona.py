@@ -2,37 +2,9 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""人格层（可开关）
-====================
-凡是“这个 Agent 是谁、用户是谁、用哪套说法”的内容都不写死在代码里，而是放在一个人格目录：
-
-    <数据根目录>/personas/<人格名>/persona.json   身份、称呼、话题词表、已确认的常识
-
-选择人格：环境变量 ``PERSONA``（人格名，缺省 ``default``），或 ``PERSONA_DIR``（直接指定目录）。
-代码里的字符串只写占位符（例如 ``"你是{{AGENT_NAME}}"``）。占位符在三个出口统一填上，
-所以模块内部传的都是模板原文，出口以外才是成品：
-
-  - 发给模型的请求：llm.llm_post
-  - 发给用户的消息：onebot._send_checked
-  - 日志：logging_sec.log_msg
-
-需要把词表当 Python 值用的地方（话题目录、识别正则）直接用本模块的 ``PERSONA``。
-
-前端编辑接点
-------------
-配置的列出、读取、校验、保存、切换都收在本模块，不依赖任何传输层：
-
-    list_personas()                  列出人格
-    describe(name)                   读一份配置：生效值 = 文件里写的 + 缺省值补齐
-    validate(data)                   校验，返回逐条错误说明（空列表 = 通过）
-    save(name, data, activate=None)  保存；保存的正是当前人格时立即生效
-    activate(name)                   运行中切换人格，不用重启
-    on_change(callback)              登记切换通知：换人格后，持有词表快照的模块在这里重新取值
-    handle_request(params)            给 HTTP 等传输层用的入口：请求 dict → (状态码, 响应 dict, reason)
-
-参考运行时把它接在 8081 命令接口上（POST /persona，鉴权与其余命令相同），见 coc_pc_napcat.py。
-切换只换配置层，不改写数据目录里已有的内容：数据是哪个 Agent 的，由数据目录自己决定。
-"""
+"""人格层：身份、称呼与措辞由人格配置提供，不写死在代码里。
+配置位于 <数据根目录>/personas/<人格名>/persona.json，用环境变量 PERSONA（缺省 default）或 PERSONA_DIR（直接指定目录）选择；代码里只写占位符，在三个出口统一填值（llm.llm_post、onebot._send_checked、logging_sec.log_msg）。
+列出 / 读取 / 校验 / 保存 / 切换集中在 list_personas、describe、validate、save、activate、on_change、handle_request，不依赖传输层；切换只改配置层，不改写数据目录里已有内容。"""
 import copy
 import json
 import os
@@ -73,7 +45,7 @@ _DEFAULTS = {
     "core_tone": "理性",
     "core_rules": ["只把确认过的事当事实", "拿不准就明说拿不准", "不替用户做决定"],
     "topics": [{"code": c, "long": l, "hints": list(h)} for c, l, h in _DEFAULT_TOPICS],
-    # 问候/戳一戳的口吻：发给模型的“态度”行，以及模型不可用时的兜底话术
+    # 问候/戳一戳的口吻：发给模型的态度行，以及模型不可用时的回退文案
     "attitude_to_owner": "对方是把你部署起来的人；平常心对待，不讨好也不疏远",
     "attitude_to_others": "礼貌、简洁、不迎合",
     "greeting_fallback": "……上线了。有什么要说的？",
@@ -92,7 +64,7 @@ _DEFAULTS = {
 
 _CN_NUM = "零一二三四五六七八九十"
 
-# 字段上限：防前端把超长文本塞进提示词。字符串字段 → 字长上限；字符串数组字段 → (最多几条, 单条字长上限)
+# 字段上限：防止前端把超长文本写入提示词。字符串字段 → 字长上限；字符串数组字段 → (最多几条, 单条字长上限)
 _STR_FIELDS = {
     "agent_name": 64, "agent_brief": 500, "owner_name": 64, "owner_handle": 64,
     "owner_pronoun": 16, "notebook_name": 32, "people_topic": 16,
@@ -112,7 +84,7 @@ _NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,31}")
 
 
 class PersonaError(ValueError):
-    """人格配置的读写被拒绝（名字不合法、请求格式不对、校验不通过）。errors 是逐条错误说明。"""
+    """人格配置的读写被拒绝：名字不合法、请求格式不对或校验不通过。errors 为逐条错误说明。"""
 
     def __init__(self, message, errors=None):
         super().__init__(message)
@@ -120,12 +92,12 @@ class PersonaError(ValueError):
 
 
 class PersonaNotFound(PersonaError):
-    """指定的人格不存在（没有对应的 persona.json）。"""
+    """指定的人格不存在，即没有对应的 persona.json。"""
 
 
-# =====================【生效配置】=====================
+# ---------- 生效配置 ----------
 def _typed(key: str, value) -> bool:
-    """字段类型对不对（只看类型，长度另算）。"""
+    """判断字段类型是否合法；只校验类型，长度由调用方另行校验。"""
     if key == "topics":
         return (isinstance(value, list) and bool(value) and all(
             isinstance(t, dict) and isinstance(t.get("code"), str) and isinstance(t.get("long"), str)
@@ -137,7 +109,7 @@ def _typed(key: str, value) -> bool:
 
 
 def _build(stored: dict) -> dict:
-    """生效配置 = 文件里写的 + 缺省值补齐。类型不对的字段退回缺省值，坏配置不会让运行时起不来。"""
+    """合成生效配置：文件里写的值加上缺省值补齐。类型不合法的字段退回缺省值，坏配置不影响启动。"""
     p = {k: (stored[k] if _typed(k, stored.get(k)) else copy.deepcopy(d)) for k, d in _DEFAULTS.items()}
     if p["people_topic"] not in [t["code"] for t in p["topics"]]:
         p["people_topic"] = ""   # 词表里没有“人”这一类：有关人的条目按普通条目处理
@@ -145,7 +117,7 @@ def _build(stored: dict) -> dict:
 
 
 def _facts_block(p: dict = None) -> str:
-    """认人段的既定事实块；known_facts 为空时返回空串（认人段退化为纯身份声明）。"""
+    """生成认人段的既定事实块；known_facts 为空时返回空串，认人段只剩身份声明。"""
     p = PERSONA if p is None else p
     facts = [x.strip() for x in p["known_facts"] if x.strip()]
     if not facts:
@@ -183,14 +155,18 @@ def _make_values(p: dict) -> dict:
 
 
 def _replace(target: dict, new: dict) -> None:
-    """原地换内容：先覆盖再删多余的，中途不会出现“键不存在”的瞬间。"""
+    """原地替换字典内容：先覆盖新键，再删除多余键，中途不会出现缺键状态。"""
     target.update(new)
     for k in [k for k in target if k not in new]:
         del target[k]
 
 
 def _apply(name: str, directory: str) -> dict:
-    """把 directory 里的配置换成当前人格。PERSONA / _VALUES 原地更新，持有它们的模块不用重新导入。"""
+    """把 directory 下的配置应用为当前人格。
+
+    PERSONA / _VALUES 与话题映射原地更新，已持有这些引用的模块无需重新导入；
+    更新完成后依次调用注册的切换通知回调。
+    """
     p = _build(_read_json(os.path.join(directory, PERSONA_FILENAME)))
     with _LOCK:
         global TOPIC_ORDER, TOPIC_LONG_TO_CODE, TOPIC_HINTS
@@ -216,26 +192,26 @@ _LOCK = threading.RLock()
 
 
 def on_change(callback) -> None:
-    """登记切换通知。凡是导入时从人格取过值的模块，在这里重新取一遍。"""
+    """登记人格切换回调；导入时从人格取过值的模块在此重新取值。同一回调只登记一次。"""
     if callback not in _LISTENERS:
         _LISTENERS.append(callback)
 
 
-# =====================【渲染】=====================
+# ---------- 渲染 ----------
 # 双花括号 {{TOKEN}} 是代码里的写法；提示词模板经过 .format() 或 f-string 之后会变成单花括号 {TOKEN}，
 # 所以两种都认，且只认 _VALUES 里登记过的名字（其它花括号内容原样保留）。
 _TOKEN = re.compile(r"\{\{?([A-Z][A-Z0-9_]*)\}\}?")
 
 
 def render(text):
-    """把字符串里的占位符换成当前人格的值；不认识的占位符原样保留。"""
+    """把字符串中的占位符替换为当前人格的值；未登记的占位符原样保留。"""
     if not isinstance(text, str) or "{" not in text:
         return text
     return _TOKEN.sub(lambda m: _VALUES.get(m.group(1), m.group(0)), text)
 
 
 def render_obj(obj):
-    """递归处理要发出去的 dict / list / str，其它类型原样返回。"""
+    """递归渲染 dict / list / tuple / str 中的占位符，其它类型原样返回。"""
     if isinstance(obj, str):
         return render(obj)
     if isinstance(obj, dict):
@@ -248,7 +224,7 @@ def render_obj(obj):
 
 
 def notebook_pattern() -> str:
-    """识别“笔记簿”各种叫法的正则片段（名字本身 + 别名），用于 guards 的声称识别。"""
+    """返回识别笔记簿各种叫法的正则片段（名字与别名），供 guards 做声称识别。"""
     names = [PERSONA["notebook_name"]] + list(PERSONA["notebook_aliases"])
     seen, parts = set(), []
     for n in names:
@@ -258,7 +234,7 @@ def notebook_pattern() -> str:
     return "|".join(parts) or "笔记"
 
 
-# =====================【文件读写】=====================
+# ---------- 文件读写 ----------
 def _read_json(path: str) -> dict:
     try:
         with open(path, encoding="utf-8") as f:
@@ -269,7 +245,7 @@ def _read_json(path: str) -> dict:
 
 
 def _write_json(path: str, data: dict) -> None:
-    """先写临时文件再换名，读的一方不会读到写了一半的配置。"""
+    """先写临时文件再原子换名，读取方不会读到写了一半的配置。"""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8", newline="\n") as f:
@@ -279,7 +255,7 @@ def _write_json(path: str, data: dict) -> None:
 
 
 def persona_file(name: str) -> str:
-    """某个人格的配置文件路径。当前人格可能来自 PERSONA_DIR，以实际读取的目录为准。"""
+    """返回某个人格的配置文件路径；当前人格可能来自 PERSONA_DIR，以实际读取的目录为准。"""
     directory = _ACTIVE["dir"] if name == _ACTIVE["name"] else os.path.join(PERSONAS_ROOT, name)
     return os.path.join(directory, PERSONA_FILENAME)
 
@@ -291,9 +267,9 @@ def _check_name(name) -> str:
     return name
 
 
-# =====================【前端编辑接口】=====================
+# ---------- 前端编辑接口 ----------
 def default_config() -> dict:
-    """缺省配置的副本（初始化占位文件用）。"""
+    """返回缺省配置的深拷贝，供初始化占位文件使用。"""
     return copy.deepcopy(_DEFAULTS)
 
 
@@ -302,7 +278,7 @@ def active_name() -> str:
 
 
 def list_personas() -> list:
-    """现有人格：[{name, active, exists}]，按名字排序；当前人格一定在列表里。"""
+    """返回现有人格列表 [{name, active, exists}]，按名字排序；当前人格一定在列表里。"""
     try:
         names = {n for n in os.listdir(PERSONAS_ROOT) if os.path.isdir(os.path.join(PERSONAS_ROOT, n))}
     except OSError:
@@ -313,7 +289,7 @@ def list_personas() -> list:
 
 
 def describe(name=None) -> dict:
-    """读一份配置：{name, active, exists, data}。data 是生效值（没写进文件的字段已用缺省值补齐）。"""
+    """读取一份配置，返回 {name, active, exists, data}；data 为生效值，未写入文件的字段用缺省值补齐。"""
     name = _ACTIVE["name"] if name is None else _check_name(name)
     path = persona_file(name)
     return {"name": name, "active": name == _ACTIVE["name"], "exists": os.path.isfile(path),
@@ -342,7 +318,7 @@ def _unknown_fields(data: dict) -> list:
 
 
 def _content_errors(data: dict) -> list:
-    """类型、长度、一致性。data 可以是只写了几个字段的部分配置，缺的按缺省值算。"""
+    """校验类型、长度与字段间一致性。data 允许是部分配置，缺失字段按缺省值补齐后校验。"""
     if not isinstance(data, dict):
         return ["配置必须是 JSON 对象"]
     errs = []
@@ -375,7 +351,7 @@ _EXPECTED = {
 
 
 def validate(data) -> list:
-    """严格校验一份配置，返回逐条错误说明；空列表 = 通过。前端提交的内容先过这里再落盘。"""
+    """严格校验一份配置，返回逐条错误说明；空列表表示通过。前端提交的内容须先过此函数再落盘。"""
     if not isinstance(data, dict):
         return ["配置必须是 JSON 对象"]
     return _unknown_fields(data) + _content_errors(data)
@@ -384,8 +360,9 @@ def validate(data) -> list:
 def save(name, data, activate=None) -> dict:
     """保存配置，返回保存后的 describe()。
 
-    data 里出现的字段整体替换文件里的同名字段（数组也整套替换，不逐项合并）；值为 null 表示删掉该字段、回到缺省值。
-    activate 省略时：保存的正好是当前人格，就立即生效；True / False 可以强制生效或不生效。
+    data 中出现的字段整体替换文件里的同名字段（数组也整套替换，不逐项合并）；
+    值为 null 表示删除该字段、回到缺省值。activate 为 None 时，若保存的是当前人格
+    则立即生效；显式传 True / False 可强制生效或不生效。校验不通过抛 PersonaError。
     """
     name = _check_name(name)
     if not isinstance(data, dict):
@@ -406,7 +383,10 @@ def save(name, data, activate=None) -> dict:
 
 
 def activate(name) -> dict:
-    """运行中切换到另一个人格，返回切换后的 describe()。只到本次进程结束；要固定下来，在 .env 里设 PERSONA。"""
+    """运行中切换到另一个人格，返回切换后的 describe()。
+
+    切换只在本次进程内生效，要固定下来需在 .env 中设置 PERSONA。人格不存在时抛 PersonaNotFound。
+    """
     name = _check_name(name)
     path = persona_file(name)
     if not os.path.isfile(path):
@@ -428,12 +408,12 @@ def _required_name(params: dict) -> str:
 
 
 def handle_request(params: dict) -> tuple:
-    """前端请求 → (HTTP 状态码, 响应 dict, 访问日志用的 reason)。传输层负责鉴权，再把请求的 JSON 对象原样传进来。
+    """前端请求入口，返回 (HTTP 状态码, 响应 dict, 访问日志用的 reason)。
 
-        op=list                            列出人格
-        op=get      [name]                  读配置；省略 name = 当前人格。人格还没建档时返回缺省值（exists=false）
-        op=save     name data [activate]   保存；改的是当前人格时立即生效
-        op=activate name                    运行中切换
+    传输层负责鉴权，并把请求的 JSON 对象原样传入。支持的 op：
+    list 列出人格；get [name] 读配置，省略 name 表示当前人格，未建档时返回缺省值
+    （exists=false）；save name data [activate] 保存，改当前人格时立即生效；
+    activate name 运行中切换。
     """
     try:
         op = params.get("op")
@@ -453,7 +433,7 @@ def handle_request(params: dict) -> tuple:
 
 
 def _initial() -> tuple:
-    """启动时选人格：PERSONA_DIR 直接指定目录，否则按 PERSONA 名字在人格根目录下找。"""
+    """确定启动时的人格：PERSONA_DIR 直接指定目录，否则按 PERSONA 名字在人格根目录下查找。"""
     directory = os.environ.get("PERSONA_DIR", "").strip()
     if directory:
         return os.path.basename(os.path.normpath(directory)), directory

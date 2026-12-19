@@ -2,17 +2,17 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""初始化数据目录：为代码读写的每个数据文件建好占位（目录 / md / txt / json / jsonl）。
+"""初始化数据目录：为代码读写的每个数据文件创建占位（目录 / md / txt / json / jsonl）。
 
 用法：
     python init_data.py                  建到 ./data（已设置环境变量 AGENT_DATA_DIR 时建到那里）
     python init_data.py <目录>            建到指定目录
 
-规则：只补缺，不覆盖、不改写任何已有文件，可重复运行。
-建好之后启动时让 AGENT_DATA_DIR 指向该目录；不设则运行时仍用代码目录（等于把这里的占位物放到代码目录）。
+规则：只补缺失项，不覆盖、不改写已有文件，可重复运行。
+部署后把 AGENT_DATA_DIR 指向该目录；未设置时运行时使用代码目录。
 
-JSON 占位的内容就是各加载器在“文件缺失”时使用的缺省结构；JSONL、运行日志和三份锚文件必须是
-空文件（git 不跟踪空文件，所以由本脚本在部署时创建，而不是放进仓库）。
+JSON 占位内容为各加载器在文件缺失时使用的缺省结构；JSONL、运行日志和三份锚文件必须是空文件
+（git 不跟踪空文件，因此由本脚本在部署时创建）。
 """
 import json
 import os
@@ -20,14 +20,14 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from runtime import persona  # noqa: E402  只为取人格缺省值（L3 核心认知的身份/口吻/守则）
+from runtime import persona  # noqa: E402  只为取人格缺省值（身份、口吻、守则）
 
 DIRS = (
     "agent_memory",
     "agent_memory/anchor_evolution",
-    "agent_memory/preface_archive",   # 自我前言的历次旧版
-    "agent_memory/rules_archive",      # 守则的历次旧版
-    "agent_memory/profile_archive",    # 人设锚的历次旧版
+    "agent_memory/preface_archive",   # 自我前言的历史版本
+    "agent_memory/rules_archive",      # 守则的历史版本
+    "agent_memory/profile_archive",    # 人格配置的历史版本
     "agent_space",
     "agent_space/arts",
     "agent_space/tmp",
@@ -64,7 +64,7 @@ JSON = {
 }
 
 TEXT = {
-    # 更新日志：由整理流程按版本追加（机器写的账本）
+    # 更新日志：由整理流程按版本追加（程序写入）
     "agent_memory/changelog.md": "# 更新日志\n",
     # 私人笔记：两个部分靠「## 第二部分」标记行分界，写入依赖这个结构，不能是空文件
     "agent_notes.md": "# 私人笔记\n\n## 第一部分\n\n## 第二部分\n",

@@ -2,17 +2,9 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""runtime.llm —— 统一模型入口（ 批，自 coc_pc_napcat.py 机械搬移）。
-
-- llm_post：主链 Gemini → DeepSeek（各 provider 支持多 key，额度用光自动顺承下一个 key）
-  → 备用接口（BACKUP_APIS，OpenAI 兼容）→ 本地 Qwen（Ollama）
-- _net_probe / _net_mark_offline：云端可达性探测（TTL 缓存）
-- llm_last_local：上一次实际回答是否本地模型的 getter（coc 经此判断工具只读白名单）
-
-coc_pc_napcat.py 经 `from runtime.llm import llm_post, _net_probe, _backup_ready, llm_last_local`
-回接。小修批（2026-11-23）：主链改造为 Gemini→DeepSeek + key 轮换（用户需求，
-原「纯机械搬移」红线在本批打破，其余函数仍保持原样）。
-"""
+"""统一模型入口。
+llm_post 按主链 Gemini → DeepSeek（每个 provider 支持多 key，额度耗尽自动换下一个 key）→ 备用接口（BACKUP_APIS，OpenAI 兼容）→ 本地 Qwen（Ollama）的顺序降级。
+_net_probe / _net_mark_offline 负责云端可达性判定（TTL 缓存）；llm_last_local 供调用方判断上一次回答是否来自本地模型。"""
 import time
 import requests
 
@@ -21,7 +13,7 @@ from .config import (
     GEMINI_URL, LOCAL_LLM_ENABLED,
     LOCAL_LLM_MAX_CHARS, LOCAL_LLM_MAX_TOKENS, LOCAL_LLM_MODEL, LOCAL_LLM_TIMEOUT,
     LOCAL_LLM_URL, NET_ONLINE_TTL, NET_PROBE_TIMEOUT, NET_PROBE_URL,
-)          # GEMINI_*/DEEPSEEK_*/NET_*/LOCAL_*/BACKUP_APIS
+)
 from .logging_sec import log_msg
 from .persona import render_obj
 
@@ -29,7 +21,7 @@ _NET_STATE = {"online": None, "checked_at": 0.0, "reason": ""}
 _LLM_FALLBACK_LOG_TS = 0.0
 _LLM_LAST_LOCAL = False    # 上一次实际回答的是不是本地模型（决定工具只读白名单）
 
-# ===== 主链与 key 轮换（小修 2026-11-23：Gemini 优先于 DeepSeek）=====
+# ---------- 主链与 key 轮换（Gemini 优先于 DeepSeek） ----------
 # 每个 provider 支持逗号分隔多 key：额度用尽/无效（429/401/402/403/400-api-key）→ 冷却该 key 并
 # 自动顺承下一个；全部 key 冷却或 payload 被拒 → 顺承下一个 provider；主链耗尽才走 BACKUP_APIS → 本地。
 KEY_COOLDOWN_QUOTA = 3600    # key 额度用尽/无效后的冷却秒数（免费档按天重置，1 小时重试一次足够）
@@ -40,12 +32,12 @@ _CLOUD_CHAIN = [
     {"name": "DeepSeek", "url": DEEPSEEK_URL, "keys": DEEPSEEK_KEYS,
      "model": None},                            # model=None：沿用 payload 里的模型（chat/reasoner）
 ]
-_KEY_START = {}      # provider -> 下次起始 key 下标（记住顺承位置，避免每次从死 key 开始白试）
+_KEY_START = {}      # provider -> 下次起始 key 下标（记录轮换位置，避免每次从不可用 key 开始尝试）
 _KEY_COOLDOWN = {}   # (provider, key 下标) -> 冷却截止时间戳
 
 
 def _throttled_chain_log(msg: str):
-    """链路切换日志 5 分钟节流（与兜底日志共用 _LLM_FALLBACK_LOG_TS，防刷屏）。"""
+    """链路切换日志的 5 分钟节流；与降级日志共用 _LLM_FALLBACK_LOG_TS，避免刷屏。"""
     global _LLM_FALLBACK_LOG_TS
     now = time.time()
     if now - _LLM_FALLBACK_LOG_TS > 300:
@@ -54,9 +46,12 @@ def _throttled_chain_log(msg: str):
 
 
 def _cloud_provider_post(cfg: dict, payload: dict, timeout: float, errs: list):
-    """对主链一个 provider 依次尝试其所有 key，返回 (data, saw_http)：
-    - data 非 None 即成功（OpenAI 同构 json）；None = 该 provider 失败，原因已写入 errs。
-    - saw_http：是否拿到过任何 HTTP 响应（供上层区分「网络断」与「服务拒绝」，只有纯网络失败才标离线）。"""
+    """依次尝试主链某个 provider 的全部 key，返回 (data, saw_http)。
+
+    data 非 None 表示成功（OpenAI 同构 json）；为 None 表示该 provider 失败，原因已追加到 errs。
+    saw_http 表示是否收到过任何 HTTP 响应，供上层区分网络中断与服务拒绝：只有纯网络失败
+    才标记云端离线。
+    """
     name, url, keys, model = cfg["name"], cfg["url"], cfg["keys"], cfg["model"]
     now = time.time()
     n = len(keys)
@@ -114,8 +109,11 @@ def _cloud_provider_post(cfg: dict, payload: dict, timeout: float, errs: list):
 
 
 def _net_probe(force: bool = False) -> bool:
-    """探测云端接口能否连上（结果缓存 NET_ONLINE_TTL 秒）。
-    拿到任何 HTTP 响应就算连通：401/404 也说明网络和 DNS 正常，问题在 key/额度。"""
+    """探测云端接口是否可达，结果缓存 NET_ONLINE_TTL 秒。
+
+    收到任何 HTTP 响应即判为连通：401/404 也说明网络与 DNS 正常，问题出在 key 或额度。
+    force=True 时跳过缓存重新探测。
+    """
     now = time.time()
     if not force and _NET_STATE["online"] is not None \
             and (now - float(_NET_STATE["checked_at"] or 0)) < NET_ONLINE_TTL:
@@ -136,12 +134,12 @@ def _net_probe(force: bool = False) -> bool:
 
 
 def _net_mark_offline(reason: str):
-    """请求失败时立即把「可用」状态打成不可用，TTL 内不再反复试云端"""
+    """请求失败后立即把可用状态置为不可用，TTL 内不再反复探测云端。"""
     _NET_STATE.update(online=False, checked_at=time.time(), reason=str(reason)[:100])
 
 
 def _local_llm_messages(messages: list) -> list:
-    """把云端消息裁剪成本地小模型能吃的长度：保留 system，其余从最近往前取。"""
+    """把云端消息裁剪到本地小模型的长度上限：保留 system，其余从最近往前取。"""
     norm = []
     for m in messages or []:
         if not isinstance(m, dict):
@@ -174,7 +172,10 @@ def _local_llm_messages(messages: list) -> list:
 
 
 def _local_llm_post(payload: dict) -> dict:
-    """调用本地 Ollama（OpenAI 兼容端点），返回与云端同构的 json。"""
+    """调用本地 Ollama（OpenAI 兼容端点），返回与云端同构的 json。
+
+    端点拒绝 tools 参数时去掉工具重试一次；返回 choices 为空则抛 RuntimeError。
+    """
     body = {
         "model": LOCAL_LLM_MODEL,
         "messages": _local_llm_messages(payload.get("messages") or []),
@@ -207,12 +208,15 @@ def _local_llm_post(payload: dict) -> dict:
 
 
 def _backup_ready() -> bool:
-    """列表中是否有至少一个配置完整的备用接口"""
+    """判断备用接口列表里是否至少有一个 url / key / model 齐全的配置。"""
     return any(c.get("url") and c.get("key") and c.get("model") for c in BACKUP_APIS)
 
 
 def _backup_one(cfg: dict, payload: dict) -> dict:
-    """对单个备用接口发一次请求（429 等 1 秒重试一次），返回 OpenAI 同构 json。"""
+    """向单个备用接口发一次请求，返回 OpenAI 同构 json。
+
+    HTTP 429 时等 1 秒重试一次；接口不接受 tools 时去掉工具再试。
+    """
     body = dict(payload)
     body["model"] = cfg["model"]
     if cfg.get("temperature") is not None:
@@ -252,7 +256,7 @@ def _backup_one(cfg: dict, payload: dict) -> dict:
 
 
 def _backup_llm_post(payload: dict, cause: str = "") -> dict:
-    """按 BACKUP_APIS 顺序逐个尝试，返回第一个成功的结果；全部失败则抛错。"""
+    """按 BACKUP_APIS 顺序逐个尝试，返回第一个成功的结果；全部失败时抛 RuntimeError。"""
     global _LLM_FALLBACK_LOG_TS
     errs = []
     for cfg in BACKUP_APIS:
@@ -271,9 +275,11 @@ def _backup_llm_post(payload: dict, cause: str = "") -> dict:
 
 
 def _log_usage(data, provider: str):
-    """N0-a（2026-11-25）：每次成功调用记一行用量（含缓存命中，缺字段诚实记「无」）。
-    顺带记服务端返回的 model 字段——N1-1d 应答方钉账的对账源。
-    纯观测零行为影响；任何异常静默吞掉（打点绝不影响主路径）。"""
+    """每次成功调用记一行用量日志，含缓存命中数，缺字段记「无」。
+
+    同时记录服务端返回的 model 字段，供对账使用。纯观测，不影响调用结果；
+    内部异常一律吞掉，避免打点失败影响主链路。
+    """
     try:
         if not isinstance(data, dict):
             return
@@ -312,9 +318,11 @@ def _log_usage(data, provider: str):
 
 
 def llm_post(payload: dict, timeout: float = 80) -> dict:
-    """统一模型入口：主链 Gemini → DeepSeek（多 key 顺承，额度用光自动换下一个 key）
-    → 备用接口（OpenAI 兼容）→ 本地 Qwen（Ollama）。
-    返回 OpenAI 格式的 json（choices[0].message.content）。"""
+    """统一模型入口：主链 Gemini → DeepSeek（多 key 顺承，额度耗尽自动换下一个 key）
+    → 备用接口（OpenAI 兼容）→ 本地 Qwen（Ollama），返回 OpenAI 格式的 json。
+
+    全部链路失败时抛 RuntimeError。payload 中的占位符在发出前统一渲染。
+    """
     global _LLM_FALLBACK_LOG_TS, _LLM_LAST_LOCAL
     payload = render_obj(payload)   # 人格占位符统一在发给模型的出口填值
     errs = []
@@ -361,6 +369,8 @@ def llm_post(payload: dict, timeout: float = 80) -> dict:
 
 
 def llm_last_local() -> bool:
-    """上一次实际回答是否本地模型（getter：模块级布尔经 from-import 是值拷贝，
-    消费方必须走函数取实时值）。"""
+    """上一次实际回答是否来自本地模型。
+
+    模块级布尔量经 from-import 是值拷贝，调用方必须走本函数取实时值。
+    """
     return _LLM_LAST_LOCAL

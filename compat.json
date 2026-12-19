@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "runtimeVersion": "0.1.1",
+  "serviceVersion": "0.1.0",
+  "admissionPolicy": "admission-20261216.2"
+}

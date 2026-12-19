@@ -3,14 +3,8 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """提案账（ProposalStore）：提议与执行分离。见 spec/05-ports.md §3
-
-骨架沿用约束五算子的纪律：LLM 只出提案，机械校验把门，执行必须另走一步
-（且须经约束通道批准），每一步都落账。账本本身只追加：每行是一次状态
-迁移（submitted / decided / executed），当前状态由同一 id 的迁移折叠得出。
-
-闭世界：提案 id 只认本账里出现过的——get/查无此 id 一律响亮报错并计数，
-不猜、不静默返回 None（可选查找用 find()）。
-"""
+模型只出提案，机械校验把门，执行须另走一步并经约束通道批准，每一步都落账；账本只追加，每行是一次状态迁移（submitted / decided / executed），当前状态由迁移折叠得出。
+提案 id 只认本账中出现过的：get 查无此 id 时抛 ProposalError 并计数，可选查找用 find()。"""
 import json
 import os
 import threading
@@ -27,11 +21,11 @@ STATUS_EXECUTED = "executed"
 
 
 class ProposalError(ValueError):
-    """提案账操作被拒绝（闭世界外、状态机非法迁移）"""
+    """提案账操作被拒绝：id 不在账内，或状态迁移不合法。"""
 
 
 class ProposalStore:
-    """单文件 JSONL 追加账；get/pending 由迁移折叠，不存第二份可变状态。"""
+    """单文件 JSONL 追加账；get / pending 由迁移折叠得出，不保存第二份可变状态。"""
 
     def __init__(self, path: str):
         self.path = path
@@ -77,7 +71,7 @@ class ProposalStore:
         return state
 
     def get(self, proposal_id: str):
-        """取提案当前态（闭世界）：查无此 id 响亮报错。可选查找用 find()。"""
+        """返回提案当前状态；id 不在账内时抛 ProposalError。需要可选查找用 find()。"""
         st = self._fold().get(proposal_id)
         if not st:
             raise ProposalError("查无此提案（闭世界）：%s" % proposal_id)
@@ -86,7 +80,7 @@ class ProposalStore:
         return st
 
     def find(self, proposal_id: str):
-        """可选查找：存在返回当前态，不存在返回 None（不报错）。"""
+        """可选查找：存在返回当前状态，不存在返回 None。"""
         try:
             return self.get(proposal_id)
         except ProposalError:
@@ -118,8 +112,10 @@ class ProposalStore:
 
     def submit(self, kind: str, payload: dict, *, reason: str = "",
                actor: str = "llm") -> dict:
-        """登记一条提案。机械校验由调用方在提交前完成（骨架第二步）；
-        本方法只负责落账，不通过校验的提案走 mark_rejected 留痕。"""
+        """登记一条提案并返回提案内容。
+
+        机械校验由调用方在提交前完成，本方法只落账；未通过校验的提案由 mark_rejected 留痕。
+        """
         proposal = {
             "schema_version": SCHEMA_VERSION,
             "id": new_id("prop"),
@@ -134,7 +130,7 @@ class ProposalStore:
         return proposal
 
     def mark_rejected(self, proposal_id: str, reason: str, *, by: str = "mechanical") -> None:
-        """机械校验不过的提案也要留痕（记账），状态直接落 rejected。"""
+        """把机械校验未通过的提案置为 rejected 并记原因，by 默认为 mechanical。"""
         self._require(proposal_id)
         self._append({"action": "decided", "proposal_id": proposal_id,
                       "approved": False, "by": by, "reason": reason,
@@ -142,7 +138,8 @@ class ProposalStore:
 
     def apply_decision(self, proposal_id: str, approved: bool, *, by: str,
                        reason: str = "") -> dict:
-        """约束通道裁定回写。只此一条路改提案状态（写只走约束通道）。"""
+        """写入约束通道的裁定，是改变提案状态的唯一路径。
+        仅 pending 状态的提案可裁定，否则抛 ProposalError。"""
         st = self._require(proposal_id)
         if st.get("status") != STATUS_PENDING:
             raise ProposalError(

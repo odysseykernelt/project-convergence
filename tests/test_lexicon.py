@@ -2,7 +2,7 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""词块自治验收：对应 spec/06-lexicon-autonomy.md 各节。
+"""词块自治测试：对应 spec/06-lexicon-autonomy.md 各节。
 
 运行：python -m unittest discover -s tests -v   （工作目录为项目根）
 注意：词块名一律用角色起的长名（SEED_BLOCKS 第一列），短码只是 code 字段。
@@ -22,9 +22,9 @@ from core.lexicon import (COOLDOWN_MIN_INTERVAL_S, DRIFT_THRESHOLD,
 from core.proposals import (STATUS_EXECUTED, STATUS_PENDING, STATUS_REJECTED,
                             ProposalError, ProposalStore)
 
-REN = "认识的人与称呼"   # 现役长名，测试里改名用
-JUD = "自己的判断"       # 现役长名，合并目标常客
-JOKE = "玩笑与逗趣"       # 带短码「玩笑」的那块
+REN = "认识的人与称呼"   # 现役长名，用于改名测试
+JUD = "自己的判断"       # 现役长名，常用作合并目标
+JOKE = "玩笑与逗趣"       # 短码为「玩笑」的词块
 
 
 class Base(unittest.TestCase):
@@ -123,7 +123,7 @@ class TestAutonomy(Base):
     def test_validate_rejects_hallucinated_names(self):
         auto, store, _ = self.autonomy()
         ok, why = auto.validate("block_rename", {"old": REN, "new": "幻觉块"})
-        self.assertTrue(ok)  # 新名没占用，过
+        self.assertTrue(ok)  # 新名未被占用，校验通过
         ok, why = auto.validate("block_rename", {"old": "没这个名字", "new": "新名"})
         self.assertFalse(ok)
         self.assertIn("闭世界", why)
@@ -167,7 +167,7 @@ class TestAutonomy(Base):
         self.assertEqual(len(self.table.names()), MAX_BLOCKS)
         self.assertIn("第九块", self.table.names())
         self.assertEqual(self.table.resolve(JUD), "第九块")
-        # 账双份：词块事件账 + 提案执行账
+        # 两处记录：词块事件记录与提案执行记录
         ev = [r for r in self.log.read_all() if r["kind"] == "block_create"]
         self.assertEqual(len(ev), 1)
         self.assertIn(st["id"], ev[0]["refs"])
@@ -188,7 +188,7 @@ class TestAutonomy(Base):
         auto, store, layer = self.autonomy()
         st1 = auto.submit("block_rename", {"old": REN, "new": "识人"})
         layer.decide(st1["id"], True, actor="developer")
-        # 世界变了：REN 先被并走
+        # 表状态已变化：REN 先被合并
         st2 = auto.submit("block_merge", {"src": REN, "dst": JUD}, reason="整理")
         layer.decide(st2["id"], True, actor="developer")
         auto.execute(st2["id"])
@@ -321,7 +321,7 @@ class TestDegradationGuard(Base):
         alerts = auto.degradation_guard({REN: 6, JOKE: 6}, recall_hits={JOKE: 2})
         cold = [a for a in alerts if a["code"] == "recall_cold"]
         self.assertEqual([a["block"] for a in cold], [REN])
-        # 条目数不足下限（5）不考召回冷
+        # 条目数不足下限 5 时不判定 recall_cold
         alerts = auto.degradation_guard({REN: 3}, recall_hits={})
         self.assertNotIn("recall_cold", [a["code"] for a in alerts])
 

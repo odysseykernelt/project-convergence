@@ -2,28 +2,16 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""runtime.tts —— TTS 纯合成（ 批，自 coc_pc_napcat.py 机械搬移）。
-
-- split_voice_text：AI 回复拆段（"话语"转语音，#动作#/【心里话】/(局外) 发文字）
-- tts_text_to_mp3：edge-tts 合成 mp3（音色/语速/音调/音量取 TTS_CFG，失败自动重试）
-- _cleanup_tts_cache：TTS 缓存清理（按时间过期 + 数量上限，默认每小时最多扫一次）
-- TTS_CFG：音色配置 dict（coc 的 !tts/!音色 指令原地改写；dict 对象共享，改写即同步）
-
-coc_pc_napcat.py 经
-`from runtime.tts import split_voice_text, _cleanup_tts_cache, tts_text_to_mp3, TTS_CFG`
-回接。依赖 OneBot 的发送侧（send_group_voice / send_private_voice /
-send_reply_with_tts / _enqueue_pending_send）仍留 coc，其内部调用合成函数处
-经上述 from-import 照常工作。edge_tts 可用性探测在 coc 顶部 import 区另有一份
-（import 区不动），本模块自带同款 try/except。
-纯机械搬移，逻辑零改动（拆分批红线）。
-"""
+"""TTS 合成：文本拆段、edge-tts 合成 mp3、缓存清理。
+split_voice_text 决定哪些段转语音、哪些发文字；tts_text_to_mp3 按 TTS_CFG（音色 / 语速 / 音调 / 音量）合成，失败自动重试；_cleanup_tts_cache 按时间与数量清理缓存。
+依赖 OneBot 的语音发送函数（send_group_voice / send_private_voice / send_reply_with_tts）仍留在 coc_pc_napcat.py，它们经本模块的合成函数取音频。"""
 import re
 import os
 import time
 import random
 import asyncio
 
-from .config import TTS_TEMP_DIR          # TTS_TEMP_DIR（ 迁入 config，锚 PROJECT_ROOT，值同项目根/tts_cache）
+from .config import TTS_TEMP_DIR          # TTS_TEMP_DIR 定义在 runtime.config，值为项目根/tts_cache
 from .logging_sec import log_msg
 
 # edge-tts 可选导入（TTS 语音链路，未安装不影响主程序）
@@ -38,10 +26,11 @@ TTS_CFG = {"voice": "zh-CN-XiaoxiaoNeural", "rate": "-10%", "pitch": "+0Hz", "vo
 
 
 def split_voice_text(text):
-    """把 AI 回复拆成交替的 (kind, content) 段。
-    kind: 'voice' 转语音, 'text' 发文字。
-    规则：PC 模式四符号 —— "话语" 转语音，#动作#/【心里话】/(局外) 发文字；
-          其余含实质文字（中日韩/字母数字）的段落转语音，纯颜文字/标点/URL 发文字。"""
+    """把回复拆成交替的 (kind, content) 段，kind 为 'voice' 或 'text'。
+
+    PC 模式按四种记号切分：引号内的话语转语音，#动作#、【心里话】、(局外) 发文字；
+    其余段落含实质文字（中日韩字符、字母数字）时转语音，纯颜文字、标点或 URL 发文字。
+    """
     if not text:
         return []
     pattern = re.compile(r'(#.*?#|【.*?】|（.*?）|".*?"|\(.*?\))', re.DOTALL)
@@ -74,7 +63,7 @@ def split_voice_text(text):
     return result
 
 
-# ========= TTS 缓存清理（按时间过期 + 数量上限，避免无限增长）=========
+# ---------- TTS 缓存清理（按时间过期 + 数量上限） ----------
 TTS_CACHE_MAX_AGE_SEC = 24 * 3600
 TTS_CACHE_MAX_FILES = 200
 _TTS_CLEAN_TS = 0.0
@@ -83,7 +72,7 @@ _TTS_CLEAN_TS = 0.0
 def _cleanup_tts_cache(max_age_sec: int = TTS_CACHE_MAX_AGE_SEC,
                        max_files: int = TTS_CACHE_MAX_FILES,
                        force: bool = False) -> int:
-    """删除过期/超量的 TTS 缓存 mp3，返回删除数量。默认每小时最多扫描一次。"""
+    """删除过期与超量的 TTS 缓存 mp3，返回删除数量。默认每小时最多扫描一次。"""
     global _TTS_CLEAN_TS
     now = time.time()
     if not force and now - _TTS_CLEAN_TS < 3600:
@@ -125,8 +114,7 @@ def _cleanup_tts_cache(max_age_sec: int = TTS_CACHE_MAX_AGE_SEC,
 
 
 def _ensure_tts_dir():
-    """TTS 缓存目录确保存在。#5 导入期副作用治理（2026-11-22）：
-    原 coc 导入期 os.makedirs(TTS_TEMP_DIR) 移到使用点，导入不再写盘。"""
+    """确保 TTS 缓存目录存在。目录创建放在使用点，导入本模块不写盘。"""
     try:
         os.makedirs(TTS_TEMP_DIR, exist_ok=True)
     except OSError:
@@ -134,8 +122,10 @@ def _ensure_tts_dir():
 
 
 async def tts_text_to_mp3(text, max_retries=3):
-    """edge-tts 合成 mp3，返回文件绝对路径。失败返回 None。
-    音色/语速/音调/音量取 TTS_CFG，网络偶发失败时自动重试。"""
+    """用 edge-tts 合成 mp3，返回文件绝对路径；失败返回 None。
+
+    音色、语速、音调、音量取自 TTS_CFG，网络偶发失败时自动重试。
+    """
     _ensure_tts_dir()
     if not _EDGE_TTS_AVAILABLE:
         log_msg("[TTS] edge-tts 未安装，跳过语音合成")

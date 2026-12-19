@@ -2,7 +2,7 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""内核机制验收：逐条对应 spec/ 里的 AC 编号。
+"""内核机制测试：逐条对应 spec/ 里的 AC 编号。
 
 运行：python -m unittest discover -s tests -v   （工作目录为项目根）
 """
@@ -33,7 +33,7 @@ class Base(unittest.TestCase):
         return EventLog(os.path.join(self.tmp, instance + ".jsonl"), instance)
 
 
-# ============ L0 ============
+# ---------- L0 ----------
 
 class TestL0(Base):
     def test_ac_l0_1_stable_ids_after_restart(self):
@@ -84,7 +84,7 @@ class TestL0(Base):
         path = log.path
         with open(path, "r", encoding="utf-8") as f:
             lines = f.readlines()
-        forged = dict(json.loads(lines[1]))       # 复制第 2 条，改内容做成"插入记录"
+        forged = dict(json.loads(lines[1]))       # 复制第二条并修改内容，构造插入记录
         forged["content"] = "凭空插进来的一条"
         del forged["hash"]
         forged["hash"] = hash_record(forged)
@@ -122,7 +122,7 @@ class TestL0(Base):
         got = log.filter(ts_from="2026-11-02T00:00:00+08:00",
                          ts_to="2026-11-09T00:00:00+08:00")
         self.assertEqual([r["id"] for r in got], [b["id"]])
-        got = log.filter(ts_from="2026-11-05T08:00:00+08:00")   # 含边界
+        got = log.filter(ts_from="2026-11-05T08:00:00+08:00")   # 起点含边界
         self.assertEqual([r["id"] for r in got], [b["id"], c["id"]])
 
     def test_referenced_message_salience(self):
@@ -173,7 +173,7 @@ class TestL0(Base):
         self.assertEqual(log.append("note", "一条判断", tags=["判断"])["salience"], 0.8)
 
 
-# ============ L1 ============
+# ---------- L1 ----------
 
 class TestL1(Base):
     def setUp(self):
@@ -289,7 +289,7 @@ class TestL1(Base):
                               quotes=["角色说不要随便猜"])
 
     def test_ac_l1_9_open_items_need_ref(self):
-        # 日期用"当天"：select_for_injection 有 14 天时间窗，硬编码日期会随日历漂移失效
+        # 日期取当天：select_for_injection 有 14 天时间窗，硬编码日期会随日历推移失效
         today = datetime.date.today().isoformat()
         src = self._src("用户要求把眼睛颜色写进人设锚，还没做")
         entry = self.store.upsert(today, "晚", "记下一个待办", [src],
@@ -341,7 +341,7 @@ class TestL1(Base):
         self.assertEqual([i["text"] for i in kept], ["昨天"])
 
 
-# ============ CoreSlot ============
+# ---------- CoreSlot ----------
 
 class TestCoreSlot(Base):
     def setUp(self):
@@ -439,7 +439,7 @@ class TestCoreSlot(Base):
         self.assertEqual(order, ["current.txt", "meta.json"])
 
 
-# ============ salience ============
+# ---------- salience ----------
 
 class TestSalience(Base):
     def test_ac_s_1_explicit_wins(self):
@@ -524,7 +524,7 @@ class TestSalience(Base):
         self.assertEqual(compute_salience("tool_result", ["纠正"]), 0.8)
 
 
-# ============ 集成：一条经历走完四级 ============
+# ---------- 集成：一条经历走完四级 ----------
 
 class TestIntegration(Base):
     def test_experience_walks_all_levels(self):

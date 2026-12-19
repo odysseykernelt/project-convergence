@@ -2,20 +2,9 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""runtime.vision —— 图像识别链路（ 批，自 coc_pc_napcat.py 机械搬移）。
-
-- 图片段提取：_ImgSeg / extract_image_segments
-- 下载与预处理：download_image / preprocess_image_bytes / _looks_like_image 等
-- 识别入口：本地 Ollama（recognize_image_ollama）、云端 OpenAI 兼容（recognize_image_cloud）、
-  路由 recognize_image、线程池串行化异步入口 recognize_image_async
-- VL_* / OLLAMA_BASE / IMG_HEADERS / NAPCAT_DIR 常量随批迁入 runtime/config.py
-
-coc_pc_napcat.py 经 `from runtime.vision import ...` 回接。
-纯机械搬移，逻辑零改动（拆分批红线）。
-留在 coc：_refresh_img_url / _get_img_local / _try_get_file_via_ws
-（依赖 call_api 的 pending_api/_api_echo_seq 及 napcat_ws/main_loop 主文件全局状态，
-宁少搬不多搬）。
-"""
+"""图像识别链路：图片段提取、下载与预处理、本地 / 云端识别。
+图片段提取用 _ImgSeg 与 extract_image_segments；预处理为 EXIF 纠偏、去 alpha、缩放、转 JPEG；识别入口有 recognize_image_ollama、recognize_image_cloud、recognize_image 与线程池串行化的 recognize_image_async。
+_refresh_img_url / _get_img_local / _try_get_file_via_ws 仍留在 coc_pc_napcat.py，它们依赖 call_api 的请求状态与协议端连接全局。"""
 import asyncio
 import base64
 import html
@@ -28,7 +17,7 @@ import time
 
 import requests
 
-import source_ledger          # 来源账本：视觉识别等外部接口的成败流水（source_ledger.jsonl）
+import source_ledger          # 来源记录：视觉识别等外部接口的成败记录（source_ledger.jsonl）
 
 from .config import (
     IMG_HEADERS, NAPCAT_DIR, OLLAMA_BASE, VL_API_KEY,
@@ -36,12 +25,12 @@ from .config import (
     VL_MAX_DOWNLOAD_BYTES, VL_MAX_LONG_EDGE, VL_MODEL, VL_NUM_CTX,
     VL_PROMPT, VL_PROVIDER, VL_RETRY, VL_SCHEMA_SYSTEM,
     VL_TIMEOUT, VL_TOTAL_BUDGET,
-)          # VL_*/OLLAMA_BASE/IMG_HEADERS/NAPCAT_DIR
+)
 from .logging_sec import log_msg
 
 
 class _ImgSeg:
-    """图片段：带 url（QQ CDN）和 file_id（NapCat 本地缓存），两个都拿得到才好兜底。"""
+    """图片段：url 为 QQ CDN 地址，file_id 为 NapCat 本地缓存标识，两者兼有便于取图回退。"""
     __slots__ = ("url", "file_id")
     def __init__(self, url="", file_id=""):
         self.url = url
@@ -49,8 +38,10 @@ class _ImgSeg:
 
 
 def extract_image_segments(event):
-    """从 NapCat 消息事件中提取图片段列表，每项含 url 和 file_id。
-    结构化段优先；结构化里没有时回退解析 CQ 码。"""
+    """从 NapCat 消息事件中提取图片段列表，每项含 url 与 file_id，按 (url, file_id) 去重。
+
+    优先读结构化消息段；取不到时回退解析 raw_message 中的 CQ 码。
+    """
     results = []
     seen = set()
 
@@ -80,7 +71,7 @@ def extract_image_segments(event):
 
 
 def _looks_like_image(raw: bytes) -> bool:
-    """按魔数判断是否为真实图片，挡掉QQ CDN返回的JSON/HTML错误页"""
+    """按文件头魔数判断是否为真实图片，用于挡掉 CDN 返回的 JSON / HTML 错误页。"""
     if not raw or len(raw) < 12:
         return False
     if raw.startswith(b"\xff\xd8\xff"):                 # JPEG
@@ -99,8 +90,11 @@ def _looks_like_image(raw: bytes) -> bool:
 
 
 def preprocess_image_bytes(raw: bytes):
-    """阶段一·图像预处理：EXIF纠偏 → 去alpha → 缩放到长边1024 → 压JPEG → 体积硬限2MB
-    返回 (base64字符串, content_type)；失败返回 ("", "")"""
+    """图像预处理：EXIF 纠偏、去 alpha、缩放到长边 VL_MAX_LONG_EDGE、转 JPEG 并限制体积。
+
+    超限时先把长边压到 768，再逐级降质，最多 6 次。返回 (base64 字符串, content_type)；
+    失败返回 ("", "")。
+    """
     try:
         from PIL import Image, ImageOps
         img = Image.open(io.BytesIO(raw))
@@ -130,7 +124,7 @@ def preprocess_image_bytes(raw: bytes):
 
 
 def _read_local_image_bytes(path: str):
-    """读本地图片，带体积上限。返回 (原始字节, 失败原因)"""
+    """读本地图片并检查体积上限，返回 (原始字节, 失败原因)。"""
     try:
         size = os.path.getsize(path)
     except OSError as e:
@@ -144,8 +138,11 @@ def _read_local_image_bytes(path: str):
 
 
 def _http_get_image_bytes(url: str, timeout: float = 30):
-    """流式下载图片，带体积上限。
-    返回 (status_code, content_type, 原始字节, 失败原因)；失败时原始字节为 b""。"""
+    """流式下载图片，按 Content-Length 与累计字节双重检查体积上限。
+
+    返回 (status_code, content_type, 原始字节, 失败原因)；失败时原始字节为 b""，
+    status_code 为 0 表示请求本身未成功。
+    """
     try:
         resp = requests.get(url, timeout=timeout, headers=IMG_HEADERS, stream=True)
     except Exception as e:
@@ -175,9 +172,11 @@ def _http_get_image_bytes(url: str, timeout: float = 30):
 
 
 def download_image(url: str, file_id: str = "", local_path: str = "", fresh_url: str = ""):
-    """下载图片并做预处理，返回 (base64, 内容类型)；失败返回 ("", "")。
+    """按优先级取图并做预处理，返回 (base64, 内容类型)；失败返回 ("", "")。
+
     优先级：local_path（直接读本地）> fresh_url（新鲜 rkey）> url（原 URL）> NapCat 本地缓存。
-    WS 操作需由调用方在 async 上下文里先完成（避免 deadlock），本函数不再自己调 WS。"""
+    本函数不调用 WS：需要 WS 的操作须由调用方在 async 上下文中提前完成，避免死锁。
+    """
     last_err = ""
     # 路径0：直接读给定的本地路径（最优先）
     if local_path and os.path.isfile(local_path):
@@ -196,7 +195,7 @@ def download_image(url: str, file_id: str = "", local_path: str = "", fresh_url:
         else:
             last_err = f"本地文件不是图片: {local_path}"
 
-    # 路径1：直接 HTTP 下载 —— 优先用 fresh_url（带新鲜 rkey），退而用原 url
+    # 路径 1：HTTP 下载，优先使用 fresh_url（新 rkey），其次原 url
     try_urls = []
     if fresh_url and fresh_url != url:
         try_urls.append(("新鲜rkey", fresh_url))
@@ -243,7 +242,7 @@ def download_image(url: str, file_id: str = "", local_path: str = "", fresh_url:
                 return b64, ct
             last_err = "预处理失败"
 
-    # 路径2：NapCat 本地缓存兜底
+    # 路径 2：回退到 NapCat 本地缓存
     if file_id:
         local_path = _find_napcat_local_file(file_id)
         if local_path:
@@ -273,7 +272,7 @@ def download_image(url: str, file_id: str = "", local_path: str = "", fresh_url:
 
 
 def _find_napcat_local_file(file_id: str) -> str:
-    """在 NapCat 常见缓存目录里找 file_id 对应的本地文件。找不到返回 ""."""
+    """在 NapCat 常见缓存目录中查找 file_id 对应的本地文件，找不到返回空串。"""
     if not file_id:
         return ""
     file_name = file_id.replace("\\", "/").split("/")[-1]
@@ -304,18 +303,20 @@ def _find_napcat_local_file(file_id: str) -> str:
 
 def recognize_image(image_url: str, prompt: str = "", file_id: str = "",
                fresh_url: str = "", local_path: str = "") -> str:
-    """识别图片：默认走本地Ollama，可切换云端OpenAI兼容接口。
-    fresh_url（带新鲜rkey的CDN URL）和 local_path（NapCat本地缓存）是 async 调用方预先准备好的，
-    由它们绕过 download_image 里的 WS deadlock 风险。"""
+    """识别图片：按 VL_PROVIDER 选择本地 Ollama 或云端 OpenAI 兼容接口，返回注入主模型的日志行。
+
+    fresh_url（带新鲜 rkey 的 CDN URL）与 local_path（NapCat 本地缓存）由 async 调用方提前
+    准备好，用来避开 download_image 中的 WS 死锁风险；prompt 为空时用 VL_PROMPT。
+    """
     prompt = prompt or VL_PROMPT
     if VL_PROVIDER == "ollama":
         return recognize_image_ollama(image_url, prompt, file_id, fresh_url, local_path)
     return recognize_image_cloud(image_url, prompt, file_id, fresh_url, local_path)
 
 
-# 视觉识别整条链路（下载/预处理/Ollama 推理）是同步阻塞的，必须放进线程池执行；
-# 线程锁保证同一时刻只有一张图在跑（本地 Ollama 并发会互相拖慢），
-# 即使外层超时取消，锁也在真实线程结束时才释放，不会让多张图叠跑。
+# 视觉识别链路（下载/预处理/Ollama 推理）同步阻塞，必须放入线程池执行；
+# 线程锁保证同一时刻只有一张图在处理（本地 Ollama 并发会互相拖慢）；
+# 外层超时取消时，锁仍在真实线程结束后才释放，避免多张图并行处理。
 _vl_thread_lock = threading.Lock()
 
 
@@ -326,8 +327,10 @@ def _recognize_image_serialized(*args) -> str:
 
 async def recognize_image_async(image_url: str, prompt: str = "", file_id: str = "",
                                 fresh_url: str = "", local_path: str = "") -> str:
-    """异步版 recognize_image：线程池执行 + 串行化 + 总耗时预算，供消息处理协程直接 await。
-    不再阻塞事件循环（此前同步调用会卡住所有消息收发）。"""
+    """异步版 recognize_image：线程池执行、全局串行化，并受 VL_TOTAL_BUDGET 总耗时预算限制。
+
+    供消息处理协程直接 await，不阻塞事件循环。超时返回错误标记文本，不抛异常。
+    """
     try:
         return await asyncio.wait_for(
             asyncio.to_thread(_recognize_image_serialized,
@@ -341,7 +344,7 @@ async def recognize_image_async(image_url: str, prompt: str = "", file_id: str =
 
 
 def _clean_vl_output(text: str) -> str:
-    """清洗视觉模型输出：去掉 Markdown 标题/列表/引用/强调等标记，只留纯文本描述"""
+    """清洗视觉模型输出：去掉 Markdown 标题、列表、引用与强调标记，只保留纯文本描述。"""
     if not text:
         return ""
     out = []
@@ -359,7 +362,7 @@ def _clean_vl_output(text: str) -> str:
 
 
 def _parse_vl_json(text: str) -> dict:
-    """阶段三：从模型输出里提取 JSON 对象；失败返回 {}"""
+    """从模型输出中提取第一个 JSON 对象，去掉代码块围栏；失败或结果不是对象时返回 {}。"""
     if not text:
         return {}
     s = text.strip()
@@ -376,7 +379,10 @@ def _parse_vl_json(text: str) -> dict:
 
 
 def _format_vl_log(obj: dict, raw_text: str) -> str:
-    """阶段三：把结构化结果封装成注入主模型的标准日志行 [视觉输入日志]: {...}"""
+    """把结构化结果封装成注入主模型的标准日志行 [视觉输入日志]: {...}。
+
+    obj 为空时回退为清洗后的纯文本描述；连纯文本也为空则返回空串。
+    """
     if obj:
         payload = {
             "type": (obj.get("type") or "other"),
@@ -394,7 +400,7 @@ def _format_vl_log(obj: dict, raw_text: str) -> str:
 
 
 def _vl_error_marker(msg: str) -> str:
-    """视觉识别失败时返回给模型的明确报错文本（不再是空串，避免模型对着空白硬编）"""
+    """构造视觉识别失败时返回给模型的报错文本，type 为 error；不返回空串，避免模型凭空作答。"""
     clean = _clean_vl_output(msg or "未知错误")
     return "[视觉输入日志]: " + json.dumps(
         {"type": "error", "content": f"视觉识别失败：{clean}", "action": "",
@@ -402,7 +408,7 @@ def _vl_error_marker(msg: str) -> str:
 
 
 def _vl_json_from_thinking(text: str) -> dict:
-    """兜底：从思考链里找最后一个可用视觉 JSON（思考型模型常把答案写在 thinking 里）"""
+    """从思考链文本中倒序查找最后一个可解析的视觉 JSON；找不到返回 {}。"""
     if not text:
         return {}
     hits = list(re.finditer(r"\{[^{}]*\}", text))
@@ -418,10 +424,12 @@ def _vl_json_from_thinking(text: str) -> dict:
 
 
 def _recognize_ollama_b64(b64: str, prompt: str) -> str:
-    """对已预处理的 base64 图调用 Ollama，返回结构化日志行；失败返回带报错的结构化日志行
-    （阶段二：强约束系统提示词 + 阶段三：JSON 结构化）
-    思考型模型（qwen3-vl）会先输出长思考链；上下文不足时 content 为空，
-    因此这里加大 num_ctx，并在空返回时先从 thinking 兜底提取，仍无则重试。"""
+    """对已预处理的 base64 图调用本地 Ollama，返回注入主模型的日志行；失败返回带报错标记的日志行。
+
+    使用强约束系统提示词并要求 JSON 结构化输出。思考型模型（如 qwen3-vl）先输出思考链，
+    上下文不足时 content 可能为空，因此这里调大 num_ctx，content 为空时先从 thinking 提取，
+    仍无内容则在 VL_TOTAL_BUDGET 预算内重试（递增退避）。
+    """
     user_content = (prompt or "").strip() or VL_PROMPT
     payload = {
         "model": VL_MODEL,
@@ -488,7 +496,7 @@ def _recognize_ollama_b64(b64: str, prompt: str) -> str:
 
 def recognize_image_ollama(image_url: str, prompt: str, file_id: str = "",
                                      fresh_url: str = "", local_path: str = "") -> str:
-    """下载 + 预处理后调用本地 Ollama 视觉模型"""
+    """下载并按预处理链路处理图片，再调用本地 Ollama 视觉模型；未配置模型时返回错误标记。"""
     if not VL_MODEL or not OLLAMA_BASE:
         log_msg("[图片识别] 未配置视觉模型（VL_MODEL/OLLAMA_BASE 为空）")
         source_ledger.record("vision", "vision:ollama:/api/chat", False,
@@ -503,7 +511,7 @@ def recognize_image_ollama(image_url: str, prompt: str, file_id: str = "",
 
 def recognize_image_cloud(image_url: str, prompt: str, file_id: str = "",
                                     fresh_url: str = "", local_path: str = "") -> str:
-    """调用云端OpenAI兼容视觉接口（备用）"""
+    """调用云端 OpenAI 兼容视觉接口（备用链路）；配置缺失或下载失败时返回错误标记。"""
     if not VL_API_KEY or not VL_API_URL or not VL_MODEL:
         source_ledger.record("vision", "vision:cloud", False, error="云端视觉接口未配置")
         return _vl_error_marker("云端视觉接口未配置")
@@ -552,7 +560,7 @@ def recognize_image_cloud(image_url: str, prompt: str, file_id: str = "",
 
 
 def vision_enabled() -> bool:
-    """图片识别是否可用（ 批自 coc_pc_napcat.py 机械搬移，runtime/space.py 使用）"""
+    """判断图片识别是否可用：按 VL_PROVIDER 检查对应链路所需的配置项是否齐全。"""
     if VL_PROVIDER == "ollama":
         return bool(VL_MODEL and OLLAMA_BASE)
     return bool(VL_API_KEY and VL_API_URL and VL_MODEL)

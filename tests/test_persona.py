@@ -2,7 +2,7 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""人格层测试：占位符渲染、缺字段回退、识别正则随人格换词、数据根目录开关、三个出口已接线、
+"""人格层测试：占位符渲染、缺字段回退、识别正则随人格换词、数据根目录开关、占位符在三个出口生效、
 前端编辑接口（列出 / 读取 / 校验 / 保存 / 运行中切换）。
 
 运行：python -m unittest discover -s tests
@@ -35,7 +35,7 @@ for _name in ("bili", "lark_gateway"):
 from runtime import persona  # noqa: E402
 from core import lexicon  # noqa: E402
 
-try:  # 接线检查要导入参考运行时；它依赖 requests/websockets 等第三方包，没装时这些用例跳过
+try:  # 接线检查需要参考运行时；其第三方依赖（requests/websockets 等）未安装时相关用例跳过
     from runtime import guards, tiered  # noqa: E402
     RUNTIME_DEPS = True
 except ImportError:
@@ -48,7 +48,7 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(persona.render("你是{{AGENT_NAME}}，{AGENT_NAME}在吗"), "你是%s，%s在吗" % (name, name))
 
     def test_survives_str_format(self):
-        # 提示词模板经过 .format() 后双花括号会折成单花括号，渲染仍要认得
+        # 模板经 .format() 后双花括号折成单花括号，渲染仍需识别
         self.assertEqual(persona.render("记进{{NOTEBOOK_NAME}}".format()), "记进笔记")
 
     def test_unknown_token_and_non_string_left_alone(self):
@@ -154,10 +154,10 @@ class PersonaApiTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
         self.saved_root, self.saved_active = persona.PERSONAS_ROOT, dict(persona._ACTIVE)
         persona.PERSONAS_ROOT = self.root
-        if os.path.dirname(persona._ACTIVE["dir"]) == self.saved_root:   # 当前人格来自人格根目录：跟着挪到临时目录
+        if os.path.dirname(persona._ACTIVE["dir"]) == self.saved_root:   # 当前人格位于人格根目录时，同步指向临时目录
             persona._ACTIVE["dir"] = os.path.join(self.root, persona._ACTIVE["name"])
         if RUNTIME_DEPS:
-            # 前面的用例 reload 过 persona，切换通知的登记随之清空；按运行时导入时的顺序重新登记
+            # 前序用例 reload 过 persona，切换通知的登记随之清空，按运行时导入顺序重新登记
             for refresher in (tiered._refresh_persona, guards._refresh_carrier_words):
                 persona.on_change(refresher)
 
@@ -219,12 +219,12 @@ class PersonaApiTests(unittest.TestCase):
     def test_activate_switches_in_place_and_refreshes_snapshots(self):
         from runtime import tools
         persona.on_change(tools._refresh_note_hints)
-        persona.save("default", {})   # 临时目录里还没有 default 的配置文件：先建一份（内容全走缺省值）
+        persona.save("default", {})   # 临时目录中尚无 default 配置文件，先写入一份，字段全取缺省值
         persona.save("work", dict(self.WORK, notebook_name="手账"))
         held, held_values = persona.PERSONA, persona._VALUES
 
         persona.activate("work")
-        self.assertIs(persona.PERSONA, held)            # 原地换：持有这个 dict 的模块不用重新导入
+        self.assertIs(persona.PERSONA, held)            # 原地更新：持有该 dict 引用的模块无需重新导入
         self.assertIs(persona._VALUES, held_values)
         self.assertEqual(persona.render("{{AGENT_NAME}}：{{TOPIC_SLASH}} {{TOPIC_CHOICE}}"), "W：工作/生活 二选一")
         self.assertEqual(persona.TOPIC_LONG_TO_CODE, {"工作记录": "工作", "生活琐事": "生活"})

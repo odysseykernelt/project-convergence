@@ -17,3 +17,11 @@ memory-framework-special-and-experiment.md
 memory-landscape-2026-11-10.md
 agent-memory-audit-*.md
 .workbuddy/
+
+# 测试/运行期生成物（历史遗留目录名，不入库）
+.audit5-*
+.conv-*
+.conv-glm1-*
+agent_memory/
+agent_notes.md
+agent_notes.index.json

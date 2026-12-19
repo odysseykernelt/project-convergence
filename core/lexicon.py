@@ -2,22 +2,9 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""词块自治：LLM 提案 → 机械校验 → 约束批准 → 执行 → 记账。见 spec/06-lexicon-autonomy.md
-
-定位：宿主侧替代「分类名映射表」——LLM 按实际内容分布自主
-创建/改名/合并词块，硬约束 ≤8，目标是不论用户怎么用都自组织自维持。
-
-铁律：
-1. 内核不调 LLM——本模块是骨架的机械半边，提案由宿主的 LLM 调用产出；
-   校验/执行/记账全在这里，机械可判、不靠模型自觉。
-2. 词块引用走注册表闭世界——提案里出现的每个名字必须能 resolve 到
-   注册表，编造的名字一律拒绝并计数（防幻觉编名）。
-3. 旧条目零改写——条目身上的旧标签一个字不动，改名/合并全部落在
-   别名/合并映射上，按名字解析时才折到现名。
-4. 冷却期保缓存——只在宿主 tidy 路径调用提案（调用方纪律）+ 最小间隔
-   + 分布漂移阈值，三道闸都不开就不提案，宿主注入前缀的缓存不吃抖动。
-5. 第 9 块必须附合并目标——≥8 时 CREATE 不带 merge_target 一律拒绝。
-"""
+"""词块自治：提案 → 机械校验 → 约束批准 → 执行 → 记账。见 spec/06-lexicon-autonomy.md
+替代固定分类名映射表：模型按实际内容分布创建、改名、合并词块，硬约束为最多 8 块；本模块不调用模型，提案由宿主产出，校验、执行与记账在这里机械完成。
+约束：提案名字必须能在注册表闭世界解析到（编造的名字拒绝并计数）；旧条目标签不改写，改名与合并只落在别名与合并映射；块数达到上限时 CREATE 必须带 merge_target。"""
 import datetime
 import json
 import math
@@ -29,7 +16,7 @@ from .proposals import STATUS_APPROVED, ProposalError
 
 LEXICON_SCHEMA_VERSION = 1
 
-MAX_BLOCKS = 8            # 硬约束：词块上限（缺省 8 类是种子，也同时是上限形状）
+MAX_BLOCKS = 8            # 硬约束：词块上限（与种子类数同为 8）
 MAX_NAME_CHARS = 16       # 词块名单名长度上限（防长句当名字）
 SEED_BLOCKS = [           # 冷启动种子=缺省的 8 类（名字, 短码）
     ("认识的人与称呼", "人际"), ("约定与边界", "规矩"), ("身体与作息", "作息"),
@@ -42,30 +29,30 @@ OPERATOR_RENAME = "block_rename"
 OPERATOR_MERGE = "block_merge"
 OPERATORS = (OPERATOR_CREATE, OPERATOR_RENAME, OPERATOR_MERGE)
 
-# 冷却期三闸之二：最小间隔（秒）与分布漂移阈值（全变差距离 TV，0~1）
+# 冷却期第二项限制：最小间隔（秒）与分布漂移阈值（全变差距离 TV，0~1）
 COOLDOWN_MIN_INTERVAL_S = 6 * 3600
 DRIFT_THRESHOLD = 0.15
 
-# 退化守卫阈值（P24 式告警的机械判据）
-GUARD_STARVED_GRACE_DAYS = 7    # 新建词块 7 天内不算空转
-GUARD_MONOPOLY_SHARE = 0.6      # 单块占比超 60% 且总量够 → 一块独大
+# 退化守卫阈值（机械判据，宿主据此产生告警）
+GUARD_STARVED_GRACE_DAYS = 7    # 新建词块 7 天内不计为无条目
+GUARD_MONOPOLY_SHARE = 0.6      # 单块占比超 60% 且总量达到下限视为单块垄断
 GUARD_MONOPOLY_MIN_TOTAL = 10
 GUARD_ENTROPY_FLOOR = 0.35      # 归一化熵下限（≥3 个非零块才有意义）
 GUARD_ENTROPY_MIN_BLOCKS = 3
-GUARD_RECALL_MIN_SAMPLES = 5    # 条目数达到它才考召回命中率
+GUARD_RECALL_MIN_SAMPLES = 5    # 条目数达到该值才统计召回命中率
 
 _UNRESOLVED = "_未归档"
 
 
 class LexiconError(ValueError):
-    """词块操作被拒绝（闭世界外、超上限、重名、非法迁移）"""
+    """词块操作被拒绝：名字不在注册表内、超出上限、重名或迁移不合法。"""
 
 
 class LexiconTable:
-    """词块注册表：带版本的分类表 + 别名/合并映射，变更落账。
+    """词块注册表：带版本的分类表加别名与合并映射。
 
-    存储是工作态（JSON 原子写）；每一笔变更同时追加一条事件进
-    eventlog（instance=lexicon 的哈希链账本），账是另一重真相。
+    工作态以 JSON 原子写落盘；每笔变更同时向 eventlog（instance=lexicon 的哈希链账本）
+    追加一条事件，账本与工作态互为校验。
     """
 
     def __init__(self, path: str, eventlog, *, seed: bool = True):
@@ -134,11 +121,11 @@ class LexiconTable:
         return dict(self._data.get("merged", {}))
 
     def resolve(self, name: str):
-        """闭世界解析：现名直接命中；旧名经别名/合并链折到现名。
-        解析不到返回 None——调用方不得自行猜名。"""
+        """按注册表解析名字：现名直接命中，旧名沿别名与合并链折到现名。
+        解析不到返回 None，调用方不应自行猜测名字。链深上限 8 层，出现别名环时返回 None。"""
         seen = set()
         cur = name
-        for _ in range(8):  # 链深护栏：别名环不吊死
+        for _ in range(8):  # 链深上限：出现别名环时返回 None
             if cur in seen:
                 return None
             seen.add(cur)
@@ -177,7 +164,7 @@ class LexiconTable:
                  "created_at": now_iso()}
         merged_note = None
         if target is not None:
-            # 满员创建：新块进位，受害者并入新块（映射指过来，条目零改写）
+            # 满员创建：被合并块移出列表并记入别名/合并映射，条目标签不改写
             self._data["blocks"] = [b for b in blocks if b["name"] != target]
             self._data.setdefault("alias", {})[target] = name
             self._data.setdefault("merged", {})[target] = name
@@ -244,23 +231,25 @@ class LexiconTable:
         try:
             self.eventlog.append(kind, content, actor=actor, meta=meta, refs=refs)
         except Exception:
-            # 账本失败不回滚工作态（工作态已原子落盘），由调用方对账告警；
-            # 静默吞掉的是异常本身，不是账——账本断链会被 verify() 抓住。
+            # 记录失败不回滚工作态（工作态已原子落盘），由调用方核对并告警；
+            # 此处仅忽略异常本身，断链可由 verify() 发现。
             pass
 
 
 class LexiconAutonomy:
-    """骨架四步的机械半边：校验 → 登记 → （约束批准）→ 执行 → 记账。"""
+    """提案流程的机械部分：校验、登记、执行与记账；批准由约束通道完成。"""
 
     def __init__(self, table: LexiconTable, proposals, metrics=None):
         self.table = table
         self.proposals = proposals
         self.metrics = metrics
 
-    # ---------- 骨架：提案 + 机械校验 ----------
+    # ---------- 基本流程：提案 + 机械校验 ----------
 
     def validate(self, kind: str, payload: dict):
-        """纯机械校验，返回 (ok, reason)。不写任何状态。"""
+        """纯机械校验，返回 (ok, reason)，不写任何状态。算子未知或参数不合法时返回
+        (False, 原因)；名字形状不合法时由 _check_name_shape 抛 LexiconError，也在此
+        转为 (False, 原因)。"""
         if kind not in OPERATORS:
             return False, "未知算子 %r，只允许：%s" % (kind, " / ".join(OPERATORS))
         payload = payload or {}
@@ -283,7 +272,7 @@ class LexiconAutonomy:
                     return False, "词块已满（%d）：第 9 块必须附 merge_target" % MAX_BLOCKS
             elif kind == OPERATOR_RENAME:
                 old, new = payload.get("old"), payload.get("new")
-                self._check_name_shape(old)   # old 缺失/空白在此响亮失败，不许静默放过
+                self._check_name_shape(old)   # old 缺失或空白时直接抛出 LexiconError
                 self._check_name_shape(new)
                 new = new.strip()
                 if self.table.resolve(old) != old:
@@ -310,8 +299,8 @@ class LexiconAutonomy:
 
     def submit(self, kind: str, payload: dict, *, reason: str = "",
                actor: str = "llm") -> dict:
-        """骨架前两步：LLM 提案落地 → 机械校验把门；
-        不过校验的提案也留账（rejected + 理由），审计面完整。"""
+        """登记模型提案并做机械校验；校验不通过时把提案标记为 rejected 并记原因，
+        返回提案的最新状态。"""
         proposal = self.proposals.submit(kind, payload, reason=reason, actor=actor)
         ok, why = self.validate(kind, payload)
         if ok:
@@ -323,10 +312,14 @@ class LexiconAutonomy:
                 self.metrics.incr("lexicon_proposal_rejected")
         return self.proposals.get(proposal["id"])
 
-    # ---------- 骨架：执行（须先经约束通道批准） ----------
+    # ---------- 基本流程：执行（须先经约束通道批准） ----------
 
     def execute(self, proposal_id: str, *, actor: str = "llm") -> dict:
-        """骨架第三四步：约束通道批准过的提案才能执行；执行即落账。"""
+        """执行已获约束通道批准的提案，执行即落账。
+
+        提案不存在抛 ProposalError；状态不是 approved 抛出说明当前状态的 ProposalError；
+        批准后重新校验，失败（如并发改名）抛 LexiconError，不按旧状态执行。
+        """
         st = self.proposals.get(proposal_id)   # 闭世界：查无此 id 在这里抛 ProposalError
         if st.get("status") != STATUS_APPROVED:
             raise ProposalError(
@@ -334,7 +327,7 @@ class LexiconAutonomy:
         kind, payload = st["kind"], st.get("payload") or {}
         ok, why = self.validate(kind, payload)
         if not ok:
-            # 批准后世界变了（并发改名等）：响亮失败，不硬套
+            # 批准后状态已变（如并发改名）：直接失败，不按旧状态执行
             raise LexiconError("提案 %s 执行前校验失败：%s" % (proposal_id, why))
         if kind == OPERATOR_CREATE:
             result = self.table.create(payload["name"], code=payload.get("code"),
@@ -351,11 +344,11 @@ class LexiconAutonomy:
             self.metrics.incr("lexicon_executed")
         return final
 
-    # ---------- 冷却期（提案闸门，只在宿主 tidy 路径调用） ----------
+    # ---------- 冷却期（提案准入检查，只在宿主 tidy 路径调用） ----------
 
     @staticmethod
     def drift(prev_dist: dict, cur_dist: dict) -> float:
-        """全变差距离 TV = 0.5 * Σ|p−q|，键取并集。0=没漂，1=完全换血。"""
+        """全变差距离 0.5 * Σ|p−q|，键取两边并集。0 表示无漂移，1 表示分布完全不重叠。"""
         keys = set(prev_dist or {}) | set(cur_dist or {})
         return 0.5 * sum(abs(float((prev_dist or {}).get(k, 0.0))
                              - float((cur_dist or {}).get(k, 0.0))) for k in keys)
@@ -369,7 +362,7 @@ class LexiconAutonomy:
 
     @staticmethod
     def entropy(dist: dict) -> float:
-        """归一化熵 0~1（按非零块数 ln k 归一）；块数<2 时恒 0。"""
+        """归一化熵，取值 0~1（按非零块数的 ln k 归一）；非零块少于 2 个时返回 0。"""
         ps = [p for p in (dist or {}).values() if p > 0]
         if len(ps) < 2:
             return 0.0
@@ -378,9 +371,12 @@ class LexiconAutonomy:
 
     def should_propose(self, prev_dist: dict, cur_dist: dict, *,
                        now: float = None):
-        """冷却闸：①距上次表变更不足最小间隔 → 拒；②漂移不足阈值 → 拒。
-        「只在 tidy 时提案」是调用方纪律（本方法无从验证调用时机），
-        宿主把调用点钉死在 tidy 路径里，P10 前缀才不吃抖动。"""
+        """准入判断：距上次表变更不足 COOLDOWN_MIN_INTERVAL_S 或漂移低于 DRIFT_THRESHOLD 时
+        返回 (False, 原因)。
+
+        「只在 tidy 时提案」由调用方保证，本方法无法验证调用时机；表时间戳损坏时
+        跳过间隔判断，只按漂移判定。
+        """
         now = now if now is not None else datetime.datetime.now().timestamp()
         updated = self.table.updated_at
         if updated:
@@ -389,17 +385,17 @@ class LexiconAutonomy:
                 if now - last < COOLDOWN_MIN_INTERVAL_S:
                     return False, "冷却间隔未到（上次表变更 %s）" % updated
             except ValueError:
-                pass  # 表时间戳损坏不拦提案，漂移闸兜底
+                pass  # 表时间戳损坏时不拦截提案，由漂移条件判定
         if self.drift(prev_dist, cur_dist) < DRIFT_THRESHOLD:
             return False, "分布漂移未达阈值（TV=%.3f < %.2f）" % (
                 self.drift(prev_dist, cur_dist), DRIFT_THRESHOLD)
         return True, ""
 
-    # ---------- 退化守卫（P24 式告警的结构化出口） ----------
+    # ---------- 退化守卫（结构化告警出口） ----------
 
     def count_blocks(self, labels) -> dict:
-        """按条目现标签计数（只读不改）：解析得到现名，解析不到进未归档桶。
-        旧条目零改写的对偶：旧标签的账挂在映射链上，不回写条目。"""
+        """按条目现有标签计数（只读），解析到现名的计入对应块，解析不到的计入未归档桶。
+        条目上的旧标签不回写，旧标签通过映射链折算成现名。"""
         counts = {}
         for raw in labels:
             key = self.table.resolve(raw) or _UNRESOLVED
@@ -408,7 +404,12 @@ class LexiconAutonomy:
 
     def degradation_guard(self, counts: dict, recall_hits: dict = None,
                           *, now: datetime.datetime = None) -> list:
-        """机械判据产出结构化告警；内核不发通道——宿主拿去接 P24 式告警。"""
+        """按阈值产出结构化告警列表，本模块不负责发送，由宿主接入告警通道。
+
+        判据：空块超过宽限天数（block_starved）、单块占比过高（block_monopoly）、
+        条目数达标但零召回（recall_cold）、归一化熵过低（entropy_low）。
+        未归档桶不参与熵统计。建块时刻缺失或损坏时视为已过宽限期。
+        """
         now = now or datetime.datetime.now().astimezone()  # aware，与 now_iso 同轨
         recall_hits = recall_hits or {}
         alerts = []
@@ -422,7 +423,7 @@ class LexiconAutonomy:
                     created = parse_ts(b.get("created_at") or "")
                     aged = (now - created).days >= GUARD_STARVED_GRACE_DAYS
                 except ValueError:
-                    pass  # 建块时刻缺失/损坏按已过宽限算，宁告警不漏
+                    pass  # 建块时刻缺失或损坏时视为已过宽限期
                 if aged:
                     alerts.append({"code": "block_starved", "block": name,
                                    "detail": "条目数为 0 且已过 %d 天宽限" % GUARD_STARVED_GRACE_DAYS})

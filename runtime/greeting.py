@@ -2,14 +2,10 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""runtime.greeting —— 每日问候/好友问候/戳一戳（ 拆分自 coc_pc_napcat.py，2026-11-22）。
+"""每日问候、好友问候与戳一戳回复。
 
-函数体逐字节搬移（AST 比对与基准全等）。随迁模块级定义（仅问候区读写，
-load_state 不重绑定，随迁无分叉）：DAILY_GREET_USERS / last_greet_date /
-greeted_friends。（FRIEND_GREET_USER 2026-11-30 上移 runtime.config，改由
-.env 的 AGENT_FRIEND_GREET_QQ 配置，0=停用。）
-coc 经 from runtime.greeting import daily_greet_loop 回接（main 启动问候循环）；
-router.py 经 from runtime.greeting import handle_friend_add, handle_poke 回接。
+模块级状态 DAILY_GREET_USERS / last_greet_date / greeted_friends 仅由本模块读写，
+load_state 不会重绑定。好友问候对象由 runtime.config 的 AGENT_FRIEND_GREET_QQ 配置（0=停用）。
 """
 import asyncio
 import datetime
@@ -23,14 +19,14 @@ from runtime.onebot import _ws_alive, send_group_msg, send_private_msg
 from runtime.persona import PERSONA
 from runtime.state import get_ws
 
-# =====================【每日问候】=====================
-DAILY_GREET_USERS = []  # 登录时发送问候的对象（已停用）
+# ---------- 每日问候 ----------
+DAILY_GREET_USERS = []  # 登录时发送问候的对象（当前未启用）
 last_greet_date = ""  # 记录已发送日期，避免重启重复发送
 greeted_friends = set()  # 已发送过好友问候的用户集合，避免重复
 
 
 def generate_daily_greeting(user_id: int = 0) -> str:
-    """生成每日问候；对部署者和其他人各用一套态度（态度文案在人格配置里）"""
+    """生成每日问候文本；部署者与其他对象使用不同的态度文案（取自人格配置）。"""
     today = datetime.datetime.now().strftime("%Y年%m月%d日")
     attitude = "{{ATTITUDE_TO_OWNER}}" if user_id == DEVELOPER_QQ else "{{ATTITUDE_TO_OTHERS}}"
     prompt = (
@@ -59,8 +55,8 @@ def generate_daily_greeting(user_id: int = 0) -> str:
 
 
 async def send_daily_greetings():
-    """向特定用户发送AI生成的每日问候（每天只发一次）。
-    不绑定具体连接：通过当前可用通道发送，由 daily_greet_loop 负责在线判定。"""
+    """向 DAILY_GREET_USERS 逐个发送生成的问候，每天只发一次（按 last_greet_date 去重）。
+    不绑定具体连接：走当前可用通道，在线判定由 daily_greet_loop 负责。"""
     global last_greet_date
     today = datetime.datetime.now().strftime("%Y-%m-%d")
     if last_greet_date == today:
@@ -80,7 +76,7 @@ GREET_LOOP_INTERVAL = 300   # 每日问候轮询间隔（秒）
 
 
 async def daily_greet_loop():
-    """后台任务（进程级）：每天检查一次是否已发问候，通道在线时才发，离线就等下一轮。"""
+    """进程级后台任务：每 GREET_LOOP_INTERVAL 秒检查一次，当天未发且通道在线时才发送。"""
     while True:
         delay = GREET_LOOP_INTERVAL
         try:
@@ -88,7 +84,7 @@ async def daily_greet_loop():
                 if _ws_alive(get_ws()):
                     await send_daily_greetings()
                 else:
-                    delay = 30   # 通道还没连上，稍后再看
+                    delay = 30   # 通道未连接，稍后重试
         except Exception as e:
             log_msg(f"[问候] 轮询异常: {e}")
             delay = 60
@@ -96,7 +92,7 @@ async def daily_greet_loop():
 
 
 def generate_friend_greeting(phase: int) -> str:
-    """生成好友问候（phase=1:加好友后, phase=2:五分钟后）"""
+    """生成好友问候：phase=1 为加好友后，phase=2 为五分钟后的第二句。生成失败时取人格配置的回退文案。"""
     if phase == 1:
         prompt = (
             "你是{{AGENT_NAME}}，{{AGENT_BRIEF}}。一个人类刚加你为好友。\n"
@@ -127,7 +123,8 @@ def generate_friend_greeting(phase: int) -> str:
 
 
 async def handle_friend_add(ws, user_id: int):
-    """好友添加成功后发送问候，5分钟后再发一条（仅 AGENT_FRIEND_GREET_QQ 配置的对象触发）"""
+    """好友添加通过后发送问候，并在 5 分钟后补发第二句；同一 user_id 只处理一次。
+    仅对 AGENT_FRIEND_GREET_QQ 配置的对象触发。"""
     global greeted_friends
     if user_id in greeted_friends:
         return
@@ -144,10 +141,11 @@ async def handle_friend_add(ws, user_id: int):
 
 
 async def handle_poke(ws, poker_id: int, group_id: int):
-    """戳一戳回复：对部署者态度特殊，并回戳"""
+    """戳一戳回复：先按三种方式尝试回戳（send_poke / CQ 码 / group_poke），再发一条文字回复。
+    部署者与其他对象使用不同的回复文案。"""
     log_msg(f"[戳一戳] poker={poker_id} group={group_id}")
     if group_id:
-        # 回戳对方——尝试多种方式
+        # 回戳对方：依次尝试三种发送方式
         poke_sent = False
         # 方式1：直接调用 send_poke API（NapCat 专用）
         try:
@@ -196,7 +194,7 @@ async def handle_poke(ws, poker_id: int, group_id: int):
             except Exception as e:
                 log_msg(f"[回戳] 方式3 group_poke 失败: {e}")
         log_msg(f"[回戳] 最终结果: {'成功' if poke_sent else '全部失败'}")
-        # 文字回复（两套话术都在人格配置里）
+        # 文字回复（两套文案都在人格配置里）
         replies = [str(x) for x in PERSONA["poke_replies_owner" if poker_id == DEVELOPER_QQ
                                                 else "poke_replies_others"] if str(x).strip()]
         if replies:

@@ -2,7 +2,7 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""五接点验收：对应 spec/05-ports.md 各节。
+"""五接点测试：对应 spec/05-ports.md 各节。
 
 运行：python -m unittest discover -s tests -v   （工作目录为项目根）
 """
@@ -104,7 +104,7 @@ class TestEventsPort(Base):
         while (metrics.snapshot().get("ports_subscription_error", 0) < 1
                and time.time() < deadline):
             time.sleep(0.05)
-        sub.callback = good  # 炸过之后换好回调，线程必须还活着
+        sub.callback = good  # 回调抛出异常后替换为正常回调，订阅线程必须仍然存活
         try:
             log.append("message", "再来")
             self.assertTrue(done.wait(timeout=5.0), "异常回调杀死了订阅线程")

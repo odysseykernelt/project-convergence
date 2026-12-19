@@ -2,18 +2,10 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""runtime.space —— 私人空间（窗 / 纸 / 门 / 画）+ 时间胶囊日期卡。
+"""私人空间（窗 / 纸 / 门 / 画）与时间胶囊日期卡。
 
-自 coc_pc_napcat.py 机械搬移（ 批，2026-11-21），函数体逐行一致，仅新增：
-1) 顶部集中 import；
-2) 常量（SPACE_*/CAPSULE_CARD_FILE 等）经 from .config import * 取用
-  （原 __file__ 相对路径已在 config.py 改锚 PROJECT_ROOT，值不变）；
-3) VL 可用性判定 vision_enabled 已迁 runtime/vision.py（本模块 from-import）。
-
-留守 coc_pc_napcat.py 的相关函数（及原因）：
-- space_door_watch_loop：每轮读 coc 活全局 last_human_msg_ts；
-- _capsule_open_day_allowance：调 probe 单元的 _hb_state_load，且唯一调用方
-  run_idle_probe 因依赖 OneBot 发送留守 coc。
+本模块只负责机器人自身对这些文件的读写，外部观察直接查看 agent_space 目录，没有 HTTP 接口。
+门是进程内的软性检查（约束本进程的读写），不是操作系统权限。
 """
 import datetime
 import hashlib
@@ -37,14 +29,14 @@ from .config import (
     SPACE_PROMPT_TAIL, SPACE_RENDER_SCRIPT, SPACE_RENDER_TIMEOUT, SPACE_SKETCH_MAX_CHARS,
     SPACE_TMP_DIR, SPACE_WINDOW_FILE, VL_MODEL, VL_NUM_CTX,
     VL_TIMEOUT,
-)          # SPACE_*/CAPSULE_CARD_FILE/DEVELOPER_QQ/BJ_TZ/VL_*/OLLAMA_BASE
+)
 from .logging_sec import log_msg
 from .webfetch import now_bj_str
 from .vision import vision_enabled, preprocess_image_bytes, _clean_vl_output
 
-# ================= 私人空间（窗 / 纸 / 门 / 画） =================
-# 边界说明：这里只负责"机器人自己读写"；外部观察直接看 agent_space 目录（无 HTTP 接口）。
-# 门是软守卫（守卫本进程的读写），不是操作系统权限。
+# ---------- 私人空间（窗 / 纸 / 门 / 画） ----------
+# 边界说明：本模块只负责机器人自身的读写；外部观察直接查看 agent_space 目录（无 HTTP 接口）。
+# 门是进程内的软性检查（约束本进程的读写），不是操作系统权限。
 _SP_SPACE_LOCK = threading.Lock()
 _SP_ART_LOCK = threading.Lock()      # 同一时刻只允许一幅画在渲染
 _SP_AUTO_CLOSE_NOTICE = ""          # 自动关门后，下一次构建提示词时告知一次
@@ -59,7 +51,7 @@ def _space_ensure_dirs():
 
 
 def _space_atomic_write_bytes(path: str, data: bytes) -> bool:
-    """临时文件 + 原子替换；Windows 上被杀毒/索引占用时重试 3 次"""
+    """先写临时文件再原子替换；Windows 上被占用时最多重试 3 次，返回是否写入成功。"""
     _space_ensure_dirs()
     tmp = f"{path}.tmp{random.randint(0, 9999)}"
     last = None
@@ -85,7 +77,7 @@ def _space_atomic_write_text(path: str, text: str) -> bool:
 
 
 def _space_door_read() -> dict:
-    """读门状态；文件缺失/损坏/内容不可识别一律按"关"处理"""
+    """读门状态；文件缺失、损坏或字段不可识别时一律按关闭处理。"""
     default = {"open": False, "since": 0.0, "by": "", "reason": "默认关闭"}
     try:
         with open(SPACE_DOOR_FILE, "r", encoding="utf-8") as f:
@@ -117,7 +109,8 @@ def _space_door_ensure():
 
 
 def space_door_set(want_open: bool, reason: str = "", by: str = "ai") -> str:
-    """开门/关门。只允许本进程内部调用；最小停留时间防抖动。"""
+    """开关门并返回说明文本。只允许本进程内部调用；by != "system" 时受最小停留时间限制以防抖动。
+    状态写盘失败时不改变现状。"""
     global _SP_AUTO_CLOSE_NOTICE
     _space_door_ensure()
     cur = _space_door_read()
@@ -143,7 +136,7 @@ def _space_append_jsonl(path: str, obj: dict) -> bool:
             _space_ensure_dirs()
             if os.path.exists(path) and os.path.getsize(path) > SPACE_FILE_MAX_BYTES:
                 try:
-                    os.replace(path, path + ".1")     # 只留一份旧档，避免无限增长
+                    os.replace(path, path + ".1")     # 仅保留一份历史文件，避免无限增长
                 except Exception:
                     pass
             with open(path, "a", encoding="utf-8") as f:
@@ -155,7 +148,7 @@ def _space_append_jsonl(path: str, obj: dict) -> bool:
 
 
 def _space_tail(path: str, n: int) -> list:
-    """读最近 n 条；单行损坏跳过，不影响其他条目"""
+    """读最近 n 条记录；单行损坏时跳过，不影响其他条目。"""
     out = []
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -178,7 +171,7 @@ def _space_tail(path: str, n: int) -> list:
 
 
 def space_record_window(text: str, user_id: int, sender_name: str = "", group_id: int = 0):
-    """窗：只记部署者发来的内容；门关着就不采集（注意，这里静默跳过，不写任何东西）"""
+    """记录窗内容：只采集部署者发来的消息，门关闭时静默跳过，不写任何内容。"""
     if not text or not DEVELOPER_QQ:
         return
     try:
@@ -227,7 +220,7 @@ def _space_index_save(entries: list):
 
 
 def _space_p5_ready() -> bool:
-    """确保本地有 p5.js（没有则一次性下载到 vendor/）"""
+    """确保本地存在 p5.js；缺失时从 SPACE_P5_URLS 依次尝试下载一次到 vendor/。"""
     try:
         if os.path.exists(SPACE_P5_JS) and os.path.getsize(SPACE_P5_JS) > 100 * 1024:
             return True
@@ -250,7 +243,7 @@ def _space_file_uri(path: str) -> str:
 
 
 def _space_kill_tree(pid: int):
-    """Windows 上按进程树结束，避免超时后残留 headless Edge 占内存"""
+    """在 Windows 上按进程树结束进程，避免超时后残留 headless 浏览器占用内存。"""
     try:
         subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
                        capture_output=True, timeout=10)
@@ -259,7 +252,11 @@ def _space_kill_tree(pid: int):
 
 
 def _space_render_png(html_path: str, out_png: str) -> dict:
-    """调用独立渲染进程（进程级超时，避免 AI 代码死循环卡住主进程）"""
+    """调用独立渲染脚本把 HTML 渲染为 PNG，返回渲染脚本输出的 dict（含 ok / err）。
+
+    进程级超时：超过 SPACE_RENDER_TIMEOUT + 8 秒即结束进程树，避免生成的代码死循环
+    卡住主进程。
+    """
     proc = None
     try:
         proc = subprocess.Popen([sys.executable, SPACE_RENDER_SCRIPT, html_path, out_png],
@@ -288,7 +285,7 @@ def _space_render_png(html_path: str, out_png: str) -> dict:
 
 
 def _space_vl_describe(raw: bytes, hint: str = "") -> str:
-    """让本地视觉模型看一眼画好的图，返回一段自由描述"""
+    """调用本地视觉模型描述图片，返回不超过 400 字的自由描述；视觉模型不可用时返回说明文本。"""
     if not vision_enabled():
         return "（视觉模型不可用，这次没能看到画面）"
     b64, _ = preprocess_image_bytes(raw)
@@ -322,7 +319,11 @@ def _space_vl_describe(raw: bytes, hint: str = "") -> str:
 
 
 def space_draw_art(title: str, code: str, seed: int = 0) -> str:
-    """用 p5.js 画一张 512×512 静态图，存成单文件 PNG（源码/种子/参数写进图里）"""
+    """用 p5.js 把 code 渲染为 512×512 静态 PNG，返回说明文本。
+
+    源码、种子与生成时间写入 PNG 的 iTXt 元数据，可用 view_art 取回。门关闭、代码为空
+    或超长、p5.js 缺失、渲染失败、文件超限时直接返回对应说明，不落盘。
+    """
     if not _space_door_read()["open"]:
         return "门关着，现在画不了。想画就先调用 space_door 把门打开。"
     code = (code or "").strip()
@@ -376,7 +377,7 @@ def space_draw_art(title: str, code: str, seed: int = 0) -> str:
         img = Image.open(io.BytesIO(data))
         img.load()
         w, h = img.size
-        # 截图方式拿不到 JS 报错，用一个便宜的兜底：几乎纯色就提示它可能没画出东西
+        # 截图方式拿不到 JS 报错，改用低成本检测：画面接近纯色时提示可能未绘制
         try:
             _cols = img.convert("RGB").getcolors(maxcolors=1 << 20)
             if _cols:
@@ -492,12 +493,12 @@ def space_view_art(art_id: str, with_code: bool = False) -> str:
     return out
 
 
-# =====================【时间胶囊：房间里那张日期卡】=====================
+# ---------- 时间胶囊：日期卡 ----------
 CAPSULE_CARD_MAX_BYTES = 8192
 
 
 def _capsule_card() -> dict:
-    """读日期卡。只认状态字段；损坏、过大、未封存一律当作没有。"""
+    """读日期卡，只认已封存的卡；文件损坏、超过 CAPSULE_CARD_MAX_BYTES 或未封存时返回空 dict。"""
     try:
         if os.path.getsize(CAPSULE_CARD_FILE) > CAPSULE_CARD_MAX_BYTES:
             return {}
@@ -511,7 +512,7 @@ def _capsule_card() -> dict:
 
 
 def _capsule_open_date():
-    """日期卡上的开启日（date 对象）；解析失败返回 None"""
+    """返回日期卡上的开启日（date 对象）；无卡或解析失败返回 None。"""
     card = _capsule_card()
     if not card:
         return None
@@ -522,7 +523,7 @@ def _capsule_open_date():
 
 
 def capsule_prompt_line() -> str:
-    """注入给模型的一行日期卡说明：不含内容、不含容器路径、不含钥匙"""
+    """返回注入给模型的一行日期卡说明：不含卡片内容、容器路径与钥匙信息；无卡时返回空串。"""
     card = _capsule_card()
     if not card:
         return ""
@@ -541,7 +542,7 @@ def capsule_prompt_line() -> str:
 
 
 def space_prompt_block() -> str:
-    """注入主模型的私人空间状态：门关时只给门，不给窗/纸内容"""
+    """返回注入主模型的私人空间状态块；门关闭时只给门的状态，不含窗与纸的内容。"""
     global _SP_AUTO_CLOSE_NOTICE
     st = _space_door_read()
     out = ["\n\n【你的私人空间】"]

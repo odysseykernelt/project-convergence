@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Session & Project Memory",
+    "description": "Per-session working memory for DSH plus renameable project memory stores shared across agents in the same workspace.",
+    "detail": "README.md"
+  }
+}

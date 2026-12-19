@@ -2,26 +2,27 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""runtime.ep_game —— 《E.P》游玩记忆（正文读取 / 存档索引 /  泛化：档案卡+目录+账本）。
+"""runtime.text_game —— 文字游戏的游玩记忆与自主游玩：正文读取、存档索引、档案卡与归档记录。
 
-自 coc_pc_napcat.py 机械搬移（S5a 批，2026-11-21），函数体逐行一致，仅新增：
-1) 顶部集中 import；
-2) 常量 GAME_* 已迁 runtime/config.py（路径改锚 PROJECT_ROOT，值不变），import * 取用；
-3) 路径锚定：函数体沿用原 coc 的 __file__ 相对路径（game_memory.txt /
-   checkpoint_index.json 始终在项目根目录），故在模块级把 __file__ 覆盖指回
-   项目根下的 coc_pc_napcat.py——落点与拆分前逐字节一致（值不变）。
+剧本由部署者提供（GAME_SCRIPT_FILE，默认数据根目录下的 game_script.txt），
+游玩时由模型按剧本与进度逐幕推进，过程写入 game_memory.txt。
+模块级把 __file__ 指回项目根目录下的 coc_pc_napcat.py，使两个产物落在项目根目录。
 """
+import asyncio
 import datetime
 import hashlib
 import json
 import os
+import re
 import threading
 
 from .config import (
     DATA_ROOT,
     BJ_TZ, GAME_CHECKPOINT_CATALOG, GAME_LEDGER_FILE, GAME_PROFILE_ACTIVE_DAYS,
-    GAME_PROFILE_ENABLED,
-)          # BJ_TZ/GAME_PROFILE_ENABLED/GAME_PROFILE_ACTIVE_DAYS/GAME_LEDGER_FILE/GAME_CHECKPOINT_CATALOG
+    GAME_PROFILE_ENABLED, GAME_SCRIPT_FILE, GAME_SCRIPT_MAX_CHARS,
+    GAME_SESSION_MAX_TURNS, MODEL,
+)
+from .llm import llm_post
 from .logging_sec import log_msg
 from .paths import PROJECT_ROOT
 
@@ -32,13 +33,13 @@ _last_cp_hash = None               # checkpoint_index.json 内容指纹（None=�
 
 
 def read_game_memory(recent: int = 0, segment: int = 0, page: int = 0) -> str:
-    """读取游玩记忆正文 game_memory.txt（EP游玩过程记录+每场总结）。
+    """读取游玩记忆正文 game_memory.txt（游玩过程记录+每场总结）。
     recent>0 只取最后N行；segment=N 只读倒数第N段（按【索引锚点】切段，1=最新一段）；
     两者都不填时按页返回全文（每页约 150 行，page 从 1 开始，页尾会告知总页数）。"""
     try:
         path = os.path.join(DATA_ROOT, "game_memory.txt")
         if not os.path.exists(path):
-            return "（游玩记忆为空：你还没玩过《E.P》）"
+            return "（游玩记忆为空：你还没玩过）"
         with open(path, "r", encoding="utf-8") as f:
             lines = f.read().splitlines()
         if segment and segment > 0:
@@ -77,7 +78,7 @@ def read_game_memory(recent: int = 0, segment: int = 0, page: int = 0) -> str:
 
 def read_game_checkpoint() -> str:
     """读取存档索引 checkpoint_index.json（只含事实指针，极小，用于先定位再决定是否翻正文）"""
-    _sync_game_checkpoint_archive()   # ：顺手把最新存档归档进目录+账本（内容不变零写入）
+    _sync_game_checkpoint_archive()   # 同步最新存档到目录与记录（内容未变化时不写入）
     try:
         path = os.path.join(DATA_ROOT, "checkpoint_index.json")
         if not os.path.exists(path):
@@ -88,7 +89,7 @@ def read_game_checkpoint() -> str:
             return "（存档索引格式异常）"
         out = []
         if d.get("node_id"):
-            out.append(f"位置：{d['node_id']}（脚本 {d.get('script', '')}，第 {d.get('line', -1)} 行）")
+            out.append(f"位置：{d['node_id']}（剧本 {d.get('script', '')}，第 {d.get('line', -1)} 幕）")
         if d.get("what_happened"):
             out.append(f"上一段发生：{d['what_happened']}")
         if d.get("key_choices"):
@@ -106,20 +107,19 @@ def read_game_checkpoint() -> str:
         return f"读取失败：{e}"
 
 
-# ========= ：游戏记忆泛化（档案卡 + checkpoint 目录 + JSONL 账本）=========
-# 形态（对应 记忆系统设计）：
-#   · 档案卡：最近 GAME_PROFILE_ACTIVE_DAYS 天内玩过 → 注入一张 ~80 token 的小卡
-#     （累计场次 + 剧情推进指针）；超过窗口自动摘下，不占提示词。
-#     累计统计只依赖 checkpoint 的 session_no/segment 字段，不读 1.2MB 正文。
+# ---------- 游玩记忆（档案卡 + checkpoint 目录 + JSONL 记录） ----------
+# 结构：
+#   · 档案卡：最近 GAME_PROFILE_ACTIVE_DAYS 天内玩过时注入一张约 80 token 的卡片
+#     （累计场次 + 剧情推进指针）；超出窗口不再注入，不占提示词。
+#     累计统计只依赖 checkpoint 的 session_no/segment 字段，不读正文全文。
 #   · checkpoint 目录：存档内容变化时归档一份到 game_checkpoint_catalog.json
-#     （按 session_no 去重，同场次内容更新时整条替换），AI 可调 list_game_checkpoints 翻历史。
-#   · 账本：game_ledger.jsonl 只追加 {game_id, ts, event_type, payload}，
-#     永不注入，纯审计流水（按 session_no+checkpoint_ts 去重）。
-#   · 会话日记：不新增代码，AI 需要时自己走 write_note。
-#   · 零改动 ep_player：bot 侧只从现有产物（checkpoint_index.json）派生 + 归档。
-#   · 回退：GAME_PROFILE_ENABLED = False → 注入恢复旧 read_game_checkpoint 路径，归档停止。
+#     （按 session_no 去重，同场次内容更新时整条替换）。
+#   · 记录：game_ledger.jsonl 只追加 {game_id, ts, event_type, payload}，
+#     不注入，仅作审计（按 session_no+checkpoint_ts 去重）。
+#   · 会话日记：不新增代码，需要时走 write_note。
+#   · 回退：GAME_PROFILE_ENABLED = False 时不注入档案卡，归档同步停止。
 # （GAME_PROFILE_ENABLED / GAME_PROFILE_ACTIVE_DAYS / GAME_LEDGER_FILE /
-#   GAME_CHECKPOINT_CATALOG 已迁 runtime/config.py，import * 取用）
+#   GAME_CHECKPOINT_CATALOG / GAME_SCRIPT_FILE 定义在 runtime/config.py）
 
 
 def _load_game_checkpoint_raw() -> dict:
@@ -136,7 +136,7 @@ def _load_game_checkpoint_raw() -> dict:
 
 
 def _game_last_play_ts(d: dict):
-    """从存档 dict 推断最近游玩时间：ts 字段优先，checkpoint 文件 mtime 兜底；取不到返回 None。"""
+    """从存档 dict 推断最近游玩时间：ts 字段优先，取不到时回退到文件 mtime；都没有返回 None。"""
     ts = str(d.get("ts", "") or "").strip()
     if ts:
         try:
@@ -153,8 +153,8 @@ def _game_last_play_ts(d: dict):
 
 
 def game_profile_card() -> str:
-    """游戏档案卡：最近 GAME_PROFILE_ACTIVE_DAYS 天内玩过才返回内容（否则空串=不注入）。
-    每轮注入路径都会调用，先顺手做一次归档同步（内容不变零写入）。"""
+    """游戏档案卡：最近 GAME_PROFILE_ACTIVE_DAYS 天内玩过才返回内容（否则空串，表示不注入）。
+    注入路径每轮调用，先做一次归档同步（内容未变化时零写入）。"""
     if not GAME_PROFILE_ENABLED:
         return ""
     _sync_game_checkpoint_archive()
@@ -166,7 +166,7 @@ def game_profile_card() -> str:
         return ""
     if (datetime.datetime.now(BJ_TZ) - last).days >= GAME_PROFILE_ACTIVE_DAYS:
         return ""
-    lines = ["【E.P 游玩档案卡】（最近在玩的游戏；细节按需调 read_game_checkpoint / read_game_memory）"]
+    lines = ["【文字游戏档案卡】（最近在玩的游戏；细节按需调 read_game_checkpoint / read_game_memory）"]
     if d.get("ts"):
         lines.append(f"· 最近一次游玩：{d['ts']}")
     if d.get("session_no"):
@@ -180,7 +180,7 @@ def game_profile_card() -> str:
 
 
 def append_game_ledger(game_id: str, event_type: str, payload: dict) -> bool:
-    """账本只追加一条 {game_id, ts, event_type, payload}；永不注入，纯审计。"""
+    """只追加一条 {game_id, ts, event_type, payload} 记录；不参与注入，仅作审计。"""
     try:
         rec = {
             "game_id": str(game_id),
@@ -193,7 +193,7 @@ def append_game_ledger(game_id: str, event_type: str, payload: dict) -> bool:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         return True
     except Exception as e:
-        log_msg(f"[游戏账本] 写入失败：{e}")
+        log_msg(f"[游戏记录] 写入失败：{e}")
         return False
 
 
@@ -205,7 +205,7 @@ def _cp_cat_key(c: dict) -> str:
 
 
 def _ledger_has_checkpoint(session_no, checkpoint_ts: str) -> bool:
-    """账本里是否已有该 (session_no, checkpoint_ts) 的 checkpoint 事件（只读，不持锁）。"""
+    """记录里是否已有该 (session_no, checkpoint_ts) 的 checkpoint 事件（只读，不持锁）。"""
     if not os.path.exists(GAME_LEDGER_FILE):
         return False
     try:
@@ -230,8 +230,8 @@ def _ledger_has_checkpoint(session_no, checkpoint_ts: str) -> bool:
 
 
 def _sync_game_checkpoint_archive() -> None:
-    """checkpoint_index.json 内容变化时归档：目录一条（按 session_no 去重、整条替换）+ 账本一条。
-    内容未变化零写入（sha256 指纹短路）。注意：append_game_ledger 自带锁，
+    """checkpoint_index.json 内容变化时归档：目录一条（按 session_no 去重、整条替换）+ 记录一条。
+    内容未变化时零写入（sha256 指纹短路）。注意：append_game_ledger 自带锁，
     必须在 _GAME_ARCHIVE_LOCK 的 with 块之外调用（threading.Lock 不可重入）。"""
     global _last_cp_hash
     if not GAME_PROFILE_ENABLED:
@@ -277,7 +277,7 @@ def _sync_game_checkpoint_archive() -> None:
             if not _ledger_has_checkpoint(sn, str(d.get("ts", "") or "")):
                 need_ledger = True
         if need_ledger:
-            append_game_ledger("ep", "checkpoint_archived", {
+            append_game_ledger("text_game", "checkpoint_archived", {
                 "session_no": sn,
                 "checkpoint_ts": d.get("ts"),
                 "segment": d.get("segment"),
@@ -316,3 +316,166 @@ def list_game_checkpoints() -> str:
             "\n（要看某场细节 → read_game_memory(segment=N) 读对应正文段）"
     except Exception as e:
         return f"读取失败：{e}"
+
+
+# ---------- 自主游玩：读取剧本，逐幕推进 ----------
+PLAYING = False                    # 是否有一场正在后台运行
+_PLAY_LOCK = threading.Lock()
+
+_GAME_SYSTEM_PROMPT = (
+    "你在进行一场文字游戏。你同时是玩家和叙述者：依据剧本与已有进度续写下一幕，"
+    "再以第一人称做一个具体行动。不要跳出游戏，不要解释规则，不要向任何人提问。"
+    "只输出 JSON，不要代码块："
+    '{"scene":"本幕叙述，150-250字","action":"你采取的行动，一句话","what_happened":"本幕发生了什么，一句话"}'
+)
+
+
+def game_script_ready():
+    """剧本文件是否就绪；未就绪时返回 (False, 给模型的提示)。"""
+    if not os.path.exists(GAME_SCRIPT_FILE):
+        return False, (f"未配置游戏文件：把剧本文本放到 {GAME_SCRIPT_FILE}，"
+                       "或用环境变量 GAME_SCRIPT_FILE 指定路径。")
+    return True, ""
+
+
+def _read_script() -> str:
+    """读取剧本全文；超长时截断并注明。读取失败返回空串。"""
+    try:
+        with open(GAME_SCRIPT_FILE, "r", encoding="utf-8") as f:
+            text = f.read().strip()
+    except Exception as e:
+        log_msg(f"[文字游戏] 读取剧本失败：{e}")
+        return ""
+    if len(text) > GAME_SCRIPT_MAX_CHARS:
+        text = text[:GAME_SCRIPT_MAX_CHARS] + f"\n（剧本过长，只读前 {GAME_SCRIPT_MAX_CHARS} 字）"
+    return text
+
+
+def _read_memory_tail(limit: int = 1500) -> str:
+    """读取游玩记忆末尾若干字符，供逐幕推进时保持上下文。"""
+    try:
+        with open(os.path.join(DATA_ROOT, "game_memory.txt"), "r", encoding="utf-8") as f:
+            return f.read()[-limit:]
+    except OSError:
+        return ""
+
+
+def _append_memory(text: str) -> None:
+    """向 game_memory.txt 追加文本；写入失败只记日志。"""
+    try:
+        with _GAME_ARCHIVE_LOCK:
+            with open(os.path.join(DATA_ROOT, "game_memory.txt"), "a", encoding="utf-8") as f:
+                f.write(text)
+    except Exception as e:
+        log_msg(f"[文字游戏] 写入记忆失败：{e}")
+
+
+def _write_checkpoint(d: dict) -> None:
+    """原子写入 checkpoint_index.json（先写临时文件再替换）。"""
+    path = os.path.join(DATA_ROOT, "checkpoint_index.json")
+    tmp = path + ".tmp"
+    try:
+        with _GAME_ARCHIVE_LOCK:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(d, f, ensure_ascii=False, indent=1)
+            os.replace(tmp, path)
+    except Exception as e:
+        log_msg(f"[文字游戏] 写入存档失败：{e}")
+
+
+def _parse_turn(raw: str) -> dict:
+    """解析模型输出：优先 JSON，去掉代码块围栏；解析失败时整段当作叙述。"""
+    t = (raw or "").strip()
+    if t.startswith("```"):
+        t = re.sub(r"^```[a-zA-Z]*\s*", "", t)
+        t = re.sub(r"\s*```$", "", t).strip()
+    try:
+        d = json.loads(t)
+        if isinstance(d, dict):
+            return {
+                "scene": str(d.get("scene") or "").strip(),
+                "action": str(d.get("action") or "").strip(),
+                "what_happened": str(d.get("what_happened") or "").strip(),
+            }
+    except Exception:
+        pass
+    return {"scene": t, "action": "", "what_happened": t[:80]}
+
+
+def _run_session(resume: bool):
+    """在后台线程里跑一场：逐幕调用模型、追加正文、更新存档。返回 (ok, 说明)。"""
+    script = _read_script()
+    if not script:
+        return False, "游戏文件为空或读取失败。"
+    prev = _load_game_checkpoint_raw()
+    session_no = int(prev.get("session_no") or 0) + 1
+    segment = int(prev.get("segment") or 0) + 1
+    now = datetime.datetime.now(BJ_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    progress = ""
+    if resume and prev:
+        choices = prev.get("key_choices") or []
+        progress = (f"上次玩到：{prev.get('what_happened', '')}；"
+                    f"做过的选择：{'；'.join(choices) or '无'}")
+    _append_memory(f"\n\n【索引锚点 · 第{session_no}场】{now}\n")
+    choices, last, turns = [], "", 0
+    for i in range(1, GAME_SESSION_MAX_TURNS + 1):
+        messages = [
+            {"role": "system", "content": _GAME_SYSTEM_PROMPT},
+            {"role": "user", "content": (
+                f"【剧本】\n{script}\n\n"
+                f"【当前进度】第 {session_no} 场；{progress or '刚开始，从剧本开头进入'}\n\n"
+                f"【最近正文】\n{_read_memory_tail() or '（无）'}\n\n"
+                f"请续写第 {i} 幕。")},
+        ]
+        try:
+            data = llm_post({"model": MODEL, "messages": messages, "temperature": 0.8}, 100)
+            raw = (data.get("choices", [{}])[0].get("message", {}) or {}).get("content", "")
+        except Exception as e:
+            log_msg(f"[文字游戏] 第{i}幕调用失败：{e}")
+            break
+        turn = _parse_turn(raw)
+        if not turn["scene"]:
+            break
+        turns = i
+        last = turn["what_happened"] or turn["scene"][:80]
+        if turn["action"]:
+            choices.append(turn["action"])
+        _append_memory(f"— 第{i}幕 —\n{turn['scene']}\n（行动：{turn['action'] or '未记录'}）\n")
+        _write_checkpoint({
+            "node_id": f"scene_{i}",
+            "script": os.path.basename(GAME_SCRIPT_FILE),
+            "line": i,
+            "what_happened": last,
+            "key_choices": choices[-10:],
+            "attitude_changes": [],
+            "ts": datetime.datetime.now(BJ_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+            "segment": segment,
+            "session_no": session_no,
+        })
+    if not turns:
+        _append_memory("（这场没玩成，没有产生剧情）\n")
+        return False, "这场没玩成，没有产生剧情。"
+    _append_memory(f"【游玩总结】第{session_no}场共{turns}幕。{last}\n")
+    append_game_ledger("text_game", "session_done", {
+        "session_no": session_no, "turns": turns, "segment": segment,
+        "what_happened": last,
+    })
+    return True, f"第{session_no}场玩了{turns}幕，已写入 game_memory.txt。"
+
+
+async def play_session(resume: bool = True):
+    """启动一场自主游玩；同一时间只允许一场。返回 (ok, 说明)。
+
+    模型调用是阻塞的，放到线程池执行；调用方用 create_task 启动即可立即返回。
+    """
+    global PLAYING
+    with _PLAY_LOCK:
+        if PLAYING:
+            return False, "已经在玩了，这次不用再开。"
+        PLAYING = True
+    try:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, _run_session, bool(resume))
+    finally:
+        with _PLAY_LOCK:
+            PLAYING = False

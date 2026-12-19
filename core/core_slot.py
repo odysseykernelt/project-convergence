@@ -2,9 +2,9 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""CoreSlot（L3）：容量受限、整篇读写、rewrite-only。见 spec/03-core-slot.md
+"""CoreSlot（L3）：容量受限、整篇读写，仅支持整体重写。见 spec/03-core-slot.md
 
-M0 只实现 rewrite-only；update-in-place 与 commit 留待 M2。
+M0 只实现 rewrite-only；原地更新与 commit 留待 M2。
 """
 import hashlib
 import json
@@ -15,11 +15,14 @@ from .ids import now_iso, parse_ts
 
 
 class CoreSlotError(Exception):
-    """写入被拒绝（容量、无变化、碎片追加、版本冲突）"""
+    """写入被拒绝：超出容量、内容无变化、碎片追加或版本冲突。"""
 
 
 def _normalize_capacity(capacity) -> dict:
-    """统一容量口径：int 视为 chars；dict 取 {"chars", "items"}（均可缺省）。"""
+    """把容量参数统一为 {"chars": int, "items": int} 字典。
+
+    int 视为按字符计；dict 取 chars / items，至少给一项；None 或空 dict 抛 ValueError。
+    """
     if isinstance(capacity, dict):
         out = {}
         if capacity.get("chars") is not None:
@@ -38,9 +41,10 @@ class CoreSlot:
     def __init__(self, root: str, name: str, capacity=None,
                  policy: str = "rewrite-only", keep_versions: int = 20,
                  capacity_chars=None):
-        """capacity：int（按字符）或 {"chars": int, "items": int}（条目数=非空行数，
-        条目上限只对按行组织的槽位有意义）。capacity_chars= 是旧用法关键字，
-        等价 capacity=<int>，保留兼容。"""
+        """capacity 为 int（按字符）或 {"chars": int, "items": int}；条目数按非空行计，
+        条目上限只对按行组织的槽位有意义。capacity_chars= 为旧用法关键字，等价于
+        capacity=<int>，保留兼容。
+        """
         self.root = root
         self.name = name
         if capacity is None and capacity_chars is not None:
@@ -61,7 +65,7 @@ class CoreSlot:
 
     @property
     def capacity_chars(self):
-        """字符上限；未设 chars 的槽位返回 None（只有 items 上限）。"""
+        """返回字符上限；未设 chars 的槽位返回 None（只有条目上限）。"""
         return self.capacity.get("chars")
 
     def _check_capacity(self, content: str) -> None:
@@ -109,7 +113,11 @@ class CoreSlot:
 
     def write(self, content: str, actor: str, reason: str = "",
               base_version: int = None) -> dict:
-        """整篇重写。kwargs 与 spec/03 §2 的 opts 对应：actor/reason/base_version。"""
+        """整篇重写并返回写入结果；参数与 spec/03 §2 的 opts 对应（actor / reason / base_version）。
+
+        base_version 与当前版本不一致时抛 CoreSlotError；内容无变化、超出容量、在旧内容后
+        追加碎片也都会拒绝写入。
+        """
         if self.policy != "rewrite-only":
             raise CoreSlotError("M0 仅实现 rewrite-only，当前策略：%s" % self.policy)
 
@@ -206,10 +214,11 @@ class CoreSlot:
     # ---------- 历史 ----------
 
     def history(self, limit: int = 10) -> list:
-        """列出最近若干版的元信息（spec/03 §6：不读正文）。
+        """返回最近若干版的元信息，当前版在前、归档版在后。
 
-        只读 meta.json 与 meta_history.jsonl，永不打开 current.txt——
-        current.txt 被删/损坏时历史仍完整可列。当前版在前，归档版在后。"""
+        只读 meta.json 与 meta_history.jsonl，不打开 current.txt，因此正文被删或损坏时
+        历史仍可完整列出。
+        """
         meta = self._load_meta()
         out = []
         if meta.get("version"):
@@ -232,7 +241,7 @@ class CoreSlot:
                     try:
                         rows.append(json.loads(line))
                     except json.JSONDecodeError:
-                        continue   # 历史流水单行损坏跳过，不拖垮列表
+                        continue   # 单行损坏时跳过该行，不影响其余历史
         rows.sort(key=lambda r: r.get("version") or 0, reverse=True)
         out.extend(rows)
         return out[:max(0, limit)]

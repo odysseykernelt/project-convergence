@@ -2,28 +2,19 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""运行时退化监控（记录型，零 LLM）—— 退化监控设计文档落码。
-
-定位：结构化告警 家族的运行侧急诊灯。三种退化形态（周期重复/无周期洗牌/短语池重排）在生成文本里
-可机械测量：复读率 rep / 行词汇集中度 conc / MATTR(50)。先记录不切断；不进 L2（宪法①）、
-不进任何分数（防 Goodhart）；第一版无告警，跑两周看分布再定阈值。
-
-硬约束（验收条）：
-- 每行日志必带 len_tokens / len_bucket / seg_n / kind，缺字段=实现失败；
-- 短段不过滤：「好。/发。/好。」恰是头号退化形态（seg_n<4 但 rep>0.5 仍标 flag——
-  报告 "seg_n<4 只记录不判定"与 "短段正是要抓的"矛盾，按评审修正：flag 看 rep 绝对值）；
-- 分句两层切：全角标点 + 英文句点后跟空白（小数/版本号不被切碎）——8 条用例不过=分句废。
-"""
+"""运行时退化监控（只记录，不调用模型）。三种退化形态（周期重复、无周期洗牌、短语池重排）可机械测量：复读率 rep、行词汇集中度 conc、MATTR(50)。
+指标只落日志，不切断输出，也不参与任何打分；日志每行必带 len_tokens / len_bucket / seg_n / kind，flag 只看 rep 绝对值（>0.5 即标）。
+分句按全角标点切分，英文句点只在后跟空白时切分，避免切碎小数与版本号。"""
 import json
 import os
 import re
 from collections import Counter
 
 from runtime.config import DATA_ROOT
-# 落盘目录：c:\AGENT\logs\（不是 agent_memory/，不算存储文件，不破"不加第 10 文件"冻结线）
+# 落盘目录：DATA_ROOT/logs（不在 agent_memory/ 下，不计入存储文件数量约束）
 LOG_DIR = os.path.join(DATA_ROOT, "logs")
 
-# ===== 分句（报告 ，8 条用例先跑 selftest）=====
+# ---------- 分句 ----------
 _SEG_RE = re.compile(r"[^。！？!?…；;\n]+[。！？!?…；;]*")
 _EN_SPLIT = re.compile(r"(?<=[.!?])\s+")
 _TOK_RE = re.compile(r"[a-z]+|[\u4e00-\u9fff]")   # 英文整词 + 中文单字
@@ -44,7 +35,7 @@ def segments(text: str):
 
 
 def repetition_rate(text: str) -> float:
-    """重复 segment 的累计字符 / 全文字符（Holtzman 2019 repetition % 的 segment 级做法）"""
+    """重复 segment 的累计字符数除以全文字符数（Holtzman 2019 repetition 的 segment 级做法）。"""
     segs = segments(text)
     seen, hit = Counter(), 0
     for s in segs:
@@ -55,13 +46,13 @@ def repetition_rate(text: str) -> float:
 
 
 def concentration(segs) -> float:
-    """平均每行重复几次——抓「无周期洗牌」的唯一手段（洗牌时周期为零，conc 飙到 4+）"""
+    """平均每个 segment 出现的次数；无周期洗牌时周期为零，该值会显著升高。"""
     c = Counter(segs)
     return sum(c.values()) / len(c) if c else 1.0
 
 
 def mattr(toks, window: int = 50) -> float:
-    """移动平均类符比：窗口固定，跨文本长度可比（Covington & McFall 2010）"""
+    """移动平均类符比：固定窗口，使结果可跨文本长度比较（Covington & McFall 2010）。"""
     toks = list(toks)
     if not toks:
         return 1.0
@@ -74,7 +65,7 @@ def mattr(toks, window: int = 50) -> float:
 
 
 def len_tokens(text: str) -> int:
-    """est 口径：字数×1.5，与 MEM_TOKEN_TRIGGER 同一把尺（内部可比，勿跨系统解读）"""
+    """估算 token 数：字符数乘 1.5，与 MEM_TOKEN_TRIGGER 使用同一估算标准，仅用于内部比较。"""
     return int(len(text or "") * 1.5)
 
 
@@ -83,7 +74,7 @@ def len_bucket(n: int) -> str:
 
 
 def tool_repeat_flag(names) -> bool:
-    """同工具连续调用 ≥3 次 = 工具循环信号（3.3.d 只管反复被拒，「反复成功调用」没人管）"""
+    """同一工具连续调用达到 3 次即判为工具循环信号。"""
     run, last = 1, None
     for n in names or []:
         if n == last:
@@ -134,7 +125,7 @@ def log_metrics(m: dict) -> str:
 
 
 def observe(text: str, kind: str = "reply", tools=None, recall_ids=None) -> dict:
-    """统一入口：算指标 → 落日志 → 返回摘要（调用方打 log_msg）"""
+    """一次算完所有指标：计算指标、写入日志文件并返回该指标字典，由调用方决定是否打日志。"""
     _LOG_SEQ[0] += 1
     m = compute_metrics(text, kind=kind,
                         call_id=f"{_LOG_SEQ[0]:06d}", tools=tools, recall_ids=recall_ids)
@@ -148,7 +139,7 @@ def summarize(m: dict) -> str:
             f"flag={m['flag']} tool_rep={m['tool_repeat_flag']}")
 
 
-# ===== 自测：报告  的 8 条分句用例 + 复读验收（没跑这几条就不算实现完）=====
+# ---------- 自测：分句用例与复读检测 ----------
 _CASES = [
     ("好。发。好。", 3),
     ("这是一句没有标点的中文回复它很长很长", 1),

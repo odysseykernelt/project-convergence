@@ -1,0 +1,45 @@
+{
+  "name": "dsh-convergence-memory",
+  "version": "0.1.0",
+  "private": false,
+  "type": "module",
+  "license": "MPL-2.0",
+  "description": "DSH memory stores: per-session working memory, renameable shared project memory bound to a project folder, and importable persona memory.",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "dsh-plugin",
+    "project-convergence",
+    "memory",
+    "session"
+  ],
+  "exports": {
+    ".": "./lib/index.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "lib/**",
+    "python/**",
+    "locale/**",
+    "cordis.patch.yml",
+    "README.md",
+    "icon.svg",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": ">=0.2.1-rc.1 <0.3.0-0"
+  }
+}

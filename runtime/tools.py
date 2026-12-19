@@ -2,24 +2,13 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""runtime.tools —— DeepSeek Function Calling 工具 schema + 视频解析工具（ 拆分，2026-11-22）。
-
-从 coc_pc_napcat.py 机械搬出，逻辑零改动（拆分批禁改行为）。承载：
-  - SEARCH_TOOLS（全量工具 schema：搜索/笔记/记忆/空间/游戏/梦境/账本锚/锚演化等 30+ 项）
-  - BILI_TOOLS + _BILI_TOOL_NAMES（B站域 schema，命名集合供 ops 分发/启动一致性检查）
-  - _analyze_video_get_whisper + analyze_video（视频转写工具，yt_dlp/faster_whisper 可选依赖
-    的 try-import 随迁——同一进程内模块导入幂等，结果与原 coc 顶部判断必然一致）
-  - _whisper_model_cache（仅 analyze 区引用，随迁）
-  - _NOTE_REQUEST_HINTS / _is_importante_request / _is_note_request（零调用者疑似死代码，
-    照搬不删，待  工具循环搬迁时统一核定）
-
-对外符号：SEARCH_TOOLS / BILI_TOOLS / _BILI_TOOL_NAMES / analyze_video / analyze 系三件套。
-ops.py 经 from runtime.tools import SEARCH_TOOLS, BILI_TOOLS 取用（单向，无环）。
-"""
+"""Function Calling 工具 schema 与视频解析工具。
+SEARCH_TOOLS 为全量工具 schema；BILI_TOOLS 与 _BILI_TOOL_NAMES 是 B 站域的定义与名称集合，供 ops 分发与启动一致性检查使用。
+analyze_video 做视频转写，依赖 yt_dlp 与 faster_whisper，缺失时返回降级提示；ops.py 单向引用本模块。"""
 import os
 import re
 
-# 视频解析依赖（可选，缺失时 analyze_video 工具会明确返回降级）——原 coc 顶部 try-import 随迁
+# 视频解析依赖（可选，缺失时 analyze_video 返回明确的降级提示）
 try:
     import yt_dlp as _yt_dlp
     _YTDLP_OK = True
@@ -33,7 +22,7 @@ except ImportError:
 _whisper_model_cache = {}
 
 from runtime.logging_sec import log_msg
-from runtime.notes import NOTE_MAX_CHARS, IMPORTANTE_MAX_CHARS, TXT_FULL_READ_MAX_CHARS  # schema 字数钳制说明用（ 补：moverange 清单 3 名）
+from runtime.notes import NOTE_MAX_CHARS, IMPORTANTE_MAX_CHARS, TXT_FULL_READ_MAX_CHARS  # schema 字数上限说明使用
 from runtime.bili_host import _bili_tool_execute, _is_bili_url
 from runtime import persona  # 人格层：称呼词表 / 占位符值
 
@@ -151,7 +140,7 @@ SEARCH_TOOLS = [
         "function": {
             "name": "read_game_memory",
             "description": (
-                "读取你的游玩记忆正文 game_memory.txt——你自己玩视觉小说《E.P》的过程记录，"
+                "读取你的游玩记忆正文 game_memory.txt——你自己玩文字游戏的过程记录，"
                 "每场游玩末尾有【游玩总结】。它独立于其他所有记忆单独存放。"
                 "不带参数时返回第 1 页（每页约150行），页尾会告知总页数，"
                 "想接着读就再调 page=2、3……直到最后一页，可以连续翻完全文。"
@@ -188,7 +177,7 @@ SEARCH_TOOLS = [
         "function": {
             "name": "list_game_checkpoints",
             "description": (
-                "列出 E.P 游戏的全部历史存档目录（每场一行：第几场、时间、上次玩到什么、对应正文第几段）。"
+                "列出文字游戏的全部历史存档目录（每场一行：第几场、时间、上次玩到什么、对应正文第几段）。"
                 "想回忆更早的剧情进度、或部署者问起某场游戏时，先调它定位场次，"
                 "再按 segment 调 read_game_memory(segment=N) 读那一场的正文。"
             ),
@@ -201,8 +190,8 @@ SEARCH_TOOLS = [
             "name": "source_ledger_stats",
             "description": (
                 "查询来源账本 source_ledger.jsonl 的统计：视觉识别（图片下载/本地 Ollama/云端接口）"
-                "与游戏控制（插件动作/状态读取）各接口的调用次数、失败次数、失败率和最近一次失败原因。"
-                "怀疑图片识别没反应、游戏没推进、接口异常时，先调它看真实流水，再回答，不要凭空猜。"
+                "等各来源、各接口的调用次数、失败次数、失败率和最近一次失败原因。"
+                "怀疑图片识别没反应、接口异常时，先调它看真实流水，再回答，不要凭空猜。"
             ),
             "parameters": {
                 "type": "object",
@@ -217,19 +206,19 @@ SEARCH_TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "play_ep",
+            "name": "play_game",
             "description": (
-                "启动并自主游玩视觉小说《E.P》——由独立游玩模块接管：直接读游戏的结构化剧情状态推进对话，"
-                "只在遇到选项/卡住时才识别一次画面，选择由你自己决定；结束时自动写入游玩记忆 game_memory.txt。"
-                "部署者说“你去玩吧/去玩会儿E.P”、或你自己想玩时说一声并调用它。"
-                "调用后立即返回，游戏在后台进行，你仍然可以和部署者正常聊天。单次会有限时与步数上限。"
+                "启动并自主游玩一个文字游戏：读取配置的剧本文件（GAME_SCRIPT_FILE），"
+                "由模型按剧本与已有进度逐幕推进并自行做出选择，结束时自动写入游玩记忆 game_memory.txt。"
+                "部署者说“你去玩吧/去玩会儿游戏”、或你自己想玩时说一声并调用它。"
+                "调用后立即返回，游戏在后台进行，你仍然可以和部署者正常聊天。单次有幕数上限。"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "resume": {
                         "type": "boolean",
-                        "description": "true=从专用快存槽读档，接着上次的进度玩；false/省略=从标题重新进",
+                        "description": "true=接着上次的存档继续；false/省略=从剧本开头重新开始",
                     },
                 },
                 "required": [],
@@ -907,8 +896,8 @@ SEARCH_TOOLS = [
     },
 ]
 
-# =====================【B站工具定义（bili 域）】=====================
-# 行为准则体例改写自 dsh-bili-eyes（bili 模块设计约定 授权改动点）：素材/人格锚/记想法三条写进工具描述。
+# ---------- B站工具定义（bili 域） ----------
+# 行为准则体例参考 dsh-bili-eyes：素材、人格锚、记想法三条写入工具描述。
 BILI_TOOLS = [
     {
         "type": "function",
@@ -1145,7 +1134,7 @@ _BILI_TOOL_NAMES = frozenset(t.get("function", {}).get("name", "") for t in BILI
 
 
 def _analyze_video_get_whisper(model_size: str = "small"):
-    """懒加载并缓存 faster-whisper 模型（单例，避免每次调用都重新加载）。"""
+    """按 model_size 懒加载 faster-whisper 模型并缓存；依赖不可用或加载失败时返回 None。"""
     key = f"{model_size}|cpu|int8"
     if key in _whisper_model_cache:
         return _whisper_model_cache[key]
@@ -1161,12 +1150,15 @@ def _analyze_video_get_whisper(model_size: str = "small"):
 
 
 def analyze_video(url: str, need_visual: bool = False) -> str:
-    """解析视频 URL，返回平台元数据 + 带时间戳的转写（可选画面理解）。"""
+    """解析视频 URL，返回平台元数据与带时间戳的转写；need_visual 为 True 时附带画面理解。
+
+    URL 为空或缺依赖时返回提示文本，不抛异常。
+    """
     if not url or not url.strip():
         return "⚠️ analyze_video 需要提供 url 参数"
     url = url.strip()
 
-    # B站链接分流（bili 模块设计约定）：B站链接改走原生链路 bili.watch.look()，其余平台原逻辑不动
+    # B站链接分流：B站链接走原生链路 bili.watch.look()，其余平台走原逻辑
     if _is_bili_url(url):
         res = _bili_tool_execute("bili_look", {"url": url, "detail": "med"})
         return str(res or "")
@@ -1317,7 +1309,7 @@ def analyze_video(url: str, need_visual: bool = False) -> str:
 
 
 def _refresh_note_hints(p):
-    """换人格后按新的笔记簿叫法重取（persona.on_change 在切换时调用）。"""
+    """按新人格的笔记簿名称与别名重建 _NOTE_REQUEST_HINTS；由 persona.on_change 在切换时调用。"""
     global _NOTE_REQUEST_HINTS
     _NOTE_REQUEST_HINTS = ((p["notebook_name"],) + tuple(p["notebook_aliases"])
                            + ("记一条", "记一笔", "写一条", "写一笔", "记录下来", "记下来", "写下来", "记录一下"))

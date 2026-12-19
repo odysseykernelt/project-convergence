@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Memory Tuning",
+    "description": "Manage memory stores and tune memory settings from DSH Settings: bind project folders, import persona Markdown files, rename stores by double-clicking. Changes apply on the next turn.",
+    "detail": "README.md"
+  }
+}

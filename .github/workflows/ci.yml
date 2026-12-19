@@ -1,0 +1,40 @@
+# 最小 CI：Python 3.12 + Node 22，只跑仓库现有测试套件。
+# 当前只验证 windows-latest；跨平台（ubuntu/macos）与矩阵扩展未启用。
+name: ci
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  tests:
+    runs-on: windows-latest
+    env:
+      PYTHONIOENCODING: utf-8
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Python runtime tests (repo root)
+        run: python -m unittest discover -s tests
+
+      - name: Node tests (memory plugin)
+        run: node --test "dsh-convergence-memory/tests/*.test.mjs"
+
+      - name: Python bridge tests (memory plugin)
+        run: python dsh-convergence-memory/tests/test_bridge.py
+
+      - name: Node tests (tuner plugin)
+        run: node --test "dsh-convergence-tuner/tests/*.test.mjs"
+
+      - name: Python wiring tests (tuner plugin)
+        run: python dsh-convergence-tuner/tests/test_tuning_wiring.py

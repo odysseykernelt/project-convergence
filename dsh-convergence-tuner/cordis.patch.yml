@@ -1,0 +1,7 @@
+# dsh-convergence-tuner 插件包。
+# 在 DSH 设置里注册「收敛调参」分区，调参请求经 Python 桥转给
+# project-convergence 的约束层（ConstraintPort / ConstraintLayer）。
+- insert:
+    - id: dsh-convergence-tuner
+      name: dsh-convergence-tuner
+      config: {}

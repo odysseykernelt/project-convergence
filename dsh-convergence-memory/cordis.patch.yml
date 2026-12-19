@@ -1,0 +1,6 @@
+# dsh-convergence-memory 插件包。
+# 每个 DSH 会话一个工作记忆库；按会话工作目录绑定可重命名的共享项目记忆库。
+- insert:
+    - id: dsh-convergence-memory
+      name: dsh-convergence-memory
+      config: {}

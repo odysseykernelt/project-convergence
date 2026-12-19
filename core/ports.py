@@ -2,20 +2,9 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""五接点：内核不发前端，发接点；前端按宿主各自装配。见 spec/05-ports.md
-
-| 接点 | 方向 | 内容 |
-|---|---|---|
-| 事件流 EventsPort | 读 | L0 账本，游标+过滤+订阅 |
-| 状态视图 StatePort | 读 | 分层只读 API（L0/L1/L3 计数与投影） |
-| 待决提案 ProposalsPort | 读 | pending 提案清单 |
-| 约束写入 ConstraintPort | 写 | pin/否决/批准/滑杆 → 约束层（唯一写通道） |
-| 指标快照 MetricsPort | 读 | 计数器 + 完整性 + 分层规模 |
-
-封装规则：①模块内部随便改，接点契约带版本（PORTS_SCHEMA_VERSION，
-改字段语义必须升版并写迁移说明）；②写只走约束通道。
-所有出参顶层都带 schema_version，前端据此判断契约。
-"""
+"""五个接点：内核不直接对接前端，只暴露接点，由宿主各自装配。见 spec/05-ports.md
+EventsPort（读，L0 游标 + 过滤 + 订阅）、StatePort（读，分层只读 API）、ProposalsPort（读，pending 提案）、ConstraintPort（写，pin / 否决 / 批准 / 滑杆，唯一写通道）、MetricsPort（读，计数器与分层规模）。
+契约版本为 PORTS_SCHEMA_VERSION，改字段语义必须升版并写迁移说明；所有出参顶层带 schema_version。"""
 import threading
 
 from .constraints import ConstraintLayer
@@ -24,10 +13,10 @@ from .ids import now_iso
 PORTS_SCHEMA_VERSION = 1
 
 
-# ============ 指标：线程安全计数器注册表 ============
+# ---------- 指标：线程安全计数器注册表 ----------
 
 class Metrics:
-    """内核侧零依赖计数器（宿主可把 _ctr/cache_hit 等喂进来）。"""
+    """内核侧零依赖计数器，宿主可把自身的计数（_ctr、cache_hit 等）写入这里。"""
 
     def __init__(self):
         self._lock = threading.Lock()
@@ -46,11 +35,11 @@ class Metrics:
             return dict(sorted(self._counters.items()))
 
 
-# ============ 接点一：事件流（游标 + 过滤 + 订阅） ============
+# ---------- 接点一：事件流（游标 + 过滤 + 订阅） ----------
 
 class EventsPort:
-    """游标 = 已读记录条数（L0 只追加，条数单调不减）。
-    过滤不影响游标推进：被滤掉的事件同样计入 cursor，不积压。"""
+    """游标为已读记录条数（L0 只追加，条数单调不减）。
+    过滤不影响游标推进：被滤掉的事件同样计入 cursor，不会积压。"""
 
     def __init__(self, eventlog, metrics: Metrics = None):
         self.eventlog = eventlog
@@ -85,8 +74,10 @@ class EventsPort:
 
 
 class Subscription:
-    """轮询式订阅：后台线程按间隔查新事件并回调。内核不发推送，
-    前端宿主愿意用长轮询/WebSocket 是它自己的事。"""
+    """轮询式订阅：后台线程按间隔取新事件并回调。
+
+    内核不主动推送，前端可选长轮询或 WebSocket 自行实现，poll_seconds 下限 0.2 秒。
+    """
 
     def __init__(self, port: EventsPort, callback, poll_seconds: float,
                  metrics: Metrics = None):
@@ -118,16 +109,16 @@ class Subscription:
                     self._cursor = page["cursor"]
                     if page["events"]:
                         self.callback(page["events"], page["cursor"])
-            except Exception as exc:  # 回调/读账异常不杀订阅线程
+            except Exception as exc:  # 回调或读取异常不终止订阅线程
                 if self.metrics:
                     self.metrics.incr("ports_subscription_error")
                 print("[ports] 订阅回调异常：%s" % exc, flush=True)
 
 
-# ============ 接点二：状态视图（分层只读） ============
+# ---------- 接点二：状态视图（分层只读） ----------
 
 class StatePort:
-    """分层只读 API。本类没有任何写方法——视图永不自存状态。"""
+    """分层只读 API，无任何写方法，视图不保存状态。"""
 
     def __init__(self, eventlog, summaries=None, slots=None):
         self.eventlog = eventlog
@@ -153,8 +144,8 @@ class StatePort:
         return self.eventlog.get(record_id)
 
     def l1_window(self, max_chars: int = 3600, days: int = 14):
-        """注入投影：展示「此刻会被注入哪些摘要」，不改变任何存储。
-        出参 {"schema_version", "items", "max_chars", "days"}。"""
+        """注入投影：列出当前会被注入的摘要，不改变任何存储。
+        返回 {"schema_version", "items", "max_chars", "days"}。"""
         items = []
         if self.summaries is not None:
             items = self.summaries.select_for_injection(max_chars=max_chars, days=days)
@@ -162,7 +153,7 @@ class StatePort:
                 "max_chars": max_chars, "days": days}
 
     def core(self, name: str):
-        """核心槽只读投影；槽不存在返回 None，存在时顶层带 schema_version。"""
+        """返回核心槽的只读投影；槽不存在时返回 None，存在时顶层带 schema_version。"""
         slot = self.slots.get(name)
         if slot is None:
             return None
@@ -171,7 +162,7 @@ class StatePort:
         return out
 
 
-# ============ 接点三：待决提案（读） ============
+# ---------- 接点三：待决提案（读） ----------
 
 class ProposalsPort:
     def __init__(self, store):
@@ -189,7 +180,7 @@ class ProposalsPort:
         return self.store.get(proposal_id)
 
 
-# ============ 接点四：约束写入（唯一写通道） ============
+# ---------- 接点四：约束写入（唯一写通道） ----------
 
 class ConstraintPort:
     def __init__(self, layer: ConstraintLayer):
@@ -219,7 +210,7 @@ class ConstraintPort:
                 "policies": self.layer.policy_snapshot()}
 
 
-# ============ 接点五：指标快照 ============
+# ---------- 接点五：指标快照 ----------
 
 class MetricsPort:
     def __init__(self, metrics: Metrics = None, logs=None, state: StatePort = None):
@@ -249,10 +240,10 @@ class MetricsPort:
         return out
 
 
-# ============ 门面：五接点一次装配 ============
+# ---------- 门面：五接点一次装配 ----------
 
 class Ports:
-    """宿主侧单一 import 面。内核内部模块怎么改，契约只看这里的出参版本。"""
+    """宿主侧的统一导入入口；内核内部模块变动时，契约以这里的出参版本为准。"""
 
     def __init__(self, eventlog, *, summaries=None, slots=None, proposals=None,
                  constraints: ConstraintLayer = None, metrics: Metrics = None,

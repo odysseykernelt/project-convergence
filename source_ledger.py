@@ -3,12 +3,11 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """
-来源账本（source_ledger.jsonl）
-==============================
-把每一次「外部接口调用」的成败落成一行 JSON，只追加、不覆盖、不自动清理。
-目前接入两类来源：
-  vision  —— 图片下载 / 本地 Ollama 视觉识别 / 云端视觉接口
-  game    —— E.P 游戏控制（插件 HTTP 动作、结构化状态读取、画面识别兜底）
+外部接口调用记录（source_ledger.jsonl）。
+
+每次外部接口调用写一行 JSON，只追加，不覆盖，不自动清理。
+来源类型：vision（图片下载、本地 Ollama 视觉识别、云端视觉接口）、
+game（文字游戏的模型调用与状态读写）。
 
 单条记录字段：
   ts        北京时间字符串
@@ -20,9 +19,9 @@
   error     失败详情（截断）
 
 用途：
-  1. 失败时给模型注入明确的报错文本，避免它对着"没返回"硬编故事；
-  2. 每次构建 Prompt 时读取账本末尾的异常，作为上下文；
-  3. stats_text() 统计各接口报错频次，已开放成工具由模型自行查询。
+  1. 失败时把明确的报错文本注入提示词，避免模型对空结果编造内容；
+  2. 构建提示词时读取记录末尾的异常，作为上下文；
+  3. stats_text() 统计各接口报错频次，已作为工具开放给模型查询。
 """
 
 import os
@@ -45,13 +44,13 @@ _lock = threading.Lock()
 
 
 def _bj_now() -> str:
-    """账本内统一用北京时间"""
+    """返回当前北京时间字符串，时间字段统一使用该格式。"""
     return (datetime.datetime.utcnow() + datetime.timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def record(source: str, endpoint: str, ok: bool, content: str = "",
            error: str = "", http_status=None) -> dict:
-    """追加一条记录。绝不抛异常（账本坏了不能影响主流程）。"""
+    """追加一条记录并返回该记录。写入失败时静默忽略，不向调用方抛异常。"""
     rec = {
         "ts": _bj_now(),
         "source": source,
@@ -71,7 +70,7 @@ def record(source: str, endpoint: str, ok: bool, content: str = "",
 
 
 def _tail_lines(n: int) -> list:
-    """只读文件末尾约 256KB，避免账本变长后每次全量读取"""
+    """读取文件末尾约 256KB 的最后 n 行，避免文件变长后每次全量读取。"""
     if not os.path.exists(LEDGER_FILE):
         return []
     try:
@@ -110,14 +109,14 @@ def _within(rec: dict, minutes: int) -> bool:
 
 
 def recent_errors(limit: int = 5, minutes: int = 120) -> list:
-    """取账本末尾的失败记录（默认最近 2 小时、最多 5 条），供 Prompt 注入"""
+    """返回末尾的失败记录（默认最近 120 分钟、最多 5 条），供提示词注入使用。"""
     recs = _parse(_tail_lines(_RECENT_LINES))
     fails = [r for r in recs if r.get("status") == "fail" and _within(r, minutes)]
     return fails[-limit:]
 
 
 def prompt_block(limit: int = 5) -> str:
-    """构建 Prompt 时附加的「来源账本异常」段落：有异常列异常，没异常也明确写出来"""
+    """返回提示词中「来源账本异常」段落的文本；无异常时也明确写出无失败记录。"""
     try:
         fails = recent_errors(limit=limit)
     except Exception:
@@ -136,7 +135,7 @@ def prompt_block(limit: int = 5) -> str:
 
 
 def stats_text(minutes: int = 0) -> str:
-    """统计各接口的报错频次，返回可直接给模型看的文本"""
+    """按来源与接口统计调用次数和失败次数，返回可直接放入提示词的文本。"""
     recs = _parse(_tail_lines(_STATS_LINES))
     recs = [r for r in recs if _within(r, minutes)]
     if not recs:

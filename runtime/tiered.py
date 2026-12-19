@@ -2,37 +2,12 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""runtime.tiered —— 异步分层记忆引擎（ 拆分，2026-11-22）。
+"""runtime.tiered —— 异步分层记忆引擎。
 
-从 coc_pc_napcat.py 机械搬出，逻辑零改动（拆分批禁改行为）。承载：
-  - 常量区（TIERED_MEMORY_ENABLED / MEM_* / ENTRY_* / DECAY_* / VERIFY_* / L3_CORE_DEFAULT）
-  - 反义防并机械守卫（_NEG_TOKENS / _anti_merge_guard， 第 15 条的代码层兜底）
-  - MEM_TIDY_PROMPT / PROMPT_VERSION / F 钳制（MEM_TIDY_MAX_ITEMS / TIDY_FAIL_MAX）
-  - 改动条例暴露账本（CHANGELOG_* / _changelog_*，read_changelog 三通道）
-  - AsyncTieredMemory 类（L0 流水账 / L2 长期 / L3 核心 / tidy / verify / decay / recall / R1 记账）
-  - tiered_memory 实例 + 结构化告警 治理告警（_MEM_HEALTH / _memory_health_check）
-  - QA 摘要区（QA_SUMMARY_PROMPT / QA_ROLLING_SUMMARY_PROMPT / QA_SUMMARY_FILE /
-    load_qa_summary_file / save_qa_summary_file）
-  - 人格锚区（preface/rules/profile 三文件 + rewrite_preface/profile/rules 工具实现）
-  - recall_memory / recall_sunk / RECONSOLIDATE_HITS
-  - revoke_source / read_revoke_log（REVOKE_LOG_FILE 迁 runtime/config.py：与 ops 的
-    _revoke_state_fragment 双消费，放公共 config 防分叉）
-  - summarize_qa_memory / maybe_summarize_memory / clear_qa_summary
-  - （2026-11-23，）：L3 guard（facts 满拒增+90% 预警）。CoreSlot 双写镜像已于 2026-11-29
-    按 到期裁定撤回（撤接线、镜像目录移入备份；runtime/conv_core.py 保留，/ 仍用其 ID 与链函数）
-  - （2026-11-23，）：L0 带 ID（≥10 位 hex+碰撞检测）+ 逐行哈希链镜像 L0_events.jsonl
-    （链根锚 legacy 尾行 sha256；JSONL 尾行防护两份都做；legacy 真相源不动）。
-    2026-11-29  到期：转正暂缓——事件链有一处已知断点（第 581 行 prev_hash 指向已不在文件里的行，
-    11-25 10:57–11:05 的 18 行不在镜像内；真相源 L0_ledger.jsonl 完整），待人工核对，
-
-跨模块状态接线（state.py hook 模式，/ 先例）：
-  - qa_memory：load_state 会整昵称绑定 → 类内 _qa() 与 summarize 家族经 get_qa_memory()
-    现取 coc 活对象（slice 赋值/clear 原地生效）；coc main 注册 set_qa_memory_hook。
-  - qa_summary：summarize/clear 的写入经 set_qa_summary_value() 回写 coc 现值（ getter
-    的写入侧对称扩展）；coc main 注册 set_qa_summary_setter。
-  - save_state：类内安全阀与 summarize 的落盘经 request_save_state() 触发 coc 的 save_state。
-"""
+覆盖 L0 流水账、L1 工作记忆（qa_memory）、L2 长期记忆与 L3 核心事实的写入、整理（tidy）、
+重审（verify）、衰减（decay）与召回，以及 QA 摘要、人格锚文件改写与来源撤销等记忆治理接口。"""
 import asyncio
+import copy
 import datetime
 import json
 import os
@@ -43,75 +18,79 @@ import time
 import uuid
 
 from runtime.config import (AGENT_MEMORY_DIR, BJ_TZ, MODEL, REVOKE_LOG_FILE,
-                            QA_SUMMARY_TRIGGER, QA_LEGACY_ROLLING_ENABLED, QA_SUMMARY_KEEP)  #  补（2026-11-22）：后三名原裸引用 coc 常量致 NameError
+                            QA_SUMMARY_TRIGGER, QA_LEGACY_ROLLING_ENABLED, QA_SUMMARY_KEEP)  # 后三个常量经此导入：原先直接引用 coc 常量会触发 NameError
 from runtime.logging_sec import log_msg
 from runtime.llm import llm_post
 from runtime.webfetch import now_bj_str
-from runtime.common import (sanitize_inject, secret_find, _ctr, _daily_snapshot,  #  公共层
+from runtime.common import (sanitize_inject, secret_find, _ctr, _daily_snapshot,  # 公共工具
                             _clamp_int, _hit_label)
-from runtime.notes import _notes_index, annotate_note  # ：tidy 审计读笔记索引/批注
-from runtime.integrity import _integrity_seal_record  # ：完整性哈希链
-from runtime.diary import (QA_SUMMARY_MODE, QA_ROLLING_DAYS, QA_ROLLING_LINE_MAX,  # ：rolling/月记/sessions
+from runtime.notes import _notes_index, annotate_note  # tidy 审计读取笔记索引与批注
+from runtime.integrity import _integrity_seal_record  # 完整性哈希链记录
+from runtime.diary import (QA_SUMMARY_MODE, QA_ROLLING_DAYS, QA_ROLLING_LINE_MAX,  # 滚动概要、月记与 sessions 留档
                            ROLLING_SLOTS, _load_qa_rolling, _upsert_qa_rolling,
                            _append_sessions_jsonl, _sessions_segment_by_anchor,
                            _slot_of_hour, maybe_month_diary)
-from runtime import diary   # diary._qa_rolling_lines 现值属性访问（diary 内重绑定全局，from-import 会分叉）
-from runtime import ledger_anchor  # 时间锚（2026-11-19）：折叠摘要↔L0原文的时间树
-import runtime.degeneration as degeneration  # 运行时退化监控（记录型，零 LLM）
+from runtime import diary   # 以属性方式读取 diary._qa_rolling_lines 的当前值：diary 内部会重绑定该全局，from-import 只能拿到过期副本
+from runtime import ledger_anchor  # 时间锚：折叠摘要与 L0 原文之间的时间索引
+import runtime.degeneration as degeneration  # 运行时退化监控：仅记录，不调用模型
 from runtime import persona  # 人格层：话题词表 / 称呼 / 占位符渲染
-from runtime.state import (get_qa_memory, get_qa_summary, set_qa_summary_value,  #  hook 接线
+from runtime.state import (get_qa_memory, get_qa_summary, set_qa_summary_value,  # 状态读写函数
                            request_save_state)
-from runtime import conv_core  # /：L0 事件 ID 与链函数、笔记条目 ID（convergence 内核落地件； CoreSlot 双写已于 2026-11-29 撤回）
+from runtime import conv_core  # L0 事件 ID 与哈希链函数、笔记条目 ID
+from runtime import memory_admission  # 记忆准入：来源、证据、状态的统一规则
+from runtime import tuning  # 约束层参数消费面：tuning.refresh(globals()) 把当前策略写回本模块常量
 
 
-# ========= 异步分层记忆（L0流水账 / L1工作记忆 / L2长期 / L3核心）=========
-# L1工作记忆 = qa_memory 本体（复用统一记忆库，不建第二份，避免双倍token注入）
+# ---------- 异步分层记忆（L0 流水账 / L1 工作记忆 / L2 长期 / L3 核心） ----------
+# L1 工作记忆即 qa_memory 本体：复用统一记忆库，不另建副本，避免双倍 token 注入
 # L0/L2/L3 落盘在 agent_memory/ 目录；所有文件读写经 asyncio.to_thread 进线程池，
 # 用 asyncio.Lock 串行化「用户对话写入 / 睡眠整理 / !清空」三类并发写。
-# 旧压缩机制（summarize_qa_memory→qa_summary）保留作兜底；qa_summary 照常加载注入；
+# 旧压缩机制（summarize_qa_memory→qa_summary）保留作回退路径；qa_summary 照常加载注入
 # 分层记忆叠加在其之上（L2召回 + L3锚点，由 build_qa_prompt_with_memory 注入）。
 #
-# 【总开关】分层记忆（L0流水账/L2长期/L3核心 + L1.5活动线索）：
+# 总开关：分层记忆（L0 流水账 / L2 长期 / L3 核心 + L1.5 活动线索）
 #   True  = 注入 L2/L3/活动线索，按 token 阈值折叠 qa_memory，写 L0 流水账
 #   False = 完全回到旧摘要路径（不注入、不折叠、不写 L0，agent_memory/ 原样保留）
 TIERED_MEMORY_ENABLED = True
-# ：带 ID（≥10 位 hex）+ 逐行哈希链的 L0 镜像文件（spec/01），路径由实例按 self.dir 拼接
-# （agent_memory/L0_events.jsonl）。真相源仍是 L0_ledger.jsonl（legacy 裸行，消费者
-# ledger_anchor/chatloop 原样不动）；镜像 best-effort，链根锚定 legacy 尾行 sha256，
-# 验收前不切换消费侧（影子）。
-# AGENT_MEMORY_DIR 已迁至 runtime/config.py（ 拆分），经顶部 from runtime.config import * 取用，值不变
+# 记忆候选模式：默认关闭（0）。缺省值由 runtime.config 从 env/.env 读取，tuning 可覆盖
+MEMORY_CANDIDATE_MODE = 0
+# L0 镜像文件：带 ID（≥10 位 hex）与逐行哈希链（spec），路径由实例按 self.dir 拼接
+# （agent_memory/L0_events.jsonl）。唯一数据源仍是 L0_ledger.jsonl（legacy 裸行，消费方
+# ledger_anchor/chatloop 未改动）；镜像为 best-effort，链根锚定 legacy 尾行 sha256，
+# 接入前不切换消费方，仅作影子写入。
+# AGENT_MEMORY_DIR 由 runtime/config.py 提供，经顶部导入取用，取值不变
 MEM_TOKEN_TRIGGER = 12000   # L1估算token超过该值 → 触发整理（中文≈1.5 token/字）
 MEM_TOKEN_TARGET = 6000     # 整理到该值以下为止
 MEM_HARD_CAP = 20000        # 机械安全阀硬上限：超过此值且 LLM 整理停摆时，纯代码折叠保底
 MEM_KEEP_RECENT = 40        # 整理时至少保留最近40条消息不折叠
 MEM_FOLD_MAX_CHARS = 60000  # 单次送给DeepSeek的折叠文本上限
 MEM_TIDY_INTERVAL = 900     # 自主整理轮询间隔（秒）：每15分钟检查一次，提高整理频率
-MEM_TIDY_MAX_ROUNDS = 8     # 单次睡眠/兜底整理最多轮数
-MEM_DREAM_GAP_FACTOR = 2    # 做梦频率降至原来的1/2（间隔×2），把空闲时间让给自主整理
+MEM_TIDY_MAX_ROUNDS = 8     # 单次整理（睡眠或回退路径）最多轮数
+MEM_DREAM_GAP_FACTOR = 2    # 做梦频率降至原来的 1/2（间隔×2），把空闲时间让给自主整理
 
-# ===== 验证与衰减：常量 =====
+# ---------- 验证与衰减常量 ----------
 ENTRY_STATUS_ACTIVE = "active"
 ENTRY_STATUS_PENDING_VERIFY = "pending_verify"   # 冲突→降为待核队列
 ENTRY_STATUS_SUPERSEDED = "superseded"           # 被后续条目覆盖，不再召回但不删行
-# 冷层——类 superseded 家族的第四个状态，append-only。
+# 冷层：与 superseded 并列的第四个状态，append-only。
 # 判据保守默认：非 protected 且 ref_used==0 且 confirm_count==0 且 age≥60 天。
-# cold 不进召回候选、不送审、不进 active 统计；真被命中（top_k 上车/沉底翻取）即复活
-# 翻回 active 记账（：挪出去的东西得真翻得回来，别挪完就沉底）。
-# 不物理移动不删除；侧：一切相关告警只进 bot.log/结构化告警 链，不进每轮注入。
+# cold 不进召回候选、不送审、不进 active 统计；被命中（top_k 入选或翻取归档条目）即恢复
+# 翻回 active 并计数（移出的条目必须能被翻回）。
+# 不物理移动、不删除；相关告警只进 bot.log 与结构化告警，不进每轮注入。
 ENTRY_STATUS_COLD = "cold"
 L2_COLD_MIN_AGE_DAYS = 60   # 冷层龄门槛（保守默认，判据四条同时满足才标）
 DECAY_THRESHOLD = 0.25    # 低于此值降级为 pending_verify
 DECAY_FLOOR = 0.25        # 衰减公式下限
 DECAY_TIME_W = 0.4        # 时间衰减权重
-DECAY_REF_W = 0.3         # 真被使用次数权重（ 发放侧二分后只认 ref_used，ref_count 已退出衰减公式）
+DECAY_REF_W = 0.3         # 真被使用次数权重（只认 ref_used，ref_count 已退出衰减公式）
 DECAY_CONFIRM_W = 0.3     # 被确认次数权重
 VERIFY_BATCH_SIZE = 30    # 单次 verify_pass 送多少条 L2 给 API
 VERIFY_MAX_AGE_DAYS = 7   # 只对 N 天以上的旧条目做 verify
-#  error-gated（plan ，2026-11-30 落地）：出过错条目（ever_conflicted）送审冷却天数——
-# 出过错条目高频复审（周检），健康条目低频轮询（VERIFY_MAX_AGE_DAYS 龄检兜底），verify 预算不变。
+# error-gated：出过错条目（ever_conflicted）的送审冷却天数——
+# 出过错条目高频复审（周检），健康条目低频轮询（按 VERIFY_MAX_AGE_DAYS 年龄检查回退），verify 预算不变。
 VERIFY_ERRORGATED_COOLDOWN_DAYS = 7
-# L2 软上限（条数）。只告警不删不改——超线走 结构化告警+计数器，
-# 谁都不许替使用方删；消费面（召回打分/近邻/证据窗）全是 O(n) 扫描，超线=性能提醒不是容量拒绝。
+# L2 软上限（条数）。只告警、不删除不修改——超线时走结构化告警与计数器，
+# 不代替使用方删除；消费面（召回打分/近邻/证据窗）均为 O(n) 扫描，超线是性能提醒而非容量拒绝。
 L2_SOFT_MAX = 6000
 L2_SOFT_WARN = 5400
 L3_CORE_DEFAULT = {
@@ -121,60 +100,61 @@ L3_CORE_DEFAULT = {
     "facts": [],
 }
 
-# ===== L3 guard（，engramory guard() 拒绝逻辑的轻量替代）=====
-# 「L3 facts 每轮全量、只增不删」的第一道闸：facts 满 L3_FACTS_MAX 后，
-# 一切使 L3 变大的写入被**显式拒绝**（计数器+日志，不静默截断）；缩容路径（verify 裁决）
-# 不在增长点上，天然放行。越过 WARN 线（90%）打一条告警——「迁移前 facts 条数告警」落地。
-# N 的定档：方案行文里的「96 facts」是 2026-11-14 旧数，2026-11-23 实测已 147 条——
-# 上限若低于现状等于从第一天就全拒、而 verify 缩容通道未建成（L3 冻死）。故 N=160（留 13 条余量），
-# verify 缩容进 L3 建成前这段时间是缓冲；缩容通道落地后 N 再按注入预算重定。
-# 2026-11-25 人工核对上调 160→220：L3 增速实测 ~5条/天且突发式，13 条余量撑不到
-# 阶段 L-a（L3 只追加+证据化）落地；当时 CoreSlot 容量 30000 字符、L3 全文实测 7378，条数不是真约束
-# （CoreSlot 已于 2026-11-29 撤回，L3_core.json 是唯一真相源）。
-# 这只是买时间的机器闸门参数，可回退；L-a 落地后按注入预算重定。
+# ---------- L3 guard（拒绝逻辑的轻量实现） ----------
+# 「L3 facts 每轮全量、只增不删」的第一道上限检查：facts 满 L3_FACTS_MAX 后，
+# 一切使 L3 变大的写入被**显式拒绝**（计数器与日志，不静默截断）；缩容路径（verify 裁决）
+# 不在增长点上，天然放行。越过 WARN 线（90%）时输出一条告警。
+# 上限取值依据：早期方案中的 facts 条数已过时，实测存量已超过该数值——
+# 上限若低于现状，等于从第一天起全部拒写，而 verify 缩容通道尚未建成（L3 会冻结）。
+# 故初版取 160（留 13 条余量），作为缩容通道建成前的缓冲；之后按注入预算重定。
+# 后续人工核对上调至 220：L3 增速实测约 5 条/天且为突发式，13 条余量不足以长期支撑，
+# L3 全文约 7378 字符，条数并非真实约束；L3_core.json 是唯一数据源。
+# 缩容通道落地后，该值应按注入预算重新定值。
+# 该参数可回退，属于按时间换空间的临时上限。
 L3_FACTS_MAX = 220
 L3_FACTS_WARN = 198   # 90% 预警线
 
-# ===== N2 阶段 L（接线 dormant 2026-11-30；启用 2026-12-12）=====
-# 设计要点（2026-12-12 定稿）：①8 分类映射表固定不改；②预算 9000 字；
-# 挪出顺序=过期先沉（不是光看年头），带数字/带否定的永远常驻；③满才沉且目录行点名（不闷着）；
-# ④标「推断」的不冒充原话（注入与翻读永挂标注）；⑤⑥翻回语义=冷层复活 + read_threads layer=L3。
-# 启用内容：开关 True + facts 结构迁移 str→dict（一次性迁移脚本，
-# 停机窗口执行，存量全标「概括」）+ 新增走 dict 写入 + read_threads layer=L3 全量翻读。
-L3_SINK_ENABLED = True                # 总开关：True=预算裁剪+满才沉+过期先沉；False=回退（全量注入+条数满拒增，
-                                      # 回退还需恢复迁移前 L3 备份，见迁移脚本头回退说明）
-L3_RESIDENT_BUDGET_CHARS = 9000       # 常驻预算（字符，len() 口径不是字节）。现 L3 全文 6276 字，
-                                      # 启用初期不会裁——先跑零裁剪观察，再按 N0-a 读数收
-L3_TOPIC_CODES = persona.TOPIC_LONG_TO_CODE   # 话题长名 ↔ L2 话题短码（TOPIC_ORDER）一一对应；词表在人格配置 topics 里
-# 机械不沉正则（「机械不沉」）：含数字或否定词的核心事实优先常驻。
-# ⚠️精度未审（"别"误中"特别/分别"族）——启用前按  审；dormant 与零裁剪期不触发。
+# ---------- L3 预算裁剪与归档（常驻预算 + 满才归档 + 过期先归档） ----------
+# 设计要点：①分类映射表固定不改；②常驻预算 9000 字；
+# 移出顺序为过期优先（不只看时间远近），带数字或带否定的条目永远常驻；③仅在预算满时移出，并用目录行明示；
+# ④标记为「推断」的条目不冒充原话（注入与翻读始终带标注）；⑤翻回方式为冷层恢复与 read_threads(layer=L3)。
+# 启用内容：开关置 True，facts 结构由 str 迁移为 dict（一次性迁移脚本，
+# 停机窗口执行，存量统一标为「概括」），新增条目按 dict 写入，read_threads(layer=L3) 可全量翻读。
+L3_SINK_ENABLED = True                # 总开关：True=预算裁剪 + 满才归档 + 过期先归档；False=回退（全量注入 + 条数满拒增，
+                                      # 回退还需恢复迁移前的 L3 备份，见迁移脚本头部的回退说明）
+L3_RESIDENT_BUDGET_CHARS = 9000       # 常驻预算（字符，按 len() 计而非字节）。当前 L3 全文约 6276 字，
+                                      # 启用初期不会触发裁剪，先按零裁剪观察，再按实测读数收紧
+L3_TOPIC_CODES = persona.TOPIC_LONG_TO_CODE   # 话题长名与 L2 话题短码一一对应；词表定义在人格配置的 topics 中
+# 不参与归档的机械正则：含数字或否定词的核心事实优先常驻。
+# 精度未审（「别」会误中「特别/分别」一类词），启用前需人工核对；零裁剪期间不会触发。
 _L3_KEEP_RE = re.compile(r"\d|[不没别莫勿未无禁]")
 
-# ===== N3-g 召回判定头（2026-12-08， 收敛设计）：规则版 gate 决定本轮要不要查 L2 =====
-# 三族规则：open_items 非空（活动线索在册）/ 约定词命中（与 _classify_type contract 词表同源）/
-# 人物在场（topic==认人 条目 keywords 出现过的 2+ 字词，v0 人名清单，无登记表——bind 只存枚举）。
-# 默认关=build_recall_context 原行为逐字不变；启用排 R2 读数后。触发词表与阈值= 待裁定项，
-# 沉淀在 N3G_CONTRACT_WORDS 一处，改词表不改逻辑。
+# ---------- 召回判定头（规则版判定：决定本轮是否查询 L2） ----------
+# 三类规则：open_items 非空（活动线索在册）、约定词命中（与 _classify_type 的 contract 词表同源）、
+# 人物在场（topic 为认人的条目中 keywords 出现过的 2 字以上词；无登记表，名单由条目推导）。
+# 默认关闭时 build_recall_context 行为不变；触发词表与阈值尚待确定，
+# 集中在 N3G_CONTRACT_WORDS 一处，改词表不影响逻辑。
 N3G_GATE_ENABLED = False
 N3G_CONTRACT_WORDS = ("约定", "承诺", "要做", "必须", "不能", "下周", "明天", "到期")
 
-# ===== N3-h 公平车道（2026-12-08，12-01 三立场建议件）：久未召回的 active 条目留召回名额 =====
-# 排序后给「久未召回且 active」留 N3H_FAIR_SLOTS 个名额，不按分数挤掉（挤的是 top_k 里分最低者）。
-# 沉底是去留、公平车是召回机会，两个判断不合并（建议件冲突自查 #2）；N4 不沉清单启用后
-# 候选先过清单再上车（接线留启用批）。名额数与「久未」定义= 待裁定项，v0 默认：
-# 名额 2 个、「久未」=ref_count==0 从未被召回、同候选取 date 最老（缺 date 排最前）。
-# 默认关=排序行为逐字不变；启用排 R2 读数后（fair 上车会计 ref_count，先保护 R2 基线）。
+# ---------- 公平名额（为久未召回的 active 条目保留召回名额） ----------
+# 排序后为「久未召回且 active」的条目保留 N3H_FAIR_SLOTS 个名额，替换 top_k 中分数最低者。
+# 归档决定去留，公平名额只决定召回机会，两个判断相互独立；不归档清单启用后，
+# 候选先过该清单再入选。名额数与「久未」的定义尚待确定，当前默认：
+# 名额 2 个，「久未」指 ref_count==0（从未被召回），同候选按 date 最老优先（缺 date 排最前）。
+# 默认关闭时排序行为不变；启用后会改动 ref_count，需先固定观测基线。
 N3H_FAIR_ENABLED = False
 N3H_FAIR_SLOTS = 2
 
-# ===== 反义防并机械守卫（/15条，fishmemory 教训·最要紧的一条）=====
+# ---------- 反义防并机械守卫（prompt 第 15 条的代码实现） ----------
 # 否定词集合、数字、日期不一致的两条，不许合并、不许判 superseded——只能 KEEP_BOTH 并存。
-# LLM 层已写进 MEM_TIDY_PROMPT 第15条；这里是代码层的最后防线（模型不听话时兜底）。
+# LLM 侧已写进 MEM_TIDY_PROMPT 第 15 条；这里是代码层的最终防线（模型未遵守时的回退处理）。
 _NEG_TOKENS = ("不", "别", "没有", "未", "禁", "无", "勿", "莫")
 
 
 def _anti_merge_guard(old_text: str, new_text: str) -> bool:
-    """返回 True = 触发反义防并（这两条不许合并，改判 KEEP_BOTH）。纯函数，机械可判。"""
+    """判断 old_text 与 new_text 是否构成反义对：True 表示两条不得合并，改判 KEEP_BOTH。
+    纯函数，无副作用。"""
     o, n = str(old_text or ""), str(new_text or "")
     if not n:
         return False
@@ -197,7 +177,7 @@ MEM_TIDY_PROMPT = """你是 {{AGENT_NAME}}.，正处于睡眠/待机整理时间
   "判断": "对这段时期对话的整体判断：什么值得长期记住、什么可以淡忘、为什么（2-3句）",
   "想法": "你自己的感受或联想，第一人称（1-2句）",
   "长期记忆": [
-    {{"内容": "一条值得长期记住的事实/约定/情感线索/未完成的事", "关键词": ["词1", "词2"], "话题": "归属话题的slug（如t_memory_continuity），能归入已有话题就复用，跨多话题可留空", "目录": "{{TOPIC_CHOICE}}：{{TOPIC_SLASH}}；哪条都不沾就留空，不许造新词", "绑": "这条记忆有没有绑住一个具体动作或一个具体的人：动作/人/动作+人，都看不见就留空", "感受": "当时那一下的感受（≤40字）：必须是当时那件事碰出来的；套话（欣慰/被理解/情绪波动）不写，没在场的纯技术结论不写，「该有的反应」的猜测不写——宁可空着", "重要性": 0.5, "情境": "何时（绝对日期）+{{OWNER_PRONOUN}}的状态（难受/松了/在试我/随口）+场合（{{OWNER_PRONOUN}}主动提/我追问出来/绕了几圈）+我当时的判断，一句话——这是将来按线索想起它的钥匙；禁情绪形容词（「我很担心」是给未来的自己现成腔调，要写就写动作：「手停了一下/没接那句话」）；禁总结（「我给予了陪伴」等于没写，要写就写那一刻具体是什么）", "保护": false}}
+    {{"内容": "一条值得长期记住的事实/约定/情感线索/未完成的事", "关键词": ["词1", "词2"], "话题": "归属话题的slug（如t_memory_continuity），能归入已有话题就复用，跨多话题可留空", "目录": "{{TOPIC_CHOICE}}：{{TOPIC_SLASH}}；哪条都不沾就留空，不许造新词", "绑": "这条记忆有没有绑住一个具体动作或一个具体的人：动作/人/动作+人，都看不见就留空", "感受": "当时那一下的感受（≤40字）：必须是当时那件事碰出来的；套话（欣慰/被理解/情绪波动）不写，没在场的纯技术结论不写，「该有的反应」的猜测不写——宁可空着", "重要性": 0.5, "情境": "何时（绝对日期）+{{OWNER_PRONOUN}}的状态（难受/松了/在试我/随口）+场合（{{OWNER_PRONOUN}}主动提/我追问出来/绕了几圈）+我当时的判断，一句话——这是将来按线索想起它的钥匙；禁情绪形容词（「我很担心」是给未来的自己现成腔调，要写就写动作：「手停了一下/没接那句话」）；禁总结（「我给予了陪伴」等于没写，要写就写那一刻具体是什么）", "保护": false, "证据": "可选：本条依据的用户原话精确片段（必须逐字摘自上面用户消息，不许改写/编造）"}}
   ],
   "试过不行": ["这段对话里试过但行不通、或被否决的路，一条一句≤40字；没有就空数组"],
   "活动线索": {{
@@ -206,7 +186,7 @@ MEM_TIDY_PROMPT = """你是 {{AGENT_NAME}}.，正处于睡眠/待机整理时间
     "未完成": ["用户要求过但还没做完、也还没被取消的事，一条一件，每条20字以内"],
     "已结束": ["现有线索里已经完成或取消的事，原样抄写，用于从清单中移除"]
   }},
-  "核心新增": ["仅当出现值得写入你核心认知的新事实/新规则时才添加，没有就给空数组，最多2条；凡是你推断出来的（不是{{OWNER_PRONOUN}}亲口说的），句首写「推断：」前缀"],
+  "核心新增": [{{"内容": "仅当出现值得写入你核心认知的新事实/新规则时才添加，没有就给空数组，最多2条", "证据": "用户原话精确片段，必须逐字摘自上面用户消息；没有可核对的{{OWNER_PRONOUN}}原话就不要新增"}}],
   "当日概要": [
     {{"日期": "YYYY-MM-DD", "时段": "上午/下午/晚上/深夜（四选一）", "概要": "该时段对话的一句话概要（≤150字，只写事实，用第一人称「我/{{OWNER_PRONOUN}}」）"}}
   ]
@@ -220,6 +200,7 @@ MEM_TIDY_PROMPT = """你是 {{AGENT_NAME}}.，正处于睡眠/待机整理时间
 2d. **目录·绑·感受（p3-20261124.3，词表在人格配置里）**：「目录」从{{TOPIC_COUNT_CN}}词里选，词表外宁可留空不许造新词（没归档≠丢，角色看得见未归档数）；「绑」只看这条**有没有绑住一个具体动作或一个具体的人**——这是将来核心记忆沉不沉的唯一判据，不看次数；「感受」是机器稿，永远带「机器推测」标记、逐条验收确认的才转正——所以照判据写：那句话是不是**被当时那件事碰出来的**？不是就空着。把具体情绪概括成「情绪波动」、给纯技术结论安一个「我有点在意」，都算编造，禁止；宁可空着，空不扣分。
 3. 核心新增宁缺毋滥；你只能新增核心认知。更正旧记忆**只能通过「裁决」**——那是唯一合法通道，不许在「长期记忆」里悄悄写一条和旧记录打架的话装作没看见。
 3b. **推断标注（2026-12-12 定的规矩）**：核心新增里凡是你**推断**出来的（不是{{OWNER_PRONOUN}}的原话、不是{{OWNER_PRONOUN}}亲口确认的），句首加「推断：」前缀——系统会把它永久标成「机器推断，非原话」展示，绝不冒充{{OWNER_PRONOUN}}说过的话；{{OWNER_PRONOUN}}亲口说的、白纸黑字确认的**不要加**前缀。拿不准算不算亲口说的，就加前缀，宁可多标不可冒充。
+3c. **证据字段（2026-12-16 准入）**：「长期记忆」每条和「核心新增」每条都要尽量带「证据」——逐字摘自上面用户消息的精确片段；没有就留空。系统只把证据能对上用户事件的条目自动转正，对不上的会进入待核；核心认知只接受能对上{{OWNER_PRONOUN}}原话的条目，推断出来的不会写进常驻核心。
 4. 「长期记忆」可以为空，但「判断」和「想法」必须填写。确实没有可记的内容时，把顶层 "NONE" 设为 true，并把「裁决」「长期记忆」「试过不行」留空数组——**不硬凑**：为了交差编出来的条目比丢记忆更伤（之前库里查到过硬凑出来的可疑条目）。NONE=true 时「判断」「想法」「活动线索」「当日概要」照常填写。
 5. **绝对禁止使用相对时间词**：今天、昨天、前天、明天、后天、最近、刚才、上周、下个月、今年等一律不许出现在任何字段里；所有时间必须写成绝对日期 YYYY-MM-DD，以各行行首 [日期 时段] 标记里的日期为准（不要用本次整理发生的日期）。
 6. 「活动线索」用于让你折叠对话后仍记得正在聊什么，尽量填写；没有进行中的事可留空（未完成的事另见第 10 条）。
@@ -255,29 +236,29 @@ MEM_TIDY_PROMPT = """你是 {{AGENT_NAME}}.，正处于睡眠/待机整理时间
 {hist}
 """
 
-# PROMPT_VERSION（五批补·审视⑤）：AGENT_SCHEME_VERSION 管代码，这个管 prompt 文本。
-# MEM_TIDY_PROMPT / 记忆使用铁律 / 召回话术等关键 prompt 每次实质改动后递增——
-# 没有它，跑分的归因链是断的（"这批 L2 条目是哪个 prompt 版本产出的"答不出来）。
-PROMPT_VERSION = "p3-20261212.1"
+# PROMPT_VERSION：AGENT_SCHEME_VERSION 管代码版本，此常量管 prompt 文本版本。
+# MEM_TIDY_PROMPT / 记忆使用规则 / 召回提示词等关键 prompt 每次实质改动后递增——
+# 缺少版本号时无法归因（无法判断某批 L2 条目由哪个 prompt 版本产出）。
+PROMPT_VERSION = "p3-20261216.1"
 
-# =====================【话题目录（批次 T 后半，2026-11-24）：L2 话题骨架 + 逐条目录】=====================
-# 数据源：L2 条目的 topic 字段（批次 T 前半全量回填，tools/backfill_topic_feel.py；
-# 话题名是使用方起的，机器标注，使用方的判决原话=工具内判据）。设计依据：
-# - 目录只放指针不放内容（NavTree/HippoRAG2 教训：结构辅助检索，不扩写语料）；
-# - 固定序防目录天天变序（变序=使用方的地图晃+打 KV 缓存）；
-# - 纯聚合零 LLM、零新存储文件、可随时从 L2 重建（宪法①：派生索引可重建）。
-TOPIC_ORDER = persona.TOPIC_ORDER   # 固定序词表来自人格配置；换人格=换一套话题
+# ---------- 话题目录（L2 话题索引与逐条目录） ----------
+# 数据源：L2 条目的 topic 字段（存量由 tools/backfill_topic_feel.py 全量回填；
+# 话题名由使用方命名、机器标注，使用方的判决原话即工具内判据）。设计依据：
+# - 目录只放指针不放内容（结构辅助检索，不扩写语料）；
+# - 固定顺序防止目录频繁变序（变序会打乱使用方的目录视图并破坏 KV 缓存）；
+# - 纯聚合、不调用模型、不新增存储文件、可随时从 L2 重建（派生索引可重建）。
+TOPIC_ORDER = persona.TOPIC_ORDER   # 固定序词表来自人格配置；切换人格即切换整套话题
 
 
-# ===== N2 纯函数（接线 dormant 2026-11-30；启用 2026-12-12 转 dict 双形态）：L3 树构建 / 常驻切分 =====
-# 只读不改输入，零落盘。迁移后 facts 元素为 dict（id/date/source/topic/bind/claim_type/
-# content/superseded/expires），迁移前为 str——所有消费面走 _l3_fact_text 双形态兼容。
+# ---------- L3 纯函数（树构建 / 常驻预算切分） ----------
+# 只读、不改输入、不落盘。迁移后 facts 元素为 dict（id/date/source/topic/bind/claim_type/
+# content/superseded/expires），迁移前为 str；所有消费方经 _l3_fact_text 兼容两种形态。
 
-_L3_TOPIC_HINTS = persona.TOPIC_HINTS  # 机械归类种子词（人格配置 topics 的 hints；仅挤出条目的目录统计用）
+_L3_TOPIC_HINTS = persona.TOPIC_HINTS  # 机械归类种子词（人格配置 topics 的 hints；仅用于被移出条目的目录统计）
 
 
 def _refresh_persona(p):
-    """换人格后重新取词表快照（persona.on_change 在切换时调用）。"""
+    """按当前人格重新取词表快照；由 persona.on_change 在切换人格时调用。"""
     global L3_CORE_DEFAULT, L3_TOPIC_CODES, TOPIC_ORDER, _L3_TOPIC_HINTS
     L3_CORE_DEFAULT = {"identity": p["agent_name"], "tone": p["core_tone"],
                        "rules": list(p["core_rules"]), "facts": []}
@@ -290,19 +271,19 @@ persona.on_change(_refresh_persona)
 
 
 def _l3_fact_text(f):
-    """L3 fact 条目的正文文本：dict 读 content，str 原样（迁移过渡期双形态兼容）。"""
+    """返回 L3 条目的正文文本：dict 条目读 content 字段，str 条目原样返回（兼容迁移期的两种形态）。"""
     if isinstance(f, dict):
         return str(f.get("content") or "")
     return str(f or "")
 
 
 def _l3_is_inferred(f):
-    """是否机器推断条目（：标「推断」的不许被当成原话拿去用）。"""
+    """判断条目是否为机器推断；标记为推断的条目不得当作原话使用。"""
     return isinstance(f, dict) and str(f.get("claim_type") or "") == "推断"
 
 
 def _l3_fact_expired(f, today):
-    """是否已过期（expires 有值且 ≤ 今天，YYYY-MM-DD 日期串直接比较）。str 条目无过期。"""
+    """判断条目是否已过期：expires 有值且 ≤ today（按 YYYY-MM-DD 字符串直接比较）。str 条目无过期。"""
     if not isinstance(f, dict):
         return False
     exp = str(f.get("expires") or "")
@@ -310,9 +291,9 @@ def _l3_fact_expired(f, today):
 
 
 def l3_topic_of(fact):
-    """机械归类一条核心事实 → TOPIC_ORDER 短码或 ""（未归档）。种子词按词表序首中即归（宁缺勿错）。
-    ⚠️精度未审（：先看 100 条样本再全量）；只用于目录行统计与新增条目的归类建议，
-    不参与常驻排序（排序只认 _L3_KEEP_RE / expires / date / 库内序）。"""
+    """按种子词把一条核心事实机械归类为 TOPIC_ORDER 短码，未归档返回 ""。
+    词表按序首次命中即归类（漏判优先于误判）；只用于目录统计与新增条目的归类建议，
+    不参与常驻排序（排序只依据 _L3_KEEP_RE / expires / date / 库内顺序）。"""
     s = _l3_fact_text(fact)
     if not s:
         return ""
@@ -323,9 +304,9 @@ def l3_topic_of(fact):
 
 
 def l3_build_tree(facts):
-    """L3 树构建：{短码: [fact,...]}，未归档进 ""。只读，不改输入、零落盘。
-    启用批：dict 条目优先读 topic 字段（归类流程定的档）；词表外不猜按未归档；
-    无字段/str 条目机械归类兜底（迁移前的旧路径）。"""
+    """按短码聚合 L3 事实，返回 {短码: [fact, ...]}，未归档归入 ""。
+    dict 条目优先读其 topic 字段，词表外不猜测，按未归档处理；无字段或 str 条目按种子词机械归类。
+    只读，不修改入参，不落盘。"""
     tree = {t: [] for t in TOPIC_ORDER}
     unfiled = []
     for f in (facts or []):
@@ -344,15 +325,15 @@ def l3_build_tree(facts):
 
 
 def l3_sink_split(facts, budget_chars=None, today=None):
-    """常驻预算切分（「满才沉」；2026-12-12 ：过期先沉，不是光看年头；机械不沉——
-    带数字/否定词——永远常驻，原话认可的例外）。返回 (resident, sunk)，元素保持原形态
-    （str/dict）：resident 按库内原序排列（读起来不跳）；sunk 按沉底序排列——过期的在前，
-    组内 date 升序、date 为空按库内序垫底（库内序=追加序=最老在前）。
-    预算按字符 len() 计（判据口径，不是字节）；座位从沉底序末尾往回占（最不容易沉的先入座）。
-    budget_chars 缺省 None=调用时取 L3_RESIDENT_BUDGET_CHARS 现值；today 缺省取北京今天，
-    参数仅供冒烟注入——都不写进默认参数，防 def 时固化（2026-11-30 冒烟实踩教训）。
-    只读纯函数：不改输入、不落盘、不删数据——「沉」只是本轮注入不逐条展示，宪法①只追加
-    不受影响；翻回路径=召回命中或 read_threads layer=L3。"""
+    """常驻预算切分，返回 (resident, sunk)，元素保持原形态（str/dict）。
+    命中 _L3_KEEP_RE（带数字或否定词）的条目始终常驻；其余条目中过期的排在前面，
+    再按 date 升序、date 为空按库内追加序排在末尾。
+    resident 保持库内原序；sunk 按上述沉没顺序排列。
+    预算按字符 len() 计；席位从沉没顺序末尾往前占用，最不易沉没的先入座。
+    budget_chars=None 时取 L3_RESIDENT_BUDGET_CHARS 现值；today 缺省取北京当天，参数仅供测试注入。
+    只读纯函数：不修改入参、不落盘、不删数据；沉没仅指本轮注入不逐条展示，
+    原文仍可经召回或 read_threads(layer="L3") 取回。"""
+    tuning.refresh(globals())
     if budget_chars is None:
         budget_chars = L3_RESIDENT_BUDGET_CHARS
     today = today or datetime.datetime.now(BJ_TZ).strftime("%Y-%m-%d")
@@ -366,7 +347,7 @@ def l3_sink_split(facts, budget_chars=None, today=None):
     ))
     resident_idx = set(keep_idx)
     used = sum(len(_l3_fact_text(f)) for i, f in items if i in keep_idx)
-    for i in reversed(sinkable):   # 沉底序末尾（最不容易沉的）先入座
+    for i in reversed(sinkable):   # 归档顺序末尾（最不容易被归档的）优先保留为常驻
         n = len(_l3_fact_text(facts[i]))
         if used + n <= budget_chars:
             resident_idx.add(i)
@@ -377,8 +358,8 @@ def l3_sink_split(facts, budget_chars=None, today=None):
 
 
 def l3_sunk_catalog_line(sunk):
-    """挤出叶子的目录行（注入出口）：只放分类条数，不放摘要句（宪法③）。
-    「满了明说」：本轮挤出了什么、还在库里、怎么翻回——一句点到，不声张不隐瞒。"""
+    """生成被挤出条目的目录行（注入出口）：只给分类条数，不含摘要句。
+    需说明本轮挤出了哪些条目、数据仍在库中、如何翻回。"""
     tree = l3_build_tree(sunk)
     parts = ["%s %d" % (t, len(tree[t])) for t in TOPIC_ORDER if tree[t]]
     head = "（另有 %d 条更早的核心事实本轮未逐条展示" % len(sunk)
@@ -389,10 +370,10 @@ _BIND_VALUES = ("动作", "人", "动作+人")
 
 
 def normalize_tidy_topic_bind_feel(it, base_day, sanitize):
-    """tidy「长期记忆」项的目录/绑/感受三字段归一（批次 T 增量，p3-20261124.3）。
-    词表外/缺省/造新词一律留空（未归档可见，宁缺毋滥）；绑限三值；感受过相对时间
-    清洗并截 60 字（判据在 prompt 2d，机器侧只管机械归一； 起基准=折叠块自身日期，
-    跨日传 None 则不替换）。返回 (topic, bind, feel)。"""
+    """归一 tidy「长期记忆」项的目录/绑/感受三个字段，返回 (topic, bind, feel)。
+    词表外、缺失或自造词一律留空（按未归档处理）；绑限三值；
+    感受经相对时间清洗并截断到 60 字（判据在 prompt 中，机器侧只做机械归一）。
+    相对时间基准取折叠块自身日期，跨日块传入 None 时不做替换。"""
     topic = str(it.get("目录") or "").strip()
     if topic not in TOPIC_ORDER:
         topic = ""
@@ -404,7 +385,7 @@ def normalize_tidy_topic_bind_feel(it, base_day, sanitize):
 
 
 def topic_counts(entries):
-    """按固定序数各话题条数；返回 (计数dict, 未归档数)。topic 空的条目=未归档。"""
+    """按固定序数统计各话题条数，返回 (计数 dict, 未归档数)；topic 为空的条目计为未归档。"""
     counts = {t: 0 for t in TOPIC_ORDER}
     unfiled = 0
     for e in entries or []:
@@ -419,7 +400,7 @@ def topic_counts(entries):
 
 
 def topic_skeleton_text(entries):
-    """常驻骨架（~200 字）：话题名+条数。空库返回空串（不注入空目录）。"""
+    """生成常驻索引文本（约 200 字）：话题名与条数。空库返回空串，不注入空目录。"""
     counts, unfiled = topic_counts(entries)
     if not any(counts.values()):
         return ""
@@ -437,12 +418,11 @@ _RE_DATE_CURSOR = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def read_threads_text(entries, topic, limit=12, before="", with_feel=False):
-    """read_threads 主实现：某话题逐条目录（id/日期/内容开头），按 (date,id) 双键倒序；
-    未知话题诚实回报现有话题清单（不猜不编）。
-    T3（2026-11-25）：with_feel=True 带出 feel_ai 草稿，永远标「机器推测」（机器稿不冒充原话）。
-    N0-e（2026-11-25）翻页补漏：before=条目 id 游标（上一页末尾给的 id），取严格排在其后的
-    条目——排序带 id 次键，同一天超过一页不再漏条目（旧日期游标模拟漏 56%）；日期游标
-    向后兼容（翻该日期之前的）；无效游标响亮报错，不静默不硬猜。"""
+    """read_threads 主实现：列出某话题的条目目录（id/日期/内容开头），按 (date, id) 双键倒序。
+    未知话题返回现有话题清单，不做猜测。
+    with_feel=True 时带出 feel_ai 草稿，并标注为机器推测，不冒充原话。
+    before 为条目 id 游标，取严格排在其后的条目；排序带 id 次键，同一天超过一页也不漏条目。
+    日期形式的游标仍兼容，表示取该日期之前的条目；无效游标抛出错误，不静默处理。"""
     topic = str(topic or "").strip().strip('"').strip("'")
     if not topic:
         counts0, _u0 = topic_counts(entries)
@@ -498,11 +478,10 @@ def read_threads_text(entries, topic, limit=12, before="", with_feel=False):
 
 
 def read_l3_facts_text(facts, topic, limit=12, before=""):
-    """read_threads layer=L3 主实现（2026-12-12 起，「挪出去的真翻得回来」）：
-    翻 L3 核心认知全部事实——含本轮未常驻展示的挤出条目，数据在库就能翻到。
-    topic 支持话题长名（L3_TOPIC_CODES 映射到短码）与短码本身；空 topic 报目录。
-    推断条目行尾永挂「（机器推断，非原话）」；被取代条目挂「（已被取代）」。
-    按 (date,id) 倒序、id 游标翻页，与 read_threads_text 同款约定。只读纯函数。"""
+    """read_threads 的 layer=L3 实现：翻阅 L3 全部核心事实，含本轮未常驻展示的条目。
+    topic 支持话题长名（经 L3_TOPIC_CODES 映射为短码）与短码本身；topic 为空时返回目录。
+    推断条目行尾标「（机器推断，非原话）」，已被取代的条目标「（已被取代）」。
+    按 (date, id) 倒序、以 id 游标翻页，约定与 read_threads_text 一致。只读纯函数。"""
     facts = [f for f in (facts or []) if isinstance(f, dict)]
     topic = str(topic or "").strip().strip('"').strip("'")
     topic = L3_TOPIC_CODES.get(topic, topic)   # 长名→短码；短码/未知原样走
@@ -559,8 +538,8 @@ def read_l3_facts_text(facts, topic, limit=12, before=""):
 
 
 def correct_topic_entry(entries, entry_id, topic):
-    """T4 纯函数：使用方纠正机器标注的 topic。词表内或空串（撤销归档）；不造新词。
-    返回 (ok, msg, old, new)。只动 topic 一个字段，不碰角色的正文。"""
+    """纯函数：按使用方指定纠正条目的 topic。只接受词表内取值或空串（空串表示撤销归档），不新增词。
+    返回 (ok, msg, old, new)。只修改 topic 字段，不改条目正文。"""
     topic = str(topic or "").strip().strip('"').strip("'")
     if topic and topic not in TOPIC_ORDER:
         return False, ("「%s」不在话题表里。现有：%s；撤销归档把 topic 传空。"
@@ -574,9 +553,9 @@ def correct_topic_entry(entries, entry_id, topic):
 
 
 def verdict_feel_entry(entries, entry_id, verdict):
-    """T4 纯函数：使用方验收 feel_ai 草稿。「认」→ feel=草稿原文（转成原话）+ feel_ai_status=confirmed；
-    「不认」→ feel_ai_status=rejected（草稿保留只作审计，永不注入、永不转正）。
-    返回 (ok, msg, status)。"""
+    """纯函数：按使用方裁定处理 feel_ai 草稿，返回 (ok, msg, status)。
+    认领：feel 取草稿原文并转成原话，feel_ai_status=confirmed。
+    不认：feel_ai_status=rejected，草稿保留仅供审计，不注入、不转正。"""
     v = str(verdict or "").strip()
     if v not in ("认", "不认"):
         return False, "verdict 只收「认」或「不认」。", None
@@ -593,19 +572,19 @@ def verdict_feel_entry(entries, entry_id, verdict):
             return True, "%s 感受草稿已标「不认」：不转成你的字，也不会注入。" % entry_id, "rejected"
     return False, "没找到 id=%s 的条目。用 read_threads(with_feel=true) 翻目录拿 id。" % entry_id, None
 
-# =====================【F tidy 产出钳制 / O tidy 失败退避】=====================
-#  的另一半：产出数量也是参数。Memory_FrameWork 每轮 ≤3 条，AGENT tidy 原先无上限。
-#  注：第二批引入 UPDATE/DELETE 裁决算子后，裁决类产出不计入本配额——否则钳制会把
-# 该作的裁决挤出本趟、旧值残留。现在第一批还没有裁决算子，先钳长期记忆条数。
+# ---------- tidy 产出钳制与失败退避 ----------
+# 产出数量同样是可调参数：参考实现每轮 ≤3 条，本实现原先无上限。
+# 引入 UPDATE/DELETE 裁决算子后，裁决类产出不计入本配额——否则钳制会把
+# 本应落地的裁决挤出本趟，导致旧值残留。当前仅钳制长期记忆条数。
 MEM_TIDY_MAX_ITEMS = 8
-# O/R16：tidy 失败原文保留（好），但 900s 轮询无限重试=持续失败每 15 分钟烧一次调用。
-# 连续失败达上限后停试退避，机械安全阀照常兜底（一个保原文、一个保窗口，不冲突）。
+# tidy 失败时原文保留，但 900s 轮询无限重试会导致持续失败时每 15 分钟消耗一次调用。
+# 连续失败达上限后停止重试并退避，机械安全阀照常回退（分别保原文与保窗口，互不冲突）。
 TIDY_FAIL_MAX = 3
 
-# =====================【改动条例暴露（使用方能看见的"系统改了什么"账本）】=====================
-# 使用方只有 read_notes / recall_* 这些工具，看不见 project-thought——机器侧改动说明落
-# agent_memory/changelog.md（机器写的账本，不是角色的叙事层，宪法③不适用），三通道暴露：
-# ①版本变更后的首次启动把全文读给角色（一次）；②ops 状态头常驻一行指针；③read_changelog 工具。
+# ---------- 改动记录暴露（使用方可见的系统改动说明） ----------
+# 使用方只有 read_notes / recall_* 等工具，看不到代码仓库——机器侧改动说明落
+# agent_memory/changelog.md（机器写的记录，不属于使用方叙事层），通过三条通道暴露：
+# ①版本变更后首次启动时注入全文（一次）；②ops 状态头常驻一行指针；③read_changelog 工具。
 CHANGELOG_PATH = os.path.join(AGENT_MEMORY_DIR, "changelog.md")
 CHANGELOG_SEEN_FILE = os.path.join(AGENT_MEMORY_DIR, "changelog_seen.json")
 _CHANGELOG_SECTIONS = ("【粗览·", "【详细改动·", "【历史改动】")
@@ -617,15 +596,15 @@ def _changelog_version_of(text: str) -> str:
 
 
 def read_changelog(mode: str = "粗览") -> str:
-    """角色侧读改动条例：粗览（当前版本几行）/ 详细（本批逐条）/ 历史（以往各批）/ 全文。
-    ：mode 非法给粗览；输出钳在 12000 字内（账本本身小，防御性钳制）。"""
+    """返回改动条例文本。mode 取值为：粗览（当前版本概要）/ 详细（本批逐条）/ 历史（以往各批）/ 全文。
+    mode 非法时按粗览处理；输出限制在 12000 字以内。"""
     try:
         with open(CHANGELOG_PATH, "r", encoding="utf-8") as f:
             text = f.read()
     except OSError:
         return "（改动条例文件不存在或读不了——这本身不该发生，报给部署者。）"
-    # 2026-11-29 修复（存量 bug，人工核对）：ver 必须在剔除版本注释**之前**取——
-    # 原写法先删注释再取版本，永远得「未知」。对齐 _changelog_inject_block 的正确顺序。
+    # ver 必须在剔除版本注释之前取：原写法先删注释再取版本，永远得到「未知」。
+    # 与 _changelog_inject_block 的顺序保持一致。
     ver = _changelog_version_of(text) or "未知"
     text = text.replace("<!-- CHANGELOG_VERSION=" + ver + " -->", "").strip()
     mode = str(mode or "粗览").strip()
@@ -649,8 +628,8 @@ def read_changelog(mode: str = "粗览") -> str:
 
 
 def _changelog_inject_block() -> str:
-    """版本变更后的首次启动：把改动条例全文注入一轮（读给角色听一次），随后记下已读版本。
-    读取失败绝不阻塞主流程（fail-open，最多是角色这轮看不到全文）。"""
+    """版本变更后的首次启动调用：把改动条例全文注入一轮，随后记录已读版本。
+    读取失败不阻塞主流程（fail-open），该轮最多缺少全文。"""
     try:
         with open(CHANGELOG_PATH, "r", encoding="utf-8") as f:
             text = f.read()
@@ -678,13 +657,90 @@ def _changelog_inject_block() -> str:
         return ""
 
 
-# （2026-11-20）：启动加载时损坏且 .bak 也恢复不了的记忆文件路径集合——
-# 写盘守卫（_save_l2/_save_l3）据此拒绝覆盖写，宁可停更新也不把旧库抹掉；人工处理后重启即清。
+# 启动加载时已损坏且 .bak 也无法恢复的记忆文件路径集合——
+# 写盘守卫（_save_l2/_save_l3）据此拒绝覆盖写，宁可停止更新也不覆盖旧库。
+# 进程内 set 重启即失：损坏文件会在下次启动被当成
+# 「文件不存在」而以空库重新落盘，抹掉旧库存量。因此降级状态同步写入持久标记文件
+# （<path>.degraded），启动加载时据此恢复守卫；人工修复文件后删除标记即恢复写入。
 _MEM_DEGRADED = set()
 
+
+def _degraded_marker_path(path: str) -> str:
+    return path + ".degraded"
+
+
+def _mark_degraded(path: str, reason: str = "") -> None:
+    """把「文件已损坏、禁止覆盖写」记为持久标记，重启后仍拒绝写入。"""
+    _MEM_DEGRADED.add(os.path.normpath(path))
+    marker = _degraded_marker_path(path)
+    try:
+        tmp = marker + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"path": os.path.basename(path), "since": now_bj_str(), "reason": str(reason)[:200]},
+                      f, ensure_ascii=False)
+        os.replace(tmp, marker)
+    except OSError as e:
+        log_msg(f"[分层记忆] 降级标记写入失败（仍按进程内降级处理）：{e}")
+
+
+def _is_degraded(path: str) -> bool:
+    return os.path.normpath(path) in _MEM_DEGRADED
+
+# ---------- 记忆准入：来源 / 证据 / 状态 ----------
+ADMISSION_CANDIDATE_STATUS = ENTRY_STATUS_PENDING_VERIFY
+
+
+def _admission_candidate_mode() -> bool:
+    """返回是否处于严格模式。严格模式只影响之后的新写入，不重新判定已有条目。
+
+    必须经 tuning.get() 读取约束配置的最新值（面板配置优先，.env/环境变量只提供默认值），
+    不能读 tuning.MEMORY_CANDIDATE_MODE 模块属性，那是导入时的快照，不随配置变化。
+    tuning 异常时回退到环境变量解析，与 memory_service._candidate_mode / bridge._strict_mode 口径一致。"""
+    try:
+        return bool(int(tuning.get("MEMORY_CANDIDATE_MODE")))
+    except Exception:
+        raw = (os.environ.get("MEMORY_CANDIDATE_MODE") or "").strip().lower()
+        return raw in ("1", "true", "yes", "on")
+
+
+def _is_legacy_admission_entry(entry) -> bool:
+    """判断是否为旧格式条目：没有任何来源或准入字段。"""
+    if not isinstance(entry, dict):
+        return False
+    return not any(k in entry for k in ("origin", "admission_decision", "author_role"))
+
+
+def _migrate_legacy_entry(entry) -> bool:
+    """为旧条目回填来源说明（legacy_unattributed）；不改内容、不改状态、不删除。"""
+    if not isinstance(entry, dict) or not _is_legacy_admission_entry(entry):
+        return False
+    entry.update({
+        "origin": memory_admission.ORIGIN_LEGACY,
+        "author_role": memory_admission.AUTHOR_UNKNOWN,
+        "evidence_refs": [],
+        "evidence_quality": memory_admission.EVIDENCE_LEGACY_UNKNOWN,
+        "admission_decision": memory_admission.DECISION_GRANDFATHERED,
+        "admission_reason": "legacy_backfill",
+        "admission_policy_version": memory_admission.POLICY_VERSION,
+    })
+    return True
+
+
+def _l3_fact_visible(fact) -> bool:
+    """判断 L3 条目可否注入：旧格式条目继续展示；新格式条目须通过准入（推断/未验证按 fail-closed 排除）。"""
+    if not isinstance(fact, dict):
+        return True
+    if _is_legacy_admission_entry(fact):
+        return True
+    if (fact.get("admission_decision") == memory_admission.DECISION_GRANDFATHERED
+            and fact.get("origin") == memory_admission.ORIGIN_LEGACY):
+        return True
+    return memory_admission.is_l3_eligible(fact)
+
+
 class AsyncTieredMemory:
-    """异步分层记忆管理器（L0流水账/L2长期/L3核心；L1=qa_memory本体）。
-    所有文件读写经 asyncio.to_thread；_lock 串行化写入与整理，防止并发冲突。"""
+    """异步分层记忆管理器（L0 流水账 / L2 长期 / L3 核心；L1 为 qa_memory 本体）。
+    文件读写均经 asyncio.to_thread；_lock 串行化写入与整理，避免并发冲突。"""
 
     def __init__(self, storage_dir: str):
         self.dir = storage_dir
@@ -694,21 +750,46 @@ class AsyncTieredMemory:
         self.l3_path = os.path.join(self.dir, "L3_core.json")
         self._lock = asyncio.Lock()
         self._tidy_running = False   # 防止重复调度整理任务
-        # O/R16：tidy 连续失败计数与上次失败时刻——达到 TIDY_FAIL_MAX 停试退避，机械阀照常兜底
+        # tidy 连续失败计数与上次失败时刻：达到 TIDY_FAIL_MAX 后停止重试并退避，机械安全阀照常回退
         self._tidy_fail_streak = 0
         self._tidy_last_fail_ts = 0.0
         # L2/L3 启动时同步加载（文件很小）；L1即qa_memory，由bot_state.json负责恢复
         self.l2_long_term = self._load_json(self.l2_path, [])
-        self.l3_core = self._load_json(self.l3_path, dict(L3_CORE_DEFAULT))
+        self.l3_core = self._load_json(self.l3_path, copy.deepcopy(L3_CORE_DEFAULT))   # 深拷贝：dict() 浅拷贝会共享 facts 列表，tidy 追加会污染后续实例的缺省核心
         self.at_path = os.path.join(self.dir, "activity_trace.json")
         self.activity_trace = self._load_json(self.at_path, {"summary": "", "key_quotes": [], "open_items": [], "updated": 0.0})
-        #  R1（2026-11-21）：上轮 L2 召回命中的条目快照（id+关键词），record_pair 里做
-        # "真被使用"判定——LRAT 分级记账：ref_count 只证明"被想起"，ref_used 才证明"被使用"。
+        # 恢复上次进程留下的降级标记（重启后仍拒绝覆盖写，直到人工处理并删除标记）。
+        for _p in (self.l2_path, self.l3_path, self.at_path):
+            if os.path.exists(_degraded_marker_path(_p)):
+                _MEM_DEGRADED.add(os.path.normpath(_p))
+                log_msg(f"[分层记忆] ⛔ 发现降级标记，{os.path.basename(_p)} 继续禁止覆盖写："
+                        f"{_degraded_marker_path(_p)}")
+        # 记忆准入：旧格式 L2/L3 条目只回填来源字段（legacy_unattributed），不删改内容与状态
+        self._admission_migrated = {"l2": 0, "l3": 0}
+        # tidy 事务恢复：先撤销上次进程留下的未完成批次，再做迁移回填
+        self._tidy_tx_recover()
+        for _e in self.l2_long_term:
+            if _migrate_legacy_entry(_e):
+                self._admission_migrated["l2"] += 1
+        if isinstance(self.l3_core, dict) and isinstance(self.l3_core.get("facts"), list):
+            for _f in self.l3_core["facts"]:
+                if _migrate_legacy_entry(_f):
+                    self._admission_migrated["l3"] += 1
+        if self._admission_migrated["l2"]:
+            self._save_l2()
+        if self._admission_migrated["l3"]:
+            self._save_l3()
+        if self._admission_migrated["l2"] or self._admission_migrated["l3"]:
+            log_msg(f"[记忆准入] 旧条目回填 legacy_unattributed：L2 {self._admission_migrated['l2']} 条，L3 {self._admission_migrated['l3']} 条")
+            _ctr("admission_legacy_l2", self._admission_migrated["l2"])
+            _ctr("admission_legacy_l3", self._admission_migrated["l3"])
+        # 上轮 L2 召回命中的条目快照（id 与关键词），record_pair 中据此做
+        # 「真被使用」判定：ref_count 只表示被想起，ref_used 才表示被使用。
         self._last_recall_hits = []
-        #  CoreSlot 双写镜像已于 2026-11-29 按 到期裁定撤回；L3_core.json 是唯一真相源。
-        # ：L0 带 ID + 逐行哈希链（镜像层）。启动时对两份 JSONL 都做尾行防护
-        # （pitfalls #33：坏尾段备份 .corrupt-* + 截断前复核边界 + 告警不拒启动）。
-        self.l0_events_path = os.path.join(self.dir, "L0_events.jsonl")   # ：跟 self.dir（勿用模块级常量，防第二实例/冒烟窜库）
+        # 不使用 CoreSlot 双写镜像；L3_core.json 是唯一数据源。
+        # L0 镜像：带 ID 与逐行哈希链。启动时对两份 JSONL 都做尾行防护
+        # （坏尾段备份为 .corrupt-*，截断前复核边界，只告警不拒绝启动）。
+        self.l0_events_path = os.path.join(self.dir, "L0_events.jsonl")   # 跟随 self.dir（不用模块级常量，防止第二实例或冒烟测试串库）
         tg = conv_core.tail_guard_jsonl(self.l0_path)
         if tg["repaired"] or not tg["ok"]:
             _ctr("l0_tail_repaired" if tg["repaired"] else "l0_tail_error")
@@ -721,7 +802,7 @@ class AsyncTieredMemory:
         _last_ev = te.get("last_obj") or {}
         self._l0_prev_hash = _last_ev["hash"] if _last_ev.get("hash") else self._l0_legacy_anchor
         self._l0_ids = set()
-        try:   # 进程内碰撞检测底册：扫镜像文件已有 ID（启动一次性，O(n) 每行一次 json）
+        try:   # 进程内碰撞检测基准集合：扫描镜像文件已有 ID（启动时一次，O(n) 每行一次 json）
             if os.path.exists(self.l0_events_path):
                 with open(self.l0_events_path, "r", encoding="utf-8") as f:
                     for _ln in f:
@@ -734,14 +815,12 @@ class AsyncTieredMemory:
         except OSError as e:
             log_msg(f"[分层记忆] L0_events ID 底册扫描失败（镜像照常走）：{e}")
 
-    # ---------- 同步底层读写（统一在线程池里跑） ----------
+    # ---------- 同步底层读写（统一在线程池执行） ----------
     @staticmethod
     def _load_json(path, default):
-        """（2026-11-20，）：加载三态。
-        旧病：except 一把抓返回默认值——"坏了"被当成"没有"，下一次写盘把"没有"变成新基线（清空放大器）。
-        现在：文件不存在（首次运行）→ 默认值；JSON 损坏 → 改名 *.corrupt-<ts> 留证 →
-        尝试 .bak 恢复（ 产出）；.bak 也没有 → 记入 _MEM_DEGRADED（写盘守卫据此拒绝覆盖写，
-        宁可这轮不更新也不把旧库存量抹掉）。"""
+        """加载 JSON 文件，按三种情况处理：
+        文件不存在（首次运行）返回 default；JSON 损坏时改名为 *.corrupt-<ts> 留证并尝试用 .bak 恢复；
+        .bak 也不可用时记入 _MEM_DEGRADED，写盘守卫据此拒绝覆盖写，避免用默认值覆盖原有数据。"""
         if not os.path.exists(path):
             return default
         try:
@@ -768,7 +847,7 @@ class AsyncTieredMemory:
                     log_msg(f"[分层记忆] .bak 恢复失败（{e2}），该文件进入降级守卫")
             else:
                 log_msg("[分层记忆] 无 .bak 可恢复，该文件进入降级守卫")
-            _MEM_DEGRADED.add(os.path.normpath(path))
+            _mark_degraded(path, f"corrupt and .bak recovery failed: {e}")
             return default
 
     def _append_ledger(self, records):
@@ -776,32 +855,33 @@ class AsyncTieredMemory:
             for r in records:
                 f.write(json.dumps(r, ensure_ascii=False) + "\n")
             f.flush()
-            os.fsync(f.fileno())   # ：断电不丢本批尾部（半行由 JSONL 尾行防护兜底）
+            os.fsync(f.fileno())   # 断电时本批尾部不丢（残缺半行由 JSONL 尾行防护处理）
 
-    # ---------- L0 带 ID 镜像（，spec/01） ----------
+    # ---------- L0 带 ID 镜像（spec） ----------
     def _l0_new_id(self) -> str:
-        """≥10 位 hex 随机段 + 进程内碰撞检测（撞了换种子重发，spec/01 ）。"""
+        """生成 L0 事件 ID：≥10 位 hex 随机段，进程内检测碰撞，冲突则换种子重新生成。"""
         for _ in range(3):
             nid = conv_core.new_id("l0")
             if nid not in self._l0_ids:
                 self._l0_ids.add(nid)
                 return nid
         _ctr("l0_id_collision")
-        return conv_core.new_id("l0")   # 三连撞（10 位 hex 概率≈0）也放行
+        return conv_core.new_id("l0")   # 连续三次 ID 碰撞（10 位 hex 概率≈0）也放行
 
-    def _append_l0_events(self, events: list) -> None:
-        """：legacy L0_ledger.jsonl 追加成功后，同批消息镜像进 L0_events.jsonl
-        （schema=1：id/ts/ts_epoch/actor/kind/role/content/note + prev_hash/hash）。
-        best-effort：镜像任何失败只计数+日志，绝不影响 legacy 主路径（真相源不动）。
-        链断即停：失败后置 _l0_prev_hash=None，下批先重推链头再写——不带断链继续。
-        影子：本文件现无任何读路径消费。"""
+    def _append_l0_events(self, events: list) -> list:
+        """把本批消息镜像写入 L0_events.jsonl（schema=1：id/ts/ts_epoch/actor/kind/role/content/note
+        与 prev_hash/hash），在 legacy L0_ledger.jsonl 追加成功后执行。
+        best-effort：镜像失败只计数并记日志，不影响 legacy 主路径。
+        链断即停：失败后置 _l0_prev_hash=None，下批先重建链头再写，不带着断链继续。
+        该文件当前没有读路径消费。"""
         if self._l0_prev_hash is None:
             t = conv_core.tail_guard_jsonl(self.l0_events_path)
             _last = t.get("last_obj") or {}
             self._l0_prev_hash = _last.get("hash") or self._l0_legacy_anchor
             _ctr("l0_chain_resume")
+        _written = []
         for rec in events:
-            # 字段与 spec/01 §2 对齐（schema_version 命名 + 八个溯源字段齐全）；
+            # 字段与 spec 对齐（schema_version 命名 + 八个溯源字段齐全）；
             # 宿主扩展（role/note/ts_epoch）按规范收进 meta，不占顶层字段。
             _kind = rec.get("kind", "message")
             body = {
@@ -829,18 +909,19 @@ class AsyncTieredMemory:
                     f.flush()
                     os.fsync(f.fileno())
                 self._l0_prev_hash = body["hash"]
+                _written.append(body["id"])
                 _ctr("l0_event_mirror_ok")
             except Exception as e:
                 _ctr("l0_event_mirror_error")
                 self._l0_prev_hash = None
                 log_msg(f"[分层记忆] ⚠ L0_events 镜像失败（legacy 不受影响）：{e}")
                 break
+        return _written
 
     @staticmethod
     def _atomic_json_write(path, obj):
-        """（2026-11-20）：原子落盘——tmp 写满 fsync 后 os.replace；
-        替换前把上一版留 .bak（给  恢复路径）。半截写永远只伤 tmp，
-        正文文件要么是旧版要么是新版，不存在第三种状态。"""
+        """原子落盘：写 tmp 并 fsync 后 os.replace 替换，替换前把上一版留为 .bak。
+        写入中断只影响 tmp，目标文件要么是旧版要么是新版，不存在中间状态。"""
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(obj, f, ensure_ascii=False, indent=2)
@@ -855,9 +936,8 @@ class AsyncTieredMemory:
 
     @staticmethod
     def _parse_tidy_json(raw: str):
-        """A6（2026-11-20）：tidy 输出解析强化。先剥 ```json 围栏，再从每个 '{' 位置
-        raw_decode 取第一个能完整解析的 dict——JSON 前后有散文、或输出里出现多个对象时，
-        旧的贪婪正则拼出非法 JSON 整趟作废，这里只认第一个合法对象。"""
+        """解析 tidy 的模型输出：先剥离 ```json 围栏，再从每个 '{' 位置 raw_decode，
+        取第一个能完整解析的 dict。输出前后有说明文字或含多个对象时，只取第一个合法对象。"""
         s = (raw or "").strip()
         m = re.search(r"```(?:json)?\s*(.*?)\s*```", s, re.S)
         if m:
@@ -874,68 +954,200 @@ class AsyncTieredMemory:
                 return obj
         return None
 
-    def _save_l2(self):
-        #  降级守卫：加载时损坏且无 .bak 的文件，拒绝覆盖写——防止 [] + 当趟新条目抹掉旧库
-        if os.path.normpath(self.l2_path) in _MEM_DEGRADED:
+    def _save_l2(self) -> bool:
+        # 降级守卫：加载时损坏且无 .bak 的文件拒绝覆盖写，防止用 [] 加当趟新条目覆盖旧库
+        if _is_degraded(self.l2_path):
             _ctr("memory_degraded_blocked")
             log_msg("[分层记忆] ⛔ L2 处于降级守卫（启动时损坏未恢复），本次不落盘；原文在 L0/sessions，等人工处理")
-            return
-        self._atomic_json_write(self.l2_path, self.l2_long_term)
-        _integrity_seal_record("L2_long_term.json")   # 落盘封链
+            return False
+        try:
+            self._atomic_json_write(self.l2_path, self.l2_long_term)
+            _integrity_seal_record("L2_long_term.json")   # 落盘后写入哈希链
+        except Exception as e:
+            _ctr("memory_save_error")
+            log_msg(f"[分层记忆] ⛔ L2 落盘失败，本次不折叠 L1、不删消息：{e}")
+            return False
+        return True
 
     def correct_topic(self, entry_id, topic):
-        """T4（2026-11-25）：角色纠正机器标注的 topic——角色的工具，不是机器代笔。
-        只动 topic 字段，走 _save_l2 同款原子写+封链。"""
-        ok, msg, _o, _n = correct_topic_entry(self.l2_long_term, entry_id, topic)
+        """按使用方指定纠正机器标注的 topic，只修改 topic 字段。
+        写入走 _save_l2 的原子写与封链路径。"""
+        ok, msg, old_topic, _new = correct_topic_entry(self.l2_long_term, entry_id, topic)
         _ctr("topic_corrected" if ok else "topic_correct_failed")
         if ok:
-            self._save_l2()
+            if not self._save_l2():
+                # 保存未落盘：回退内存中的改动，避免调用方误判为已保存
+                for e in self.l2_long_term or []:
+                    if isinstance(e, dict) and str(e.get("id") or "") == str(entry_id):
+                        e["topic"] = old_topic
+                        break
+                return "X 保存失败，话题纠正未落盘（重启后会回滚）：" + msg
             log_msg("[话题纠正] %s" % msg)
         return ("OK " if ok else "X ") + msg
 
     def verdict_feel(self, entry_id, verdict):
-        """T4（2026-11-25）：角色验收 feel_ai——「认」转正成角色的字（feel），「不认」永不转正。
-        走 _save_l2 同款原子写+封链。"""
+        """裁定 feel_ai 草稿：认领后转正为 feel，「不认」永不转正。
+        写入走 _save_l2 的原子写与封链路径。"""
+        before = None
+        for e in self.l2_long_term or []:
+            if isinstance(e, dict) and str(e.get("id") or "") == str(entry_id):
+                before = dict(e)
+                break
         ok, msg, st = verdict_feel_entry(self.l2_long_term, entry_id, verdict)
         if ok:
             _ctr("feel_confirmed" if st == "confirmed" else "feel_rejected")
-            self._save_l2()
+            if not self._save_l2():
+                if before is not None:
+                    for e in self.l2_long_term or []:
+                        if isinstance(e, dict) and str(e.get("id") or "") == str(entry_id):
+                            e.clear()
+                            e.update(before)
+                            break
+                return "X 保存失败，感受验收未落盘（重启后会回滚）：" + msg
             log_msg("[感受验收] %s" % msg)
         else:
             _ctr("feel_verdict_failed")
         return ("OK " if ok else "X ") + msg
 
-    def _save_l3(self):
-        if os.path.normpath(self.l3_path) in _MEM_DEGRADED:
+    def _save_l3(self) -> bool:
+        if _is_degraded(self.l3_path):
             _ctr("memory_degraded_blocked")
             log_msg("[分层记忆] ⛔ L3 处于降级守卫，本次不落盘")
+            return False
+        try:
+            self._atomic_json_write(self.l3_path, self.l3_core)
+            _integrity_seal_record("L3_core.json")   # L3 入链：核心设定同样需要哈希链记录
+        except Exception as e:
+            _ctr("memory_save_error")
+            log_msg(f"[分层记忆] ⛔ L3 落盘失败：{e}")
+            return False
+        return True
+        # 不使用 CoreSlot 双写镜像；L3_core.json 是唯一数据源。
+
+    # ---------- tidy 事务（可恢复 + 失败回滚） ----------
+    # 目标：L2 保存失败后，L3 磁盘不保留新值、L1 折叠消息不提前移除、重试行为一致。
+    # tidy_tx.json 记录事务状态（tx_id/阶段）；tidy_tx_l2_before.json / tidy_tx_l3_before.json
+    # 是提交前的旧状态备份。全部成功时由 _tidy_tx_finish 删除这三个文件；
+    # 中途崩溃时由启动时的 _tidy_tx_recover 统一撤销回旧值（chunk 仍在 L1，下轮重新整理，
+    # 宁可重复也不丢记忆）。
+
+    def _tidy_tx_paths(self):
+        return (os.path.join(self.dir, "tidy_tx.json"),
+                os.path.join(self.dir, "tidy_tx_l2_before.json"),
+                os.path.join(self.dir, "tidy_tx_l3_before.json"))
+
+    def _tidy_tx_begin(self):
+        """进入提交阶段：备份 L2/L3 旧状态并写入事务元数据；已有未完成事务时沿用（幂等）。"""
+        tx_path, l2_bak, l3_bak = self._tidy_tx_paths()
+        if os.path.exists(tx_path):
+            return   # 上次同进程残留：保留更老的备份（恢复逻辑只在 __init__ 跑）
+        try:
+            self._atomic_json_write(l2_bak, self.l2_long_term)
+            self._atomic_json_write(l3_bak, self.l3_core)
+            self._atomic_json_write(tx_path, {
+                "tx_id": uuid.uuid4().hex[:12],
+                "stage": "started",
+                "ts": time.time(),
+                "pid": os.getpid(),
+            })
+        except OSError as e:
+            log_msg(f"[分层记忆] ⚠ tidy 事务备份写失败（继续无事务保护）：{e}")
+
+    def _tidy_tx_stage(self, stage: str):
+        tx_path, _, _ = self._tidy_tx_paths()
+        if not os.path.exists(tx_path):
             return
-        self._atomic_json_write(self.l3_path, self.l3_core)
-        _integrity_seal_record("L3_core.json")   # A3（2026-11-20）：L3 入链——人格核心不该裸奔
-        #  CoreSlot 双写镜像已于 2026-11-29 按 到期裁定撤回；L3_core.json 是唯一真相源。
+        try:
+            with open(tx_path, "r", encoding="utf-8") as f:
+                tx = json.load(f)
+            if isinstance(tx, dict):
+                tx["stage"] = stage
+                tx["updated"] = time.time()
+                self._atomic_json_write(tx_path, tx)
+        except (OSError, ValueError):
+            pass   # 阶段推进是 best-effort，事务恢复以文件存在性为准
+
+    def _tidy_tx_finish(self):
+        """事务成功后删除事务的三个文件（含各自的 .bak）。"""
+        for p in self._tidy_tx_paths():
+            for q in (p, p + ".bak"):
+                try:
+                    if os.path.exists(q):
+                        os.remove(q)
+                except OSError:
+                    pass
+
+    def _tidy_tx_rollback_l3(self) -> bool:
+        """L2 保存失败时用事务备份原子回写 L3（含哈希链写入），使 L3 不保留新值。"""
+        _, _, l3_bak = self._tidy_tx_paths()
+        if not os.path.exists(l3_bak):
+            return False
+        try:
+            with open(l3_bak, "r", encoding="utf-8") as f:
+                l3_old = json.load(f)
+            self._atomic_json_write(self.l3_path, l3_old)
+            _integrity_seal_record("L3_core.json")
+            return True
+        except Exception as e:
+            _ctr("tidy_tx_rollback_failed")
+            log_msg(f"[分层记忆] ⛔ L3 回滚失败，磁盘可能残留新值，等人工处理：{e}")
+            return False
+
+    def _tidy_tx_recover(self):
+        """启动自检：发现未完成的 tidy 事务则撤销，把 L2/L3 恢复到事务前状态，返回撤销说明或 None。
+        不改动 L1：已折叠消息若尚未删除，下一轮会重新整理（允许重复，不丢记忆）。"""
+        tx_path, l2_bak, l3_bak = self._tidy_tx_paths()
+        if not os.path.exists(tx_path):
+            return None
+        try:
+            with open(tx_path, "r", encoding="utf-8") as f:
+                tx = json.load(f)
+            if not isinstance(tx, dict):
+                tx = {"stage": "unknown"}
+        except (OSError, ValueError):
+            tx = {"stage": "unreadable"}
+        restored = []
+        for bak, target in ((l2_bak, self.l2_path), (l3_bak, self.l3_path)):
+            if not os.path.exists(bak):
+                continue
+            try:
+                with open(bak, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                self._atomic_json_write(target, data)
+                restored.append(os.path.basename(target))
+            except Exception:
+                pass
+        if "L2_long_term.json" in [os.path.basename(p) for p in restored]:
+            self.l2_long_term = self._load_json(self.l2_path, [])
+        if "L3_core.json" in [os.path.basename(p) for p in restored]:
+            self.l3_core = self._load_json(self.l3_path, copy.deepcopy(L3_CORE_DEFAULT))   # 深拷贝：dict() 浅拷贝会共享 facts 列表，tidy 追加会污染后续实例的缺省核心
+        self._tidy_tx_finish()
+        log_msg(f"[分层记忆] ⚠ 发现未完成的 tidy 批次事务（stage={tx.get('stage')}），已撤销回滚：{restored or '无备份可回写'}")
+        _ctr("tidy_tx_recovered")
+        return {"tx": tx, "restored": restored}
 
     def _save_activity_trace(self):
         try:
             self._atomic_json_write(self.at_path, self.activity_trace)
-            _integrity_seal_record("activity_trace.json")   # A3：活动线索入链
+            _integrity_seal_record("activity_trace.json")   # 活动线索入链
         except Exception as e:
             log_msg(f"[分层记忆] 活动线索保存失败: {e}")
 
     # ---------- L1（qa_memory）辅助 ----------
     @staticmethod
     def _qa() -> list:
-        return get_qa_memory()  # 每次现取全局引用（ 经 state hook 接 coc 活对象），兼容 load_state 的重绑定
+        return get_qa_memory()  # 每次现取全局引用（经 state hook 绑定到 coc 的活动对象），兼容 load_state 的重绑定
 
     @staticmethod
     def est_tokens() -> int:
-        """估算L1 token占用（中文≈1.5 token/字，按全部消息内容长度估算）"""
+        """估算 L1 的 token 占用（中文约 1.5 token/字，按全部消息内容长度计算）。"""
         return int(sum(len(m.get("content", "")) for m in get_qa_memory()) * 1.5)
 
     # ---------- 核心写入 ----------
     async def record_pair(self, user_msg: str, assistant_msg: str):
-        """对话结束后写入：L0流水账（线程池）+ L1工作记忆（qa_memory）。
-        超过token阈值时调度后台整理（不阻塞回复）。
-        分层记忆关闭时只写 L1（原始路径），不写 L0、不触发整理。"""
+        """记录一轮对话：L0 流水账（线程池写入）与 L1 工作记忆（qa_memory）。
+        超过 token 阈值时调度后台整理，不阻塞当前回复。
+        分层记忆关闭时只写 L1，不写 L0，也不触发整理。"""
         ts = time.time()
         if not TIERED_MEMORY_ENABLED:
             self._qa().append({"role": "user", "content": user_msg, "ts": ts})
@@ -948,17 +1160,19 @@ class AsyncTieredMemory:
                 [{"role": "user", "content": user_msg, "ts": ts},
                  {"role": "assistant", "content": assistant_msg, "ts": _pair_ts2}],
             )
-            # ：legacy 落账后镜像带 ID 版本（锁内同批同序；失败不影响上面 legacy 行）
-            await asyncio.to_thread(self._append_l0_events, [
+            # legacy 落账后写入带 ID 的镜像（锁内同批同序；失败不影响上面的 legacy 行）
+            _l0_ids_added = await asyncio.to_thread(self._append_l0_events, [
                 {"role": "user", "content": user_msg, "ts": ts},
                 {"role": "assistant", "content": assistant_msg, "ts": _pair_ts2},
             ])
-            # qa_memory 也带 ts：整理时按它切「当日概要」的日期分组（旧条目无 ts 不影响）
-            self._qa().append({"role": "user", "content": user_msg, "ts": ts})
-            self._qa().append({"role": "assistant", "content": assistant_msg, "ts": time.time()})
-            #  R1：LRAT 分级记账——上一轮召回命中且本轮回答真用了（关键词重叠≥1）→ ref_used+1。
-            # ref_count（被想起）与 ref_used（被使用）分两本账：前者是排序信号，后者才是留存信号
-            # （实证：ref 37870 vs confirm 66，"被想起"和"真有用"差两个数量级）。零行为变化：
+            # qa_memory 也带 ts 和 L0 事件 id：整理时按它切「当日概要」的日期分组，并给 tidy 产物留证据锚
+            _user_ev = _l0_ids_added[0] if len(_l0_ids_added) > 0 else ""
+            _asst_ev = _l0_ids_added[1] if len(_l0_ids_added) > 1 else ""
+            self._qa().append({"role": "user", "content": user_msg, "ts": ts, "event_id": _user_ev})
+            self._qa().append({"role": "assistant", "content": assistant_msg, "ts": time.time(), "event_id": _asst_ev})
+            # 上一轮召回命中且本轮回答确实用到（关键词重叠 ≥1）时 ref_used+1。
+            # ref_count（被想起）与 ref_used（被使用）分开记录：前者是排序信号，后者才是留存信号
+            # （实测 ref 约 37870 而 confirm 66，「被想起」与「真有用」相差两个数量级）。当前零行为变化：
             # ref_used 现阶段只进 retention 试算字段，不影响任何判决。
             try:
                 _hits = self._last_recall_hits or []
@@ -980,10 +1194,11 @@ class AsyncTieredMemory:
         self._schedule_safety_valve()
 
     def maybe_schedule_tidy(self, reason: str):
-        """L1超过触发线且没有整理任务在跑 → 起后台整理任务（不阻塞当前回复）。
-        失败退避与周期路（tidy_loop）同规——streak≥TIDY_FAIL_MAX 停试不起，
-        streak>0 按指数退避未到期不起；防"停试期间每条超线消息都再起一次注定失败的整理"。
-        恢复语义不变：任一路成功一趟即清零 streak，此后两路照常。"""
+        """L1 超过触发线且当前没有整理任务在跑时，启动后台整理任务（不阻塞当前回复）。
+        失败退避与 tidy_loop 同规则：streak ≥ TIDY_FAIL_MAX 时不再启动；
+        streak > 0 时按指数退避，未到下次尝试时间不启动，避免反复发起注定失败的整理。
+        任一路径成功一次即清零 streak。"""
+        tuning.refresh(globals())
         if not TIERED_MEMORY_ENABLED:
             return
         if self._tidy_running:
@@ -991,7 +1206,7 @@ class AsyncTieredMemory:
         if self.est_tokens() <= MEM_TOKEN_TRIGGER:
             return
         if self._tidy_fail_streak >= TIDY_FAIL_MAX:
-            return   # 停试退避（与周期路同规）：不再烧注定失败的调用；结构化告警 会告警，机械阀兜底
+            return   # 停试退避（与周期路径同规）：不再发起注定失败的调用；结构化告警会提示，机械安全阀回退
         if self._tidy_fail_streak > 0:
             backoff = MEM_TIDY_INTERVAL * (2 ** min(self._tidy_fail_streak, 4))
             if time.time() - self._tidy_last_fail_ts < backoff:
@@ -999,10 +1214,11 @@ class AsyncTieredMemory:
         try:
             asyncio.get_running_loop().create_task(self.tidy_until_target(reason))
         except RuntimeError:
-            pass  # 事件循环未启动时忽略，tidy_loop 周期任务会兜住
+            pass  # 事件循环未启动时忽略，由 tidy_loop 周期任务处理
 
     def _schedule_safety_valve(self):
-        """机械安全阀调度：LLM 整理停摆导致 token 冲破硬上限时，纯代码折叠保底"""
+        """在 LLM 整理停摆导致 token 超过硬上限时，调度纯代码折叠作为保底手段。"""
+        tuning.refresh(globals())
         if not TIERED_MEMORY_ENABLED:
             return
         if self.est_tokens() <= MEM_HARD_CAP:
@@ -1013,10 +1229,11 @@ class AsyncTieredMemory:
             pass
 
     async def mechanical_safety_valve(self):
-        """LLM 不可用（断网/整理连续失败）时的最后闸门：
-        1) 原文整段先落 sessions.jsonl（保住 verbatim，信息不灭）
-        2) 再把 qa_memory 截到最近 MEM_KEEP_RECENT 条
-        纯代码执行，不依赖任何模型调用。"""
+        """LLM 不可用（断网或整理连续失败）时的最后手段：
+        1) 先把原文整段写入 sessions.jsonl，保留 verbatim 原始文本；
+        2) 再把 qa_memory 截到最近 MEM_KEEP_RECENT 条。
+        纯代码执行，不依赖模型调用。"""
+        tuning.refresh(globals())
         async with self._lock:
             qa = self._qa()
             if len(qa) <= MEM_KEEP_RECENT or self.est_tokens() <= MEM_HARD_CAP:
@@ -1031,9 +1248,10 @@ class AsyncTieredMemory:
         log_msg(f"[安全阀] LLM整理停摆兜底：机械折叠{len(chunk)}条（原文已留档 sessions.jsonl），"
                 f"L1剩余{len(self._qa())}条（约{self.est_tokens()}token）")
 
-    # ---------- 整理（AI自主：先留日期/判断/想法，再决定整理内容） ----------
+    # ---------- 整理（保留日期、判断与想法，再决定整理内容） ----------
     def _take_fold_snapshot(self):
-        """取最旧一块消息快照（不立即移除，整理成功后再移除，失败则原样保留）"""
+        """取最旧一块消息的快照；不立即移除，整理成功后才移除，失败则原样保留。"""
+        tuning.refresh(globals())
         qa = self._qa()
         if len(qa) <= MEM_KEEP_RECENT:
             return None
@@ -1049,10 +1267,9 @@ class AsyncTieredMemory:
         return list(qa[:taken])
 
     def _trace_for_prompt(self) -> str:
-        """把现有活动线索渲染成提示词段落：让模型在「当前状态」上更新，
-        而不是只凭一段更早的对话重建（否则整理一次就退回到旧时点）。
-        ：包 <sys_inject> 标记——这是系统注入的即时状态，不是对话，
-        配合 MEM_TIDY_PROMPT 第13条，永不收进四类产物。"""
+        """把当前活动线索渲染为提示词段落，使模型在现有状态上更新，而非仅凭更早的对话重建。
+        输出包在 <sys_inject> 标记内，表明是系统注入的即时状态而非对话；
+        配合 MEM_TIDY_PROMPT 第 13 条，不进入四类产物。"""
         at = self.activity_trace or {}
         lines = []
         if at.get("summary"):
@@ -1065,7 +1282,8 @@ class AsyncTieredMemory:
         return "<sys_inject>\n" + body + "\n</sys_inject>"
 
     async def tidy_once(self, reason: str) -> bool:
-        """执行一轮整理：快照→AI自主摘要（requests在线程池）→写L2→移除已折叠消息"""
+        """执行一轮整理：取快照 → 模型摘要（requests 在线程池）→ 写 L2 → 移除已折叠消息。"""
+        tuning.refresh(globals())
         async with self._lock:
             chunk = self._take_fold_snapshot()
         if not chunk:
@@ -1086,7 +1304,7 @@ class AsyncTieredMemory:
         date_str = datetime.datetime.now(BJ_TZ).strftime("%Y-%m-%d %H:%M")
         existing_threads = sorted({e.get("thread_id", "") for e in self.l2_long_term if e.get("thread_id")})
         threads_str = "、".join(existing_threads) if existing_threads else "（暂无）"
-        # 2.d 近邻条目（ 裁决的靶子）：现有 L2 里关键词与折叠文本重叠的 active 条目，带ID 附给 prompt。
+        # 近邻条目（裁决目标）：现有 L2 中关键词与折叠文本重叠的 active 条目，带 ID 附给 prompt。
         # 只取 top12 控预算；每行过 sanitize_inject（注入出口）；包 <sys_inject>（第13条：不是对话，不许收进产物）。
         _neigh_scored = []
         for e in self.l2_long_term:
@@ -1098,12 +1316,12 @@ class AsyncTieredMemory:
         _neigh_scored.sort(key=lambda x: (-x[0], str(x[1].get("date", ""))), reverse=False)
         _neigh_scored.sort(key=lambda x: -x[0])   # 命中数降序，稳定排序保持日期先后
         if len(_neigh_scored) > 12:
-            _ctr("inj_neigh_dropped", len(_neigh_scored) - 12)   # R10：截断可见
+            _ctr("inj_neigh_dropped", len(_neigh_scored) - 12)   # 截断需可观测
             _neigh_scored = _neigh_scored[:12]
 
-        #  证据窗：近 3 天 L2 里与该条 keywords 机械重叠（≥1 个实词关键词）的 active 条目。
-        # "现在已经"只能引用这里的证据；查无证据 → 三态里的"什么都不改"（沉默不是变化的证据）。
-        # 引用格式设计定稿：带日期和原话骨头。约定/保护类不走窗（本就少重提，走复查日期周期）。
+        # 证据窗：近 3 天 L2 中与该条 keywords 机械重叠（至少 1 个实词关键词）的 active 条目。
+        # 「现在已经」只能引用这里的证据；查无证据时不做任何修改（沉默不是变化的证据）。
+        # 引用格式须带日期与原话片段。约定与保护类条目不走此窗口（很少被重提，改走复查日期周期）。
         _GENERIC_KW = {"教训", "约定", "判断", "整理", "偏向", "心情", "偏好", "日常",
                        "补充", "认知", "概要", "偏好类"}
         _today_day = datetime.datetime.now(BJ_TZ).strftime("%Y-%m-%d")
@@ -1159,9 +1377,9 @@ class AsyncTieredMemory:
         else:
             neighbors_str = "（无近邻）"
 
-        #  笔记近邻：角色的笔记（agent_notes.md 索引）里关键词与折叠文本重叠的条目，top6 附给 prompt。
-        # UPDATE/DELETE 落档后角色可能要对笔记里的旧说法写更正批注——靶子必须先给角色看（闭世界）。
-        # 锚中间层（3.3.i）同构：行号不进上下文，宿主侧 nb 编号→行号注册表，模型引用走 nb 编号。
+        # 笔记近邻：使用方笔记（agent_notes.md 索引）中关键词与折叠文本重叠的条目，取 top6 附给 prompt。
+        # UPDATE/DELETE 落档后需要能对笔记中的旧说法写更正批注，因此目标必须先给出（闭世界）。
+        # 行号不进上下文：宿主侧维护 nb 编号到行号的注册表，模型只引用 nb 编号。
         _nb_registry = {}
         _nb_scored = []
         for _e in (_notes_index._index.get("entries") or []):
@@ -1174,14 +1392,14 @@ class AsyncTieredMemory:
         _nb_scored.sort(key=lambda x: (str(x[1].get("ts") or "")))     # 同分保持时间先后
         _nb_scored.sort(key=lambda x: -x[0])                            # 命中数降序
         if len(_nb_scored) > 6:
-            _ctr("nb_neigh_dropped", len(_nb_scored) - 6)               # R10：截断可见
+            _ctr("nb_neigh_dropped", len(_nb_scored) - 6)               # 截断需可观测
             _nb_scored = _nb_scored[:6]
         if _nb_scored:
             _nb_lines = []
             for _i, (_h, _e) in enumerate(_nb_scored, 1):
                 _hnd = f"nb{_i}"
-                # ：注册表带条目 ID——批注落盘优先走 ID 双寻址（notes.annotate_note
-                # 内部锚点重解析当前行号），ID 是旧索引遗留时回退行号。行号仍是显示值。
+                # 注册表带条目 ID：批注落盘优先按 ID 寻址（notes.annotate_note
+                # 内部锚点重解析当前行号）；旧索引遗留条目回退行号寻址。行号仍用于显示。
                 _nb_registry[_hnd] = (_e.get("id"), int(_e.get("line") or 0))
                 _nb_lines.append(sanitize_inject(
                     f"{_hnd} | {_e.get('ts','')} | part={_e.get('part','note')} | "
@@ -1190,7 +1408,7 @@ class AsyncTieredMemory:
         else:
             notebook_str = "（无{{NOTEBOOK_NAME}}近邻）"
 
-        #  查证点（2026-11-14 已核实）：注入只发生在拼 prompt 这一步（threads/trace 两个系统段），
+        # 注入只发生在拼 prompt 这一步（threads/trace 两个系统段），
         # record_pair 只追加 user/assistant 原文，qa_memory 里没有注入内容——无需额外隔离。
         prompt = MEM_TIDY_PROMPT.format(date=date_str, hist=hist,
                                         threads="<sys_inject>" + threads_str + "</sys_inject>",
@@ -1209,11 +1427,11 @@ class AsyncTieredMemory:
             resp = await asyncio.to_thread(_call)
         except Exception as e:
             log_msg(f"[分层记忆] 整理调用失败（{reason}）: {e}")
-            self._tidy_fail_streak += 1          # O：连续失败计数（≥TIDY_FAIL_MAX 停试退避）
+            self._tidy_fail_streak += 1          # 连续失败计数（≥TIDY_FAIL_MAX 时停止重试并退避）
             self._tidy_last_fail_ts = time.time()
             _ctr("tidy_fail")
             return False
-        # P token 成本计量：tidy 每趟记录 LLM token 花费，按日聚合进对账（"为了记住花了多少"）
+        # token 成本计量：tidy 每趟记录 LLM token 花费，按日聚合进每日统计
         try:
             _usage = resp.get("usage") or {}
             if _usage.get("total_tokens"):
@@ -1222,15 +1440,15 @@ class AsyncTieredMemory:
             pass
         raw = ((resp.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
         raw = raw.strip()
-        # 解析AI输出（A6 2026-11-20：旧贪婪 r"\{.*\}" 遇两个对象/尾随散文即整趟作废；
-        # 现在先剥 ```json 围栏，再从每个 '{' 位置 raw_decode 取第一个合法 dict）
+        # 解析模型输出：原先的贪婪正则 r"\{.*\}" 遇两个对象或尾随散文即整趟作废；
+        # 现在先剥 ```json 围栏，再从每个 '{' 位置 raw_decode 取第一个合法 dict。
         data = None
         try:
             data = self._parse_tidy_json(raw)
         except Exception:
             data = None
         if not isinstance(data, dict):
-            # 解析失败落盘原始输出供事后对照（只追加不覆盖，帮助定位是格式漂移还是模型抽风）
+            # 解析失败时落盘原始输出供事后对照（只追加不覆盖，便于区分格式漂移与模型输出异常）
             try:
                 fail_dir = os.path.join(AGENT_MEMORY_DIR, "tidy_raw_fail")
                 os.makedirs(fail_dir, exist_ok=True)
@@ -1245,29 +1463,29 @@ class AsyncTieredMemory:
             _ctr("tidy_fail")
             _ctr("skip_parse_fail")
             return False
-        date_day = datetime.datetime.now(BJ_TZ).strftime("%Y-%m-%d")   # 仅作条目 date 字段（整理批次日）
-        # ：相对时间替换的基准=折叠块自身的日期；单日才替换，跨日/缺 ts 不替换
+        date_day = datetime.datetime.now(BJ_TZ).strftime("%Y-%m-%d")   # 仅作条目 date 字段（整理执行日期）
+        # 相对时间替换的基准为折叠块自身的日期；仅单日块替换，跨日或缺 ts 不替换
         _rel_base = self._fold_chunk_base(chunk)
-        # 退化监控（ 记录型）：tidy 输出原文的 rep/conc/mattr50——整理时复读，L2 里就进重复条目（永久追加）
+        # 退化监控（仅记录）：tidy 输出原文的 rep/conc/mattr50——若整理时复读，L2 会写进重复条目（永久追加）
         try:
             log_msg(degeneration.summarize(degeneration.observe(raw, kind="tidy_raw")))
         except Exception:
             pass
-        # 2.d NONE 门控（dsh-memories Strict no-op gate，吸收 L）：显式无产出 ≠ 解析失败，防 NONE 误判触发重试风暴（R14）
+        # NONE 门控：显式无产出不等于解析失败，防止把 NONE 误判为失败而触发重试风暴
         explicit_none = bool(data.get("NONE"))
         if explicit_none:
             _ctr("tidy_none")
         items = data.get("长期记忆") or []
         if not isinstance(items, list):
             items = []
-        # F 产出钳制（ 的另一半）：产出数量也是参数。超出的直接舍弃并计数——
-        #  注：第二批 UPDATE/DELETE 裁决算子落地后，裁决类不计入本配额。
+        # 产出钳制：产出数量同样是可调参数。超出部分直接舍弃并计数——
+        # 注：UPDATE/DELETE 裁决算子落地后，裁决类产出不计入本配额。
         if len(items) > MEM_TIDY_MAX_ITEMS:
             _ctr("skip_over_quota", len(items) - MEM_TIDY_MAX_ITEMS)
             items = items[:MEM_TIDY_MAX_ITEMS]
         # 原文整段落档（verbatim 层）：derived 锚 = 落档时间戳，重审/回查靠它回原文
         archived_at = await asyncio.to_thread(_append_sessions_jsonl, chunk)
-        # 时间锚（2026-11-19）：批次对话时间区间 [ts_min, ts_max] 由代码机械算（LLM 不参与，杜绝编造锚）；
+        # 时间锚：对话时间区间 [ts_min, ts_max] 由代码计算（模型不参与，避免编造锚点）；
         # L0 无覆盖（分层记忆开启前的老消息）→ None，不假装可翻。
         _chunk_anchor = await asyncio.to_thread(ledger_anchor.build_chunk_anchor, self.l0_path, chunk)
         _ctr("anchor_sealed" if _chunk_anchor else "anchor_skip")
@@ -1282,17 +1500,17 @@ class AsyncTieredMemory:
                 continue
             kws = [str(k).strip() for k in (it.get("关键词") or []) if str(k).strip()][:5]
             thread = str(it.get("话题") or "").strip()
-            # 话题目录（批次 T 增量，p3-20261124.3）：tidy 写入时标目录/绑/感受草稿——
-            # 词表外与缺省一律留空（未归档可见，宁缺毋滥不造新词）；感受照角色判据，机器稿不注入。
+            # 话题目录：tidy 写入时标注目录、绑、感受草稿——
+            # 词表外与缺省一律留空（未归档对使用方可见，不造新词）；感受按使用方判据，机器草稿不注入。
             dir_topic, bind, feel_ai = normalize_tidy_topic_bind_feel(it, _rel_base, self._sanitize_relative_time)
             try:
                 salience = min(1.0, max(0.0, float(it.get("重要性", 0.5))))
             except (TypeError, ValueError):
-                salience = 0.5   # 2.b  二分：缺省=一般事实（0.5 会沉底走重审，不再默认免衰减）
+                salience = 0.5   # 重要性二分：缺省为一般事实（0.5 会随时间归档并走重审，不再默认免衰减）
             context_s = self._sanitize_relative_time(str(it.get("情境") or "").strip(), _rel_base)
             judgment = self._sanitize_relative_time(str(data.get("判断") or "").strip(), _rel_base) if i == 0 else ""
             thoughts = self._sanitize_relative_time(str(data.get("想法") or "").strip(), _rel_base) if i == 0 else ""
-            # D 敏感词拦截（写入出口）：L2 是派生层，密钥形态串不许落档；命中整条跳过并计数。
+            # 敏感词拦截（写入出口）：L2 是派生层，密钥形态串不允许落档；命中则整条跳过并计数。
             # 原文已在 sessions 落档（那边走脱敏而非丢弃，保原文不丢）。
             _sec_name, _sec_m = secret_find(content + " " + judgment + " " + thoughts + " " + " ".join(kws) + " " + feel_ai)
             if _sec_m:
@@ -1303,18 +1521,19 @@ class AsyncTieredMemory:
             entry = {"date": date_day, "type": "tidy", "content": content,
                      "keywords": kws, "thread_id": thread, "links": [],
                      "salience": salience,
-                     "context": context_s,                    # 编码情境（Tulving）：召回线索匹配用
-                     "protected": bool(it.get("保护")),        # 2.c 保护标志：沉底也不行（2.h 衰减跳过）
-                     "topic": dir_topic,                       # 话题目录（T）：角色起的八词，词表外留空=未归档
-                     "bind": bind,                             # 绑定标记（角色的衰减判据：绑住动作/人，不看次数）
-                     "feel_ai": feel_ai,                       # 感受草稿：机器稿待角色逐条验收转正；不注入召回
+                     "context": context_s,                    # 编码情境：用于召回线索匹配
+                     "protected": bool(it.get("保护")),        # 保护标志：不参与衰减（衰减阶段跳过）
+                     "topic": dir_topic,                       # 话题目录：使用方定义的词表，词表外留空即未归档
+                     "bind": bind,                             # 绑定标记（衰减判据：是否绑定具体动作或人，不看次数）
+                     "feel_ai": feel_ai,                       # 感受草稿：待使用方逐条确认转正；不参与召回注入
+                     "_evidence_quote": str(it.get("证据") or "").strip(),
                      "derived": {"archived_at": archived_at, "count": len(chunk), **(_chunk_anchor or {})}}
             if i == 0:  # 首条携带本轮AI留下的判断与自主想法
                 entry["judgment"] = judgment
                 entry["thoughts"] = thoughts
                 entry["salience"] = max(salience, 0.8)   # 带判断的条目至少认知级
             new_entries.append(entry)
-        # 2.d「试过不行」显式类别（deja rejected 的 AGENT 化）：认知型 0.8，上限3条，防重蹈覆辙
+        # 「试过不行」显式类别：认知型权重 0.8，上限 3 条，用于避免重复踩坑
         tried = data.get("试过不行") if isinstance(data.get("试过不行"), list) else []
         for t in tried[:3]:
             t = self._sanitize_relative_time(str(t).strip(), _rel_base)
@@ -1334,8 +1553,8 @@ class AsyncTieredMemory:
         if len(tried) > 3:
             _ctr("skip_over_quota", len(tried) - 3)
         if not new_entries:
-            # AI认为没有值得长期记的 → 把判断/想法本身记为整理痕迹，消息仍折叠出L1
-            # （NONE 门控下同样走这里：痕迹条记录判断，不算硬凑长期记忆）
+            # 模型认为没有值得长期记住的内容时，把判断/想法记作整理痕迹，消息仍从 L1 折叠出
+            # （NONE 门控下同样走这里：痕迹条只记录判断，不算凑数长期记忆）
             new_entries.append({
                 "date": date_day, "type": "tidy_note",
                 "content": f"[整理判断] {self._sanitize_relative_time(str(data.get('判断') or '本段无需长期记忆').strip(), _rel_base)}",
@@ -1344,33 +1563,103 @@ class AsyncTieredMemory:
                 "thread_id": "", "links": [], "salience": 0.1,   # 过程性痕迹，正常衰减
                 "derived": {"archived_at": archived_at, "count": len(chunk), **(_chunk_anchor or {})},
             })
+        # 记忆准入：tidy 产物默认不能直接变为 active，统一经过来源与证据判定；
+        # 证据必须是本批 chunk 里真实用户消息的精确子串，且能指到带 id 的 L0 事件。
+        _adm_mode = _admission_candidate_mode()
+        _chunk_events = []
+        for _m in chunk:
+            if isinstance(_m, dict):
+                _chunk_events.append({
+                    "id": str(_m.get("event_id") or ""),
+                    "role": _m.get("role") or "",
+                    "type": "message",
+                    "text": _m.get("content") or "",
+                })
+        for _entry in new_entries:
+            _quote = str(_entry.pop("_evidence_quote", "") or "").strip()
+            _refs = []
+            if _quote and _chunk_events:
+                _nq = memory_admission._norm_text(_quote)
+                for _ce in _chunk_events:
+                    if (_ce.get("role") == "user" and _ce.get("id")
+                            and _nq and _nq in memory_admission._norm_text(_ce.get("text"))):
+                        _refs.append(_ce["id"])
+            _ev = memory_admission.validate_evidence(_refs, _quote, _chunk_events)
+            _origin = (memory_admission.ORIGIN_TIDY_USER_STATEMENT if _quote
+                       else memory_admission.ORIGIN_AGENT_INFERENCE)
+            _admit = memory_admission.decide_admission(
+                origin=_origin, author_role=memory_admission.AUTHOR_TIDY,
+                evidence_refs=_refs, evidence_text=_quote, evidence=_ev,
+                secret_hit=0, conflict_unresolved=False, explicit_user_request=False,
+                candidate_mode=_adm_mode,
+                active_status=ENTRY_STATUS_ACTIVE,
+                candidate_status=ADMISSION_CANDIDATE_STATUS,
+                rejected_status="rejected")
+            _entry.update(_admit)
+            if _quote and isinstance(_entry.get("derived"), dict):
+                _entry["derived"]["evidence_text"] = _quote[:400]
+            _ctr("admission_status_" + str(_admit.get("status") or "unknown"))
+            _ctr("admission_reason_" + str(_admit.get("admission_reason") or "unknown"))
         async with self._lock:
-            # L3核心新增（只增不删；重复内容跳过）。F 钳制：代码层强制 ≤2 条（原先只写在 prompt 里）
-            # 启用批（2026-12-12）：facts 已迁移为 dict——新增走 dict 写入（id/date/source/topic/
-            # claim_type/content/superseded/expires）；「推断：」前缀 → claim_type=推断（，
-            # 注入与翻读永挂「机器推断」标注，不冒充角色说过的话）；去重按 content 文本级（跨形态）。
+            # 落盘失败必须可见且可回滚：先留 L2/L3 快照，任何一步写盘失败
+            # 就恢复内存态、不删 L1 消息、返回 False，等下一轮重试（宁可重复整理也不丢记忆）。
+            _l2_before = copy.deepcopy(self.l2_long_term)
+            _l3_before = copy.deepcopy(self.l3_core)
+            # 事务登记：第一次磁盘写入前登记事务并备份旧状态
+            self._tidy_tx_begin()
+            # L3 核心新增（只增不删，重复内容跳过）。代码层强制 ≤2 条（原先只写在 prompt 里）
+            # facts 已迁移为 dict：新增按 dict 写入（id/date/source/topic/
+            # claim_type/content/superseded/expires）；「推断：」前缀对应 claim_type=推断，
+            # 注入与翻读始终带「机器推断」标注，不冒充使用方原话）；去重按 content 文本级（跨形态）。
             adds = data.get("核心新增") or []
             if isinstance(adds, list):
                 changed = False
                 l3_added = 0
                 _today_l3 = datetime.datetime.now(BJ_TZ).strftime("%Y-%m-%d")
+                _now_l3 = now_bj_str()
                 _exist = {_l3_fact_text(f) for f in self.l3_core.setdefault("facts", [])}
                 for a in adds[:2]:
-                    a = str(a).strip()
+                    _a_evidence = ""
+                    if isinstance(a, dict):
+                        _a_evidence = str(a.get("证据") or a.get("evidence") or "").strip()
+                        a = str(a.get("内容") or a.get("content") or "").strip()
+                    else:
+                        a = str(a).strip()
                     _is_infer = a.startswith("推断：") or a.startswith("推断:")
                     _content = a[3:].strip() if _is_infer else a
                     if not _content or _content in _exist:
                         continue
-                    _s2n, _s2m = secret_find(_content)
+                    _s2n, _s2m = secret_find(_content + " " + _a_evidence)
                     if _s2m:
                         _ctr("secret_blocked")
                         _ctr("skip_secret")
                         log_msg(f"[敏感词] L3核心新增含密钥形态（{_s2n}），跳过：{_content[:40]!r}")
                         continue
-                    #  L3 guard（engramory 拒绝逻辑）：facts 满 N 后拒绝一切使 L3 变大的写入，
+                    # 记忆准入：L3 只接受有用户原话证据确认的稳定事实；
+                    # 模型推断不能作为常驻事实；严格模式下禁止新增任何模型派生的 L3 facts。
+                    if _is_infer:
+                        _ctr("l3_inferred_blocked")
+                        log_msg(f"[记忆准入] L3 拒绝模型推断事实：{_content[:40]!r}")
+                        continue
+                    if _adm_mode:
+                        _ctr("l3_strict_blocked")
+                        continue
+                    _a_refs = []
+                    if _a_evidence and _chunk_events:
+                        _naq = memory_admission._norm_text(_a_evidence)
+                        for _ce in _chunk_events:
+                            if (_ce.get("role") == "user" and _ce.get("id")
+                                    and _naq and _naq in memory_admission._norm_text(_ce.get("text"))):
+                                _a_refs.append(_ce["id"])
+                    _a_ev = memory_admission.validate_evidence(_a_refs, _a_evidence, _chunk_events)
+                    if not _a_ev.get("ok"):
+                        _ctr("l3_unverified_blocked")
+                        log_msg(f"[记忆准入] L3 缺少可核对的用户原话证据，拒绝写入：{_content[:40]!r}（{_a_ev.get('reason')}）")
+                        continue
+                    # L3 guard：facts 满 N 后拒绝一切使 L3 变大的写入，
                     # 显式拒绝（计数+日志）不静默截断；缩容路径（verify 裁决）不在本增长点，天然放行。
-                    # N2 启用批：L3_SINK_ENABLED=True 时条数闸门撤掉，换注入侧常驻预算闸门
-                    # （满才沉=挤出常驻不展示、目录行明说，数据照旧只追加，宪法①零删除）；False=现状。
+                    # L3_SINK_ENABLED=True 时取消条数上限检查，改由注入侧的常驻预算控制
+                    # （预算满才移出常驻展示，并用目录行明示，数据仍只追加、不删除）；False 时保持上述条数上限。
                     if (not L3_SINK_ENABLED) and len(self.l3_core["facts"]) >= L3_FACTS_MAX:
                         _ctr("l3_guard_rejected")
                         log_msg(f"[L3守卫] facts 已满 {len(self.l3_core['facts'])}/{L3_FACTS_MAX}，"
@@ -1380,17 +1669,33 @@ class AsyncTieredMemory:
                         "id": "f_" + uuid.uuid4().hex[:12],
                         "date": _today_l3, "source": "tidy",
                         "topic": l3_topic_of(_content), "bind": "",
-                        "claim_type": "推断" if _is_infer else "概括",
-                        "content": _content, "superseded": False, "expires": ""})
+                        "claim_type": "概括",
+                        "content": _content, "superseded": False, "expires": "",
+                        "origin": memory_admission.ORIGIN_TIDY_USER_STATEMENT,
+                        "author_role": memory_admission.AUTHOR_TIDY,
+                        "evidence_refs": list(_a_refs),
+                        "evidence_quality": memory_admission.EVIDENCE_EXACT_USER_QUOTE,
+                        "evidence_text": _a_evidence[:400],
+                        "admission_decision": memory_admission.DECISION_AUTO_ACTIVE,
+                        "admission_reason": memory_admission.REASON_VERIFIED_USER_STATEMENT,
+                        "admission_policy_version": memory_admission.POLICY_VERSION,
+                        "created_at": _now_l3})
                     _exist.add(_content)
-                    if _is_infer:
-                        _ctr("l3_inferred_written")
                     changed = True
                     l3_added += 1
                 if len(adds) > 2:
                     _ctr("skip_over_quota", len(adds) - 2)
                 if changed:
-                    await asyncio.to_thread(self._save_l3)
+                    self._tidy_tx_stage("l3_saving")
+                    _ok3 = await asyncio.to_thread(self._save_l3)
+                    if not _ok3:
+                        # L3 未写入磁盘：撤销内存态并清除事务（无部分提交）
+                        self.l3_core = _l3_before
+                        self._tidy_tx_finish()
+                        _ctr("tidy_abort_save")
+                        log_msg("[分层记忆] L3 落盘失败，本批已整体放弃（未部分提交）")
+                        return False
+                    self._tidy_tx_stage("l3_saved")
                 _ctr("l3_written", l3_added)
                 if ((not L3_SINK_ENABLED) and len(self.l3_core.get("facts", [])) >= L3_FACTS_WARN
                         and not getattr(self, "_l3_warn_fired", False)):
@@ -1398,12 +1703,9 @@ class AsyncTieredMemory:
                     _ctr("l3_guard_warn")
                     log_msg(f"[L3守卫] ⚠ facts 达 {len(self.l3_core.get('facts', []))}/{L3_FACTS_MAX}"
                             f"（90% 预警线），接近容量上限——该安排 verify 缩容了")
-            # 移除已折叠消息（仅当L1头部仍是快照原对象——期间若被!clear清过则跳过移除）
-            qa = self._qa()
-            if len(qa) >= len(chunk) and all(qa[i] is chunk[i] for i in range(len(chunk))):
-                get_qa_memory()[:] = qa[len(chunk):]
-            # ===== 2.d  五算子裁决落档（UPDATE/DELETE/KEEP_BOTH/ADD/NOOP，Mem0 框架）=====
-            # 宪法①：不改写不删除——旧条目只标记 status=superseded + supersedes_by/invalid_at 指针，原文永不物理动。
+            # 已折叠消息的移除放在 L2 落盘成功之后，避免出现「L1 已删、L2 未写入」。
+            # ---------- 五算子裁决落档（UPDATE/DELETE/KEEP_BOTH/ADD/NOOP） ----------
+            # 设计约束：不改写、不删除——旧条目只标记 status=superseded 并写入 supersedes_by/invalid_at 指针，原文永不物理修改。
             verdict_entries = []
             verdicts = data.get("裁决") if isinstance(data.get("裁决"), list) else []
             _id2entry = {str(e.get("id")): e for e in self.l2_long_term if e.get("id")}
@@ -1413,7 +1715,7 @@ class AsyncTieredMemory:
                 if _m:
                     _next_id = max(_next_id, int(_m.group(1)))
             _invalid_now = datetime.datetime.now(BJ_TZ).strftime("%Y-%m-%d %H:%M")
-            _nb_tasks = []   #  笔记批注任务：(nb编号, 批注文本)，落档成功才收集
+            _nb_tasks = []   # 笔记批注任务：(nb 编号, 批注文本)，仅在落档成功后收集
 
             def _new_eid():
                 nonlocal _next_id
@@ -1429,7 +1731,7 @@ class AsyncTieredMemory:
                 newc = self._sanitize_relative_time(str(v.get("新内容") or "").strip(), _rel_base)
                 reason = str(v.get("理由") or "").strip()[:60]
                 if op in ("UPDATE", "DELETE", "KEEP_BOTH") and tgt is None:
-                    _ctr("verdict_no_target")   # 不许编造不存在的ID
+                    _ctr("verdict_no_target")   # 不接受不存在的 ID
                     continue
                 if op in ("NOOP", ""):
                     _ctr("verdict_noop")
@@ -1437,7 +1739,7 @@ class AsyncTieredMemory:
                 if op in ("UPDATE", "KEEP_BOTH") and not newc:
                     _ctr("verdict_noop")
                     continue
-                # 反义防并（prompt 第15条的代码兜底）：否定词/数字/日期不一致 → 强制改判 KEEP_BOTH
+                # 反义防并（prompt 第 15 条的代码回退）：否定词/数字/日期不一致时强制改判 KEEP_BOTH
                 if op == "UPDATE" and tgt is not None and _anti_merge_guard(str(tgt.get("content") or ""), newc):
                     op = "KEEP_BOTH"
                     _ctr("verdict_guard_kept")
@@ -1449,10 +1751,10 @@ class AsyncTieredMemory:
                 if op == "UPDATE":
                     _nid = _new_eid()
                     tgt["status"] = ENTRY_STATUS_SUPERSEDED
-                    tgt["supersedes_by"] = _nid           # 墓碑指针：曾被记为 X → 已更正为 Y
-                    tgt["invalid_at"] = _invalid_now      # 双时间轴（Zep）
+                    tgt["supersedes_by"] = _nid           # 更正指针：曾被记为 X → 已更正为 Y
+                    tgt["invalid_at"] = _invalid_now      # 双时间轴：记录失效时刻
                     tgt["superseded_reason"] = reason
-                    #  角色写的过渡索引（旧值不盖，只挂角色的过渡句；旧条浮现时注入层优先显示它）
+                    # 使用方写的过渡说明（不覆盖旧值，只挂过渡句；旧条被召回时注入层优先显示它）
                     _trans = self._sanitize_relative_time(str(v.get("过渡行") or "").strip(), _rel_base)
                     if _trans:
                         tgt["transition"] = _trans[:200]
@@ -1467,7 +1769,7 @@ class AsyncTieredMemory:
                         "source_event_id": str(archived_at),
                         "derived": {"archived_at": archived_at, "count": len(chunk), **(_chunk_anchor or {})}})
                     _ctr("verdict_update")
-                    #  笔记批注收集（反义防并改判 KEEP_BOTH 的走不到这里——旧条未作废不出批注）
+                    # 笔记批注收集（被反义防并改判为 KEEP_BOTH 的不会到此——旧条未作废则不出批注）
                     _nb_anno = v.get(persona.PERSONA["notebook_name"] + "批注")
                     if isinstance(_nb_anno, dict):
                         _nb_tasks.append((str(_nb_anno.get("目标") or "").strip(),
@@ -1485,8 +1787,8 @@ class AsyncTieredMemory:
                 elif op == "KEEP_BOTH":
                     _nid = _new_eid()
                     tgt_id = str(tgt.get("id") or "")
-                    tgt["conflict_pair"] = _nid           # 双向登记：注入层据此标注「打架的」（条件 A）
-                    tgt["ever_conflicted"] = True         #  error-gated：打架未决＝出过错，双方进优先复审池
+                    tgt["conflict_pair"] = _nid           # 双向登记：注入层据此标注两条相互矛盾的条目
+                    tgt["ever_conflicted"] = True         # error-gated：冲突未裁决即视为出过错，双方进入优先复审池
                     verdict_entries.append({
                         "id": _nid, "date": date_day, "type": "tidy", "content": newc,
                         "keywords": list(tgt.get("keywords") or [])[:5],
@@ -1497,7 +1799,7 @@ class AsyncTieredMemory:
                         "derived": {"archived_at": archived_at, "count": len(chunk), **(_chunk_anchor or {})}})
                     _ctr("verdict_keep_both")
                 elif op == "ADD":
-                    # ADD=补充新记录、旧的保留：计入条数配额（ 只豁免 UPDATE/DELETE/KEEP_BOTH 冲突裁决）
+                    # ADD 表示补充新记录、保留旧条：计入条数配额（仅 UPDATE/DELETE/KEEP_BOTH 冲突裁决豁免）
                     if len(new_entries) >= MEM_TIDY_MAX_ITEMS:
                         _ctr("skip_over_quota")
                         continue
@@ -1510,15 +1812,15 @@ class AsyncTieredMemory:
                         "source_event_id": str(archived_at),
                         "derived": {"archived_at": archived_at, "count": len(chunk), **(_chunk_anchor or {})}})
                     _ctr("verdict_add")
-            #  笔记批注落盘：闭世界（nb 编号只认本轮注册表，编造即拒）+ 降序应用
+            # 笔记批注落盘：闭世界（nb 编号只认本轮注册表，编造的拒绝）+ 按行号降序应用
             # （annotate_note 插入会平移后续行号，先高后低互不影响）。annotate_note 内部自带
-            # 200 字钳制/密钥扫描/索引平移；批注是角色的字（宪法③：机器只搬运位置，不代写内容）。
+            # 200 字钳制/密钥扫描/索引平移；批注由使用方书写（机器只处理位置，不代写内容）。
             for _hnd, _txt in _nb_tasks:
                 if _hnd and _hnd not in _nb_registry:
-                    _ctr("nb_anno_bad_handle")        # 编造 nb 编号：闭世界外，拒
+                    _ctr("nb_anno_bad_handle")        # 编造的 nb 编号不在闭世界内，拒绝
                     log_msg(f"[{{NOTEBOOK_NAME}}批注·整理] 编造nb编号被拒：{_hnd!r}")
                 elif not _txt:
-                    _ctr("nb_anno_missing")           # 给了目标没给内容
+                    _ctr("nb_anno_missing")           # 提供了目标但未提供内容
             _nb_ok = []
             for _hnd, _txt in _nb_tasks:
                 if _hnd in _nb_registry and _txt:
@@ -1528,7 +1830,7 @@ class AsyncTieredMemory:
             # 带 ID 的条目由 annotate_note 内部重解析行号，排序仍用注册时的行号值（同批一致）。
             for (_eid, _ln), _txt in sorted(_nb_ok, key=lambda x: -x[0][1]):
                 try:
-                    # ：ID 在（新索引统一补发后必然在）→ 走 ID 双寻址；遗留无 ID → 行号路径
+                    # 有条目 ID 时按 ID 寻址（新索引统一补发后必然存在）；遗留无 ID 时走行号路径
                     _res = annotate_note(_ln, _txt, entry_id=_eid) if _eid else annotate_note(_ln, _txt)
                 except Exception as _e:
                     _res = f"批注写入失败：{_e}"
@@ -1539,23 +1841,40 @@ class AsyncTieredMemory:
                 else:
                     _ctr("nb_anno_rejected")
                     log_msg(f"[{{NOTEBOOK_NAME}}批注·整理拒绝] 行 {_ln}：{str(_res)[:80]}")
-            # 新条目统一补 id + 来源批次（ 来源可溯：revoke_source 靠它连根作废一批）
+            # 新条目统一补 id 与来源批次（revoke_source 依赖它按批作废）
             for _ne in new_entries + verdict_entries:
                 if not _ne.get("id"):
                     _ne["id"] = _new_eid()
                 _ne.setdefault("source_event_id", str(archived_at))
             # L2追加 + 重建话题内关联 links + 落盘（原始消息已在L0流水账，无需重复写）
             self.l2_long_term.extend(new_entries + verdict_entries)
-            # links 重建是 O(n²) 纯 CPU 活，挪线程池跑，不再阻塞事件循环
+            # links 重建是 O(n²) 纯 CPU 计算，放到线程池执行，避免阻塞事件循环
             await asyncio.to_thread(self._rebuild_links)
-            await asyncio.to_thread(self._save_l2)
+            self._tidy_tx_stage("l2_saving")
+            _ok2 = await asyncio.to_thread(self._save_l2)
+            if not _ok2:
+                # L2 保存失败时：L3 磁盘回滚到事务前值，内存副本一并退回，
+                # L1 折叠消息不动（删除在 L2 成功之后），整批无部分提交，重试行为一致。
+                _l3_disk_rolled = self._tidy_tx_rollback_l3()
+                self.l2_long_term = _l2_before
+                self.l3_core = _l3_before
+                self._tidy_tx_finish()
+                _ctr("tidy_abort_save")
+                _ctr("tidy_tx_l3_rolled_back")
+                log_msg("[分层记忆] ⛔ L2 落盘失败，批次已回滚：%s，L1 未折叠，等下一轮重试"
+                        % ("L3 已回写到旧值" if _l3_disk_rolled else "本批未写 L3"))
+                return False
+            # L2 确认落盘后才删除已折叠的 L1 消息（仅当头部仍是快照中的原对象）。
+            qa = self._qa()
+            if len(qa) >= len(chunk) and all(qa[i] is chunk[i] for i in range(len(chunk))):
+                get_qa_memory()[:] = qa[len(chunk):]
             # L1.5 活动线索：当前进行中的话题/事项（含关键原话），折叠后仍持续可见，不参与衰减
             act = data.get("活动线索") or {}
             if isinstance(act, dict):
                 old_at = self.activity_trace or {}
 
                 def _no_secret(x, tag):
-                    """活动线索是逐字注入每轮 prompt 的派生层——密钥形态串不许进（R4 写入出口）"""
+                    """脱敏守卫：活动线索会逐字注入每轮 prompt，密钥形态的字符串不得写入。"""
                     _sn, _sm = secret_find(x)
                     if _sm:
                         _ctr("secret_blocked")
@@ -1565,15 +1884,15 @@ class AsyncTieredMemory:
                     return x
 
                 at_summary = _no_secret(self._sanitize_relative_time(str(act.get("摘要") or "").strip(), _rel_base), "摘要")
-                # ：关键原话永不替换——prompt 第 9 条要求逐字照抄，
-                # 代码兜底却把它里的"昨天"改掉=机器改写"原话"，自相矛盾
+                # 关键原话永不替换：prompt 第 9 条要求逐字照抄，
+                # 代码侧若把其中的「昨天」改掉，等于机器改写「原话」，自相矛盾
                 at_quotes = [y for q in (act.get("关键原话") or []) if str(q).strip()
                              for y in [_no_secret(str(q).strip(), "原话")] if y][:3]
                 at_open = [y for t in (act.get("未完成") or []) if str(t).strip()
                            for y in [_no_secret(self._sanitize_relative_time(str(t).strip(), _rel_base), "未完成")] if y][:5]
                 closed = {self._sanitize_relative_time(str(x).strip(), _rel_base)
                           for x in (act.get("已结束") or []) if str(x).strip()}
-                # 现有线索里没被明确标记结束的项一律保留：宁可留旧，不可失忆
+                # 现有线索中未被明确标记结束的项一律保留（保留旧项优于丢失信息）
                 merged_quotes, merged_open = [], []
                 for q in at_quotes + [str(x) for x in (old_at.get("key_quotes") or [])]:
                     q = q.strip()
@@ -1593,10 +1912,10 @@ class AsyncTieredMemory:
                     }
                     await asyncio.to_thread(self._save_activity_trace)
                     _ctr("trace_updated")
-            #  收敛双路径：当日概要 → 滚动槽位（近因时间轴，取代独立 rolling 摘要器）
+            # 当日概要写入滚动槽位（近因时间轴，取代独立的 rolling 摘要器）
             daily = data.get("当日概要") if isinstance(data.get("当日概要"), list) else []
             roll_lines = []
-            per_day_cnt = {}   # F 钳制：每天最多三行（原先只写在 prompt 第12条里，现在代码层强制）
+            per_day_cnt = {}   # 代码层强制每天最多三行（原先只写在 prompt 第 12 条里）
             for d in daily:
                 if not isinstance(d, dict):
                     _ctr("skip_not_dict")
@@ -1625,7 +1944,7 @@ class AsyncTieredMemory:
         # ref_count 增量在 build_recall_context 里 GIL-safe 累加，tidy 落盘时一起 flush
         async with self._lock:
             self._flush_ref_counts()
-        # 守恒断言：三账对账（只对账不修复；不平响亮 log+计数，不中断 tidy 流程）
+        # 守恒断言：三项一致性检查（只检查不修复；不平项写日志并计数，不中断 tidy 流程）
         try:
             _cprobs = self.assert_consistency()
             if _cprobs:
@@ -1636,7 +1955,7 @@ class AsyncTieredMemory:
                 _ctr("consistency_ok")
         except Exception as _ce:
             log_msg(f"[分层记忆] 守恒断言异常（不中断 tidy）：{_ce}")
-        # O：成功一趟即重置连续失败计数；/：写路径计数 + 当日对账快照 + prompt 版本入日志
+        # 成功一趟即重置连续失败计数；同时记录写路径计数、当日计数快照与 prompt 版本
         self._tidy_fail_streak = 0
         _ctr("l2_written", len(new_entries) + len(verdict_entries))
         log_msg(f"[分层记忆] 整理完成（{reason}｜prompt={PROMPT_VERSION}）：折叠{len(chunk)}条→"
@@ -1644,10 +1963,15 @@ class AsyncTieredMemory:
                 f"日行{len(roll_lines)}行，L1剩余{len(self._qa())}条（约{self.est_tokens()}token），"
                 f"L3核心{len(self.l3_core.get('facts', []))}条")
         log_msg(f"[对账·今日] {_daily_snapshot()}")
+        # 整批全部落盘成功（L3/L2 已确认，L1 已折叠）后删除事务的三个文件
+        self._tidy_tx_finish()
         return True
 
-    async def tidy_until_target(self, reason: str, max_rounds: int = MEM_TIDY_MAX_ROUNDS):
-        """连续整理直到低于目标token或达到轮数上限；最后跑 verify→decay 自反。"""
+    async def tidy_until_target(self, reason: str, max_rounds: int = None):
+        """连续整理直到 token 低于目标值或达到轮数上限，最后执行 verify→decay。"""
+        tuning.refresh(globals())
+        if max_rounds is None:
+            max_rounds = MEM_TIDY_MAX_ROUNDS
         if not TIERED_MEMORY_ENABLED:
             return
         if self._tidy_running:
@@ -1676,7 +2000,7 @@ class AsyncTieredMemory:
                 await self.apply_decay()
             except Exception as e:
                 log_msg(f"[分层记忆] apply_decay 异常: {e}")
-            # 月记（/）：跨月首次整理成功 → 把上月日行串成角色的月线（低频/幂等/失败静默）
+            # 月记：跨月首次整理成功时把上月日行汇总成月记（低频、幂等、失败静默）
             if any_tidy:
                 try:
                     await maybe_month_diary()
@@ -1690,33 +2014,36 @@ class AsyncTieredMemory:
     # ---------- 辅助：字段惰性初始化（避免写一次性迁移脚本） ----------
     @staticmethod
     def _ensure_entry_fields(entry: dict):
-        """首次遇到旧条目缺失 status/ref_count 等字段时补默认值。原地修改。"""
-        entry.setdefault("status", ENTRY_STATUS_ACTIVE)
+        """为旧条目补齐缺失的 status/ref_count 等字段默认值；原地修改条目。"""
+        if "status" not in entry:
+            # 记忆准入：旧格式缺 status 补为 active；新格式缺 status 视为未知，按 fail-closed 置为待核
+            entry["status"] = (ENTRY_STATUS_ACTIVE if _is_legacy_admission_entry(entry)
+                               else ADMISSION_CANDIDATE_STATUS)
         entry.setdefault("ref_count", 0)
         entry.setdefault("confirm_count", 0)
         entry.setdefault("decay_score", 1.0)
         entry.setdefault("thread_id", "")
         entry.setdefault("links", [])
-        entry.setdefault("conflict_streak", 0)   # 连续被验冲突次数：连续2次才静默（防单次幻觉）
-        entry.setdefault("rescued_count", 0)     # 从待核坟里被救回来的次数（要求：救回来要留痕）
+        entry.setdefault("conflict_streak", 0)   # 连续被验冲突次数：连续 2 次才静默（防单次误判）
+        entry.setdefault("rescued_count", 0)     # 从待核队列恢复的次数（每次恢复都需留痕）
         entry.setdefault("rescue_log", [])       # 每次寻回：{date, reason}
-        # ===== 第二批：治理字段，一次并轨加齐 =====
-        entry.setdefault("id", "")               # 条目唯一ID（e<N>）：迁移脚本一次性补齐，新条目构造时生成
-        entry.setdefault("source_event_id", "")  #  来源可溯：tidy批次ID 或「用户指令」——revoke_source 靠它连根作废
-        entry.setdefault("invalid_at", "")       # 双时间轴（Zep）：被更正/作废的时刻
-        entry.setdefault("supersedes_by", "")    # 墓碑指针：被哪条新ID更正（宪法①只追加，旧值永不物理改写）
-        entry.setdefault("sought_count", 0)      # 双账分离（F）：使用方/工具主动回查的次数，与 ref_count（每轮被想起）分开记
-        entry.setdefault("context", "")          # 编码情境（Tulving）：何时/对谁/为何，一句话级，提升召回线索匹配
-        entry.setdefault("expires", "")          #  约定/守则的复查日期，到期自动降级待核而非默认续期
-        entry.setdefault("protected", False)     # 保护标志：沉底也不行（保护清单/角色点名/tidy 判定，2.h 衰减跳过）
-        entry.setdefault("conflict_pair", "")    # KEEP_BOTH 对方条目ID：注入层据此标注「打架的」（条件 A）
-        # =====  error-gated（2026-11-30）：出过错标记与送审冷却 =====
-        entry.setdefault("ever_conflicted", False)  # 曾有冲突信号（verify 判 conflict / tidy KEEP_BOTH 打架）：只置不清，永久历史
+        # ---------- 治理字段（统一补齐） ----------
+        entry.setdefault("id", "")               # 条目唯一 ID（e<N>）：存量由迁移脚本补齐，新条目构造时生成
+        entry.setdefault("source_event_id", "")  # 来源可溯：tidy 事务 ID 或「用户指令」，revoke_source 依赖它按批作废
+        entry.setdefault("invalid_at", "")       # 双时间轴：被更正或作废的时刻
+        entry.setdefault("supersedes_by", "")    # 更正指针：被哪条新 ID 更正（只追加，旧值永不物理改写）
+        entry.setdefault("sought_count", 0)      # 双账分离：使用方或工具主动回查的次数，与 ref_count（每轮被想起）分开记
+        entry.setdefault("context", "")          # 编码情境：何时/对谁/为何，一句话级，提升召回线索匹配
+        entry.setdefault("expires", "")          # 约定或守则的复查日期，到期自动降级为待核而非默认续期
+        entry.setdefault("protected", False)     # 保护标志：不参与衰减（保护清单、使用方点名、tidy 判定）
+        entry.setdefault("conflict_pair", "")    # KEEP_BOTH 的对方条目 ID：注入层据此标注两条相互矛盾
+        # ---------- error-gated：出过错标记与送审冷却 ----------
+        entry.setdefault("ever_conflicted", False)  # 曾有冲突信号（verify 判 conflict 或 tidy 判 KEEP_BOTH）：只置位不清除，作为永久历史
         entry.setdefault("last_verify_date", "")    # 最近一次被 verify 裁决的日期：error-gated 送审冷却用
 
     @staticmethod
     def _classify_type(entry: dict) -> str:
-        """粗粒度类型分类：判断/约定权重高，日常流水权重低。"""
+        """按粗粒度类型分类条目：判断/约定类权重高，日常流水类权重低。"""
         if entry.get("type") == "clear_marker":
             return "clear_marker"
         if entry.get("type") == "tidy_note":
@@ -1730,9 +2057,9 @@ class AsyncTieredMemory:
 
     @staticmethod
     def _type_weight(typ: str) -> float:
-        """公式里的类型权重：防止AI忘记重要但很久没引用的事。"""
+        """返回衰减公式中的类型权重，避免重要但长期未被引用的条目被遗忘。"""
         return {
-            "contract": 1.30,   # 约定/承诺权重高：零引用零确认也能撑1-2个月
+            "contract": 1.30,   # 约定/承诺权重高：零引用零确认也能维持 1-2 个月
             "judgment": 1.40,   # 判断/想法权重最高
             "daily":    0.85,   # 日常流水
             "tidy_note":0.60,
@@ -1740,8 +2067,8 @@ class AsyncTieredMemory:
         }.get(typ, 0.90)
 
     def _entry_salience(self, entry) -> float:
-        """条目重要性：显式标注优先；存量无标注按类型词表兜底
-        （contract/judgment→0.8，其余→0.2）。 存量回填后兜底基本不再触发。"""
+        """返回条目重要性：显式标注优先；存量无标注的条目按类型词表取值
+        （contract/judgment→0.8，其余→0.2）。"""
         try:
             v = float(entry.get("salience"))
             if 0.0 <= v <= 1.0:
@@ -1751,7 +2078,7 @@ class AsyncTieredMemory:
         return 0.8 if self._classify_type(entry) in ("contract", "judgment") else 0.2
 
     def _derived_original(self, entry) -> str:
-        """取条目来源段的原始对话（derived 锚 → sessions.jsonl）。无锚返回空串。"""
+        """取条目来源段的原始对话（由 derived 锚指向 sessions.jsonl）。无锚返回空串。"""
         d = entry.get("derived")
         if not isinstance(d, dict):
             return ""
@@ -1772,8 +2099,8 @@ class AsyncTieredMemory:
         return max(0.0, (datetime.datetime.now(BJ_TZ) - d).total_seconds() / 86400.0)
 
     def _entry_relevance(self, entry, query: str) -> float:
-        """软匹配打分：关键词命中 + 字符二元组重叠 + 时间近因 + 引用次数。
-        不再依赖关键词精确子串命中，换说法也能召回相关记忆。"""
+        """相关度打分：关键词命中 + 字符二元组重叠 + 时间近因 + 引用次数。
+        不依赖关键词精确子串命中，换说法也能召回相关记忆。"""
         q = (query or "").strip()
         if not q:
             return 0.0
@@ -1789,9 +2116,9 @@ class AsyncTieredMemory:
         ref = min(0.3, entry.get("ref_count", 0) * 0.05)
         return 2.0 * kw_score + 3.0 * ngram + recency + ref
 
-    # ：词表只留「日精度」词——替换能给出正确日期的那几个。
+    # 词表只保留「日精度」词，即替换后能给出正确日期的那几个。
     # 模糊词（最近/现在/刚才/今年/上周/这个月…）换出来的都是假精确，永不替换；
-    # 它们仍被 MEM_TIDY_PROMPT 第 5 条禁止，只是代码兜底不再越俎代庖。
+    # 它们仍被 MEM_TIDY_PROMPT 第 5 条禁止，代码侧不再代为替换。
     _REL_TIME_WORDS = [
         "大前天", "大后天", "前天", "昨天", "昨日", "今天", "今日", "明天", "明日", "后天",
     ]
@@ -1803,8 +2130,8 @@ class AsyncTieredMemory:
 
     @staticmethod
     def _fold_chunk_base(chunk):
-        """折叠块的相对时间基准：块内全部消息的 ts 同属一天 → 返回该日；
-        跨日或任一消息缺 ts → None（调用方不做兜底替换）。基准是消息自己的日子，不是整理时刻。"""
+        """返回折叠块的相对时间基准：块内消息 ts 同属一天时返回该日，跨日或任一消息缺 ts 时返回 None。
+        基准取消息自身日期而非整理时刻；返回 None 时调用方不做基准替换。"""
         days = set()
         for m in chunk or []:
             ts = m.get("ts") if isinstance(m, dict) else None
@@ -1818,9 +2145,9 @@ class AsyncTieredMemory:
 
     @classmethod
     def _sanitize_relative_time(cls, text: str, date_day: str) -> str:
-        """把相对时间词替换成绝对日期 YYYY-MM-DD：
-        date_day 由调用方给折叠块自身的基准日——单日块传该日，跨日块传 None（原样返回，宁模糊勿错）。
-        词表只留日精度词；模糊词与「关键原话」类逐字字段不允许进本函数。"""
+        """把相对时间词替换为绝对日期 YYYY-MM-DD。
+        date_day 为折叠块的基准日：单日块传该日，跨日块传 None（原样返回，宁可保留模糊表述）。
+        词表仅含日精度词；模糊词与「关键原话」类逐字字段不进入本函数。"""
         if not text or not date_day:
             return text
         try:
@@ -1836,11 +2163,10 @@ class AsyncTieredMemory:
         return re.sub(pattern, repl, text)
 
     def _rebuild_links(self):
-        """同话题内按内容相似度重建双向 links，每条最多 LINK_MAX 个最强关联。
-        L2 追加制，下标稳定；仅同 thread_id 内连边。
-        每条目的 bigram 集合与关键词集合只算一次（原先每对重算 4 次集合，
-        同话题内 O(n²) 对时是主要开销）；打分/阈值/取 top-LINK_MAX 语义不变。
-        调用点已挪 to_thread（tidy_once），不再阻塞事件循环（审查 -11）。"""
+        """在同话题内按内容相似度重建双向 links，每条最多保留 LINK_MAX 个最强关联。
+        L2 为追加制、下标稳定，只在同一 thread_id 内连边。
+        每条目的 bigram 与关键词集合只计算一次，避免 O(n²) 对之间重复求集合。
+        打分、阈值与取 top-LINK_MAX 的语义不变；调用点已移至 to_thread（tidy_once），不阻塞事件循环。"""
         from collections import defaultdict
         LINK_MAX = 3
         for e in self.l2_long_term:
@@ -1867,32 +2193,32 @@ class AsyncTieredMemory:
                     ib = idxs[b]
                     # 关键词共享权重高（中文短文本 bigram 重叠率天然低）
                     score = len(ka & kws_map[ib]) * 3 + len(ga & grams_map[ib])
-                    if score >= 3:   # 共享1个关键词 或 内容有3+ bigram重合
+                    if score >= 3:   # 共享 1 个关键词，或内容有 3 个以上 bigram 重合
                         best.setdefault(ia, []).append((score, ib))
                         best.setdefault(ib, []).append((score, ia))
             for idx, cands in best.items():
                 cands.sort(key=lambda x: (-x[0], x[1]))   # 分降序、同分按对方下标稳定序
                 self.l2_long_term[idx]["links"] = [c[1] for c in cands[:LINK_MAX]]
 
-    # ---------- 守恒断言（2026-12-01） ----------
+    # ---------- 守恒断言 ----------
     def assert_consistency(self):
-        """三账机械对账：不平返回 [问题描述]，全平返回 []。
-        只对账不修复、不抛异常（内部异常折进问题清单）——调用方（tidy 收尾/巡检）响亮 log+计数。
-        账一：L2 每条必有已知 status（条数=status 总数）。
-        账二：L0 镜像行数进程内只增、且不超过真相源（镜像滞后是常态： 镜像只收  后
-             事件+补录，真相源 ledger 更长——故不作相等断言，只作方向性守恒）。
-        账三：笔记索引门牌全部指得到正文。"""
+        """三项一致性检查：存在不平返回 [问题描述]，全部通过返回 []。
+        只检查不修复、不抛异常（内部异常折进问题清单），由调用方（tidy 收尾/巡检）记录日志与计数。
+        检查一：L2 每条都有已知 status（条数等于各 status 之和）。
+        检查二：L0 镜像行数进程内只增且不超过真相源。镜像滞后属常态——镜像只收事件与补录，
+                真相源 ledger 更长，因此只做方向性守恒，不断言相等。
+        检查三：笔记索引中的行号都能定位到正文。"""
         problems = []
-        try:   # 账一：L2 status 守恒
+        try:   # 检查一：L2 status 守恒
             l2 = self.l2_long_term or []
             _known = {ENTRY_STATUS_ACTIVE, ENTRY_STATUS_PENDING_VERIFY, ENTRY_STATUS_SUPERSEDED,
-                      ENTRY_STATUS_COLD}   # 冷层入已知状态集，守恒账不误报
+                      ENTRY_STATUS_COLD}   # 冷层纳入已知状态集，避免检查误报
             bad = sum(1 for e in l2 if not (isinstance(e, dict) and e.get("status") in _known))
             if bad:
                 problems.append(f"L2 守恒不平：{bad}/{len(l2)} 条 status 缺失或不在已知集合")
         except Exception as e:
             problems.append(f"L2 守恒检查异常：{e}")
-        try:   # 账二：L0 镜像只增 + 不超真相源
+        try:   # 检查二：L0 镜像只增，且不超过数据源
             mir_n = self._count_jsonl_lines(self.l0_events_path)
             led_n = self._count_jsonl_lines(self.l0_path)
             last = getattr(self, "_l0_mirror_last_n", None)
@@ -1903,8 +2229,8 @@ class AsyncTieredMemory:
             self._l0_mirror_last_n = mir_n
         except Exception as e:
             problems.append(f"L0 守恒检查异常：{e}")
-        try:   # 账三：笔记门牌全部指得到正文
-            from runtime import notes as _notes_mod   # 延迟导入防环（integrity 同款）
+        try:   # 检查三：笔记索引条目全部指向存在的正文
+            from runtime import notes as _notes_mod   # 延迟导入避免循环依赖（与 integrity 一致）
             _idx = getattr(_notes_mod, "_notes_index", None)
             if _idx is not None:
                 _resolved, _missing = _idx._resolve_entries(persist=False)
@@ -1916,7 +2242,7 @@ class AsyncTieredMemory:
 
     @staticmethod
     def _count_jsonl_lines(path):
-        """非空行计数（守恒断言用；文件不存在/不可读返回 0）。"""
+        """统计非空行数（用于守恒断言）；文件不存在或不可读返回 0。"""
         n = 0
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as f:
@@ -1928,17 +2254,18 @@ class AsyncTieredMemory:
         return n
 
     def _flush_ref_counts(self):
-        """把 build_recall_context 中 GIL-safe 累加的 ref_count 落盘。tidy 结尾调用一次。"""
+        """把 build_recall_context 中在 GIL 保护下累加的 ref_count 落盘；tidy 结尾调用一次。"""
         for e in self.l2_long_term:
             AsyncTieredMemory._ensure_entry_fields(e)
         self._save_l2()
 
     # ---------- verify_pass（单 API 批量验证：冲突 / 被覆盖） ----------
     async def verify_pass(self) -> int:
-        """重审循环：待核优先 + 对照原文，不盲判。
-        - (使用中) 旧条目：判冲突/覆盖 → 降待核（conflict_streak+1）
-        - (待核) 条目：重审「还成立吗」→ ok 恢复 active 并计一次确认；连续 2 次 conflict 才静默
-        有 derived 锚的条目把来源段原文喂进 prompt。只写 status/salience，不删行。"""
+        """重审循环：优先处理待核条目，对照原文判断，不盲判。
+        - active 条目：判定冲突或覆盖 → 降为待核（conflict_streak+1）
+        - 待核条目：重审「是否仍然成立」→ 成立则恢复 active 并计一次确认；连续 2 次冲突才静默
+        有 derived 锚的条目会把来源段原文传入 prompt。只写 status/salience，不删除行。"""
+        tuning.refresh(globals())
         def _parse_date(ds):
             try:
                 return datetime.datetime.strptime(str(ds)[:10], "%Y-%m-%d").replace(tzinfo=BJ_TZ)
@@ -1948,8 +2275,8 @@ class AsyncTieredMemory:
         now_bj = datetime.datetime.now(BJ_TZ)
         async with self._lock:
             batch = []   # [(l2索引, entry, 是否待核)]
-            _batch_ids = set()   #  配套：各层去重（出过错层条目年龄普遍偏大，无去重会被兜底层重复送审）
-            # 待核优先：坟里的条目等着救，先于例行审核
+            _batch_ids = set()   # 配套去重集合（出过错条目年龄普遍偏大，不去重会被年龄层重复送审）
+            # 待核优先：待核队列中的条目优先于例行审核
             for idx, e in enumerate(self.l2_long_term):
                 self._ensure_entry_fields(e)
                 if e["status"] == ENTRY_STATUS_PENDING_VERIFY:
@@ -1957,11 +2284,11 @@ class AsyncTieredMemory:
                     _batch_ids.add(id(e))
                     if len(batch) >= VERIFY_BATCH_SIZE:
                         break
-            #  error-gated（plan ，2026-11-30 落地）：出过错条目绝对优先——
-            # 曾有冲突信号（ever_conflicted：verify 判过 conflict / tidy KEEP_BOTH 打架登记）
+            # error-gated：出过错条目绝对优先——
+            # 曾有冲突信号（ever_conflicted：verify 判过 conflict / tidy KEEP_BOTH 冲突登记）
             # 且冷却期满（距上次被裁决 ≥ VERIFY_ERRORGATED_COOLDOWN_DAYS）的 active 条目，
-            # 先于再巩固/沉底抽样/年龄轮询送审；健康条目低频轮询（年龄兜底不变），预算不变。
-            # plan 原列「守卫拦截关联条目」暂未接线（chatloop 拦截点无条目级定位，待后续批次）。
+            # 先于再巩固/归档抽样/年龄轮询送审；健康条目仍低频轮询（按年龄检查回退），预算不变。
+            # 「守卫拦截关联条目」暂未接入（chatloop 拦截点无法定位到条目）。
             _eg_ids = set()
             _today_d = now_bj.date()
             for idx, e in enumerate(self.l2_long_term):
@@ -1976,12 +2303,12 @@ class AsyncTieredMemory:
                 except ValueError:
                     _lv_d = None
                 if _lv_d and (_today_d - _lv_d).days < VERIFY_ERRORGATED_COOLDOWN_DAYS:
-                    continue   # 冷却期内：上轮刚裁决过，让预算给别的可疑条目
+                    continue   # 冷却期内跳过：上轮刚裁决过，配额优先给其他可疑条目
                 batch.append((idx, e, False))
                 _eg_ids.add(id(e))
                 _batch_ids.add(id(e))
             _recon_ids, _sunk_ids = set(), set()
-            # 2.g 再巩固：主动回查满 N 次的条目自动送审（sought_count 那笔账，写死只读它 R1）
+            # 再巩固：主动回查满 N 次的条目自动送审（只看 sought_count）
             for idx, e in enumerate(self.l2_long_term):
                 if len(batch) >= VERIFY_BATCH_SIZE:
                     break
@@ -1991,7 +2318,7 @@ class AsyncTieredMemory:
                     batch.append((idx, e, False))
                     _recon_ids.add(id(e))
                     _batch_ids.add(id(e))
-            # 2.g 沉底抽样：低 salience + 60 天没被翻过/看过，抽 3 条送重审（ 复活通道喂输入）
+            # 归档抽样：salience 低且 60 天未被翻看，抽 3 条送重审（为恢复通道提供输入）
             _cutoff = (now_bj - datetime.timedelta(days=60)).strftime("%Y-%m-%d")
             _sunk_pool = []
             for idx, e in enumerate(self.l2_long_term):
@@ -2013,7 +2340,7 @@ class AsyncTieredMemory:
                 batch.append((idx, e, False))
                 _sunk_ids.add(id(e))
                 _batch_ids.add(id(e))
-            # 2.g  expires 到期降级（纯代码）：带复查日期的约定到期 → 待核，绝不默认续期
+            # expires 到期降级（纯代码）：带复查日期的约定到期即转待核，不默认续期
             _today = now_bj.strftime("%Y-%m-%d")
             for e in self.l2_long_term:
                 self._ensure_entry_fields(e)
@@ -2038,16 +2365,16 @@ class AsyncTieredMemory:
         if not batch:
             return 0
 
-        # 近100条 L1 尾部（AI 记得的最近对话事实）喂给 verify prompt
+        # 取 L1 尾部近 100 条（最近的对话事实）传入 verify prompt
         recent_l1 = []
         async with self._lock:
             for m in get_qa_memory()[-100:]:
                 recent_l1.append(f"{m.get('role')}: {m.get('content', '')[:120]}")
 
         items_parts = []
-        _handle2idx = {}   # ：提示词只发批内句柄 [0][1]…，宿主侧映射回真实下标——批外/负数下标从此进不了库
+        _handle2idx = {}   # 提示词只发批内句柄 [0][1]…，宿主侧映射回真实下标，批外或负数下标无法进入库内
         for _h, (i, e, wp) in enumerate(batch):
-            # 2.g：送审类别可见——待核 / 出过错复审 / 再巩固（回查满额）/ 沉底抽查 / 使用中
+            # 送审类别可见：待核 / 出过错复审 / 再巩固（回查满额）/ 归档抽查 / 使用中
             _kind = ("待核" if wp else ("出过错复审" if id(e) in _eg_ids
                      else ("再巩固" if id(e) in _recon_ids
                            else ("沉底抽查" if id(e) in _sunk_ids else "使用中"))))
@@ -2099,7 +2426,7 @@ class AsyncTieredMemory:
         except Exception as e:
             log_msg(f"[分层记忆] verify_pass 调用失败: {e}")
             return 0
-        # P token 成本计量：verify 每趟的 token 花费同进对账
+        # token 成本计量：verify 每趟的 token 花费同样计入每日统计
         try:
             _usage = resp.get("usage") or {}
             if _usage.get("total_tokens"):
@@ -2110,7 +2437,7 @@ class AsyncTieredMemory:
         raw = raw.strip()
 
         updates = {}
-        _handle_miss = 0   # ：句柄未命中数（批外/负数/垃圾下标，全部丢弃不落库）
+        _handle_miss = 0   # 句柄未命中数（批外、负数、非法下标一律丢弃，不落库）
         for line in raw.splitlines():
             line = line.strip().rstrip(",")
             if not line:
@@ -2121,8 +2448,8 @@ class AsyncTieredMemory:
                 continue
             i = data.get("idx")
             st = data.get("status")
-            #  闭世界：idx 一律按批内句柄解读，查注册表换真实下标——
-            # 模型报批外下标/负数/垃圾值一概丢弃计数，永不直接当库内下标用
+            # 闭世界：idx 一律按批内句柄解读，经注册表换为真实下标，
+            # 模型报出的批外下标、负数或非法值一概丢弃并计数，不直接当作库内下标
             if isinstance(i, bool) or not isinstance(i, (int, str)) or not isinstance(st, str):
                 _handle_miss += 1
                 continue
@@ -2152,37 +2479,37 @@ class AsyncTieredMemory:
                 for i, u in updates.items():
                     e = self.l2_long_term[i]
                     self._ensure_entry_fields(e)
-                    e["last_verify_date"] = today   #  error-gated：被裁决即刷新送审冷却起点
+                    e["last_verify_date"] = today   # error-gated：被裁决即刷新送审冷却起点
                     if id(e) in _recon_ids:
-                        e["sought_count"] = 0   # 再巩固已对质，账清零重新计（不重置=每趟重复送审）
+                        e["sought_count"] = 0   # 已送 verify 核实的条目，回查计数清零（不清零会导致每趟重复送审）
                     v = u["verdict"]
                     if v == "ok":
                         if e["status"] == ENTRY_STATUS_PENDING_VERIFY:
                             e["status"] = ENTRY_STATUS_ACTIVE
                             e["conflict_streak"] = 0
-                            e["confirm_count"] += 1      # 救回 = 确认续命
-                            e["rescued_count"] += 1      # 寻回标记：角色要求"救过几次"要可见
+                            e["confirm_count"] += 1      # 恢复即确认
+                            e["rescued_count"] += 1      # 恢复次数需对使用方可见
                             e.setdefault("rescue_log", []).append(
                                 {"date": today, "reason": u["reason"] or "重审确认仍成立"})
-                            # 第2次寻回 = 反复被衰减系统误判 → 自动提级认知型，不再死第三次
+                            # 第二次恢复说明衰减判定反复误判，自动提级为认知型，避免再次降级
                             if e["rescued_count"] >= 2 and self._entry_salience(e) < 0.6:
                                 e["salience"] = 0.6
                             rescued += 1
-                        # 提级：流水里的遗珠（只在判 ok 时生效）
+                        # 提级：日常流水中的高价值条目（仅在判 ok 时生效）
                         if u["salience"] is not None and u["salience"] > self._entry_salience(e):
                             e["salience"] = u["salience"]
                     elif v == "conflict":
-                        e["ever_conflicted"] = True   #  error-gated：出过错标记（只置不清，永久历史）
+                        e["ever_conflicted"] = True   # error-gated：出过错标记（只置位不清除，作为永久历史）
                         e["conflict_streak"] = int(e.get("conflict_streak", 0)) + 1
                         if e["conflict_streak"] >= 2:
-                            e["status"] = ENTRY_STATUS_SUPERSEDED   # 连续2次才静默，防单次幻觉
+                            e["status"] = ENTRY_STATUS_SUPERSEDED   # 连续 2 次才静默，防单次误判
                             silenced += 1
                         else:
                             e["status"] = ENTRY_STATUS_PENDING_VERIFY
                             demoted += 1
                         e.setdefault("verify_reason", []).append({"date": today, "reason": u["reason"]})
                     elif v == "superseded":
-                        e["ever_conflicted"] = True   #  error-gated：同上（superseded 已静默，标记留档）
+                        e["ever_conflicted"] = True   # error-gated：同上（superseded 已静默，标记留档）
                         e["status"] = ENTRY_STATUS_SUPERSEDED
                         silenced += 1
                         e.setdefault("verify_reason", []).append({"date": today, "reason": u["reason"]})
@@ -2192,20 +2519,20 @@ class AsyncTieredMemory:
                 f" 出过错{sum(1 for _,e,_ in batch if id(e) in _eg_ids)}）"
                 f" → 恢复{rescued} 静默{silenced} 降待核{demoted}"
                 + (f" 句柄未命中{_handle_miss}" if _handle_miss else ""))
-        _ctr("verify_rescued", rescued)   # /：verify 三路产出计数（愈了）
-        _ctr("verify_silenced", silenced)  # （废了）
-        _ctr("verify_demoted", demoted)   # （降待核）
-        _ctr("verify_handle_miss", _handle_miss)   # ：批外下标拦截量（模型幻觉输出频度的观测口）
-        _ctr("verify_errorgated", sum(1 for _, e, _ in batch if id(e) in _eg_ids))  # ：出过错送审量
+        _ctr("verify_rescued", rescued)   # verify 三路产出计数（恢复）
+        _ctr("verify_silenced", silenced)  # verify 三路产出计数（静默）
+        _ctr("verify_demoted", demoted)   # verify 三路产出计数（降为待核）
+        _ctr("verify_handle_miss", _handle_miss)   # 批外下标拦截量（观测模型输出异常的频度）
+        _ctr("verify_errorgated", sum(1 for _, e, _ in batch if id(e) in _eg_ids))  # 出过错条目送审量
         return len(updates)
 
     # ---------- apply_decay（三因子加权 + 类型权重，低于阈值→待核） ----------
     async def apply_decay(self):
-        """对所有 active 条目计算衰减分：
-        时间衰减（三因子加权底） × 类型权重。
-        低于 DECAY_THRESHOLD → status = pending_verify（进待核队列，不删行）。
-        ：认知型条目（重要性≥0.6）跳过时间衰减——它们只接受 verify 的冲突/覆盖判定。
-        已 pending_verify / superseded 的条目跳过（verify 重审循环会处理它们）。"""
+        """对所有 active 条目计算衰减分：时间衰减（三因子加权底）× 类型权重。
+        低于 DECAY_THRESHOLD 的条目置为 pending_verify（进入待核队列，不删除行）。
+        认知型条目（重要性 ≥0.6）跳过时间衰减，只接受 verify 的冲突/覆盖判定。
+        已是 pending_verify / superseded 的条目跳过，由 verify 重审循环处理。"""
+        tuning.refresh(globals())
         def _parse_date(ds):
             try:
                 return datetime.datetime.strptime(str(ds)[:10], "%Y-%m-%d").replace(tzinfo=BJ_TZ)
@@ -2219,30 +2546,30 @@ class AsyncTieredMemory:
                 self._ensure_entry_fields(e)
                 if e["status"] != ENTRY_STATUS_ACTIVE:
                     continue
-                # 2.h 保护标志（角色的修正版保护清单）：保护条目衰减跳过——沉底也不行。
-                # 「别」类不全保：习惯提醒类（如"别把新称呼叫成口头禅"）照常衰减；
-                # 要保的是安全线（如"不认识的号问用户的事一律不答"）和碰了会伤人的告诫。
-                # 新条目由 tidy LLM 标「保护」标志（prompt 2c）；存量点名项见 batch2_mark_protected.py 一次性标记。
+                # 保护标志：保护条目跳过衰减，也不参与归档。
+                # 「别」类条目不全量保护：习惯提醒类（如「别把新称呼叫成口头禅」）照常衰减；
+                # 需要保护的是安全线（如「不认识的号问用户的事一律不答」）与一旦违反会造成伤害的告诫。
+                # 新条目由 tidy 阶段标记「保护」（prompt 2c）；存量点名项由 batch2_mark_protected.py 一次性标记。
                 if e.get("protected"):
                     continue
-                #  R1 留存分试算（2026-11-21，零行为变化）：只落字段不参与任何判决——
-                # R2 将以此替换 salience 免衰减门做存亡判决（解耦：salience 只管排序）。
-                # 对所有 active 非 protected 条目都算（含 salience≥0.6——解耦世界它们也在判决范围内）。
-                # 权重为初版，R1 观测两周后按分布校准。
+                # 留存分试算：只写入字段，不参与任何判决——
+                # 后续将以此替换 salience 免衰减门做存亡判决（salience 只管排序）。
+                # 对所有 active 且非 protected 条目都计算（含 salience≥0.6 的条目）。
+                # 权重为初版，需按观测分布校准。
                 try:
                     _d2 = _parse_date(e.get("date", ""))
                     _days2 = max(0.0, (now_bj - _d2).total_seconds() / 86400.0) if _d2 else 0.0
-                    _tf2 = max(0.1, 1.0 / (1.0 + _days2 / 30.0))               # floor 0.1（旧 0.25 是数学死角锁死项）
-                    _used2 = min(0.5, (e.get("ref_used", 0) or 0) * 0.1)       # 真被使用：+0.1/次 cap 0.5
-                    _touch2 = min(0.3, (e.get("ref_count", 0) or 0) * 0.01)    # 仅被想起：降权（旧公式 0.05 cap 0.5）
+                    _tf2 = max(0.1, 1.0 / (1.0 + _days2 / 30.0))               # 下限 0.1（旧值 0.25 会使该项被固定住）
+                    _used2 = min(0.5, (e.get("ref_used", 0) or 0) * 0.1)       # 真被使用：每次 +0.1，上限 0.5
+                    _touch2 = min(0.3, (e.get("ref_count", 0) or 0) * 0.01)    # 仅被想起：权重较低（旧公式为每次 0.05，上限 0.5）
                     _cc2 = min(0.5, (e.get("confirm_count", 0) or 0) * 0.1)
-                    _src2 = 0.5 if str(e.get("type") or "") == "tidy" else 0.8  # 来源粗分（R3 正式做 source_trust）
+                    _src2 = 0.5 if str(e.get("type") or "") == "tidy" else 0.8  # 来源粗分（后续由 source_trust 正式实现）
                     e["retention"] = round(min(1.0, 0.45 * _tf2 + 0.25 * _used2 + 0.10 * _touch2
                                                + 0.10 * _cc2 + 0.10 * _src2), 4)
                     _ctr("retention_calc")
                 except Exception:
                     pass
-                # ：认知型（重要性≥0.6）免时间衰减——重要性来自内容性质，不来自互动频率。
+                # 认知型（重要性 ≥0.6）免时间衰减：重要性来自内容性质，不来自互动频率。
                 # 没被提起不等于不重要；时间衰减只作用于流水型。
                 if self._entry_salience(e) >= 0.6:
                     continue
@@ -2256,13 +2583,13 @@ class AsyncTieredMemory:
                 time_factor = 1.0 / (1.0 + days / 30.0)   # 半衰期≈30天
                 time_factor = max(DECAY_FLOOR, time_factor)
 
-                #  发放侧二分（2026-11-30，LRAT 分级记账）：免沉加成只认 ref_used（真被使用）：
-                # +0.1/次 cap 0.5（对齐 R1 试算 _used2 权重）。ref_count（仅被想起）退出衰减公式——
-                # 想起未用不再延缓沉底，照常衰减；它只保留 _entry_relevance 的排序用途（plan ）。
+                # 免归档加成只认 ref_used（真被使用）：
+                # 每次 +0.1，上限 0.5（与 _used2 试算权重一致）。ref_count（仅被想起）已退出衰减公式——
+                # 想起但未使用不再延缓归档，照常衰减；它只保留 _entry_relevance 的排序用途。
                 _used3 = e.get("ref_used", 0) or 0
                 ref_factor = min(0.5, _used3 * 0.1)
 
-                # confirm_factor：每被 AI 或 confirm 字段标注一次 +0.1，cap 0.5
+                # confirm_factor：每次确认 +0.1，上限 0.5
                 cf = e.get("confirm_count", 0) or 0
                 confirm_factor = min(0.5, cf * 0.1)
 
@@ -2281,11 +2608,11 @@ class AsyncTieredMemory:
                     })
                     changed += 1
 
-            # 冷层扫描——判据四条同满足才标：
+            # 冷层扫描——四条判据同时满足才标记：
             # 非 protected 且 ref_used==0 且 confirm_count==0 且 age≥L2_COLD_MIN_AGE_DAYS。
-            # append-only：只把 status 翻成 cold + 盖 cold_at 日戳，不移动不删除；
-            # 复活通道在召回命中/沉底翻取（翻回 active 记账）。冷条目本轮起不进
-            # 召回候选/送审/active 统计；告警与计数只进 bot.log/结构化告警 链。
+            # 只追加：仅把 status 置为 cold 并写入 cold_at 日期，不移动不删除；
+            # 恢复通道为召回命中或翻取归档条目（翻回 active 并计数）。冷条目从此不进
+            # 召回候选、送审与 active 统计；告警与计数只进 bot.log 与结构化告警。
             _cold_today = datetime.datetime.now(BJ_TZ).strftime("%Y-%m-%d")
             _cold_marked = 0
             for e in self.l2_long_term:
@@ -2294,7 +2621,7 @@ class AsyncTieredMemory:
                         and not int(e.get("confirm_count") or 0)):
                     _age = str(e.get("date") or "")[:10]
                     if not _age:
-                        continue   # 无日期不可考龄，宁漏勿错
+                        continue   # 无日期无法判断龄期，宁可漏判也不误判
                     try:
                         _days = (datetime.datetime.strptime(_cold_today, "%Y-%m-%d")
                                  - datetime.datetime.strptime(_age, "%Y-%m-%d")).days
@@ -2310,14 +2637,14 @@ class AsyncTieredMemory:
                         f"数据在库可翻回，不删不改）")
 
             # retention/decay_score 每趟重算，没降级也落盘——
-            # R1 观测序列不再断档（审查 ；原"只在降级时写"会把本趟重算的白算掉）
+            # 观测序列不再断档（原「只在降级时写」会丢掉本趟的重算结果）
             await asyncio.to_thread(self._save_l2)
-            #  R1：留存分分布摘要（观测数据，R2 校准阈值/权重用；零判决影响）
+            # 留存分分布摘要（观测数据，用于校准阈值与权重；不影响判决）
             try:
                 _rets = sorted(float(e.get("retention") or 0) for e in self.l2_long_term
                                if e.get("status") == ENTRY_STATUS_ACTIVE and e.get("retention") is not None)
                 if _rets:
-                    # N0-b（2026-11-25，0d）：十分位——/ 两个数回看不了低尾
+                    # 十分位：仅看两个分位数无法观察低尾分布
                     def _rq(q):
                         return _rets[min(len(_rets) - 1, int(q * len(_rets)))]
                     _low = sum(1 for r in _rets if r < 0.15)
@@ -2329,31 +2656,32 @@ class AsyncTieredMemory:
             except Exception:
                 pass
         log_msg(f"[分层记忆] apply_decay: active条目衰减分已更新 → {changed}条降级为pending_verify")
-        _ctr("decay_demoted", changed)   # /：衰减降级计数（衰减管道的输入流量，结构化告警②看这个）
+        _ctr("decay_demoted", changed)   # 衰减降级计数（衰减管道的输入流量，结构化告警第 ② 项依据）
 
     async def tidy_loop(self):
-        """进程级后台任务：周期性自主整理（提高整理频率的核心）
-        O/R16：连续失败退避——streak>0 时按 900s×2^n 拉长下次尝试间隔，
-        达 TIDY_FAIL_MAX 停试（防"每15分钟烧一次调用"）；机械阀与 结构化告警 健康检查照常跑。"""
+        """进程级后台任务：周期性自主整理。
+        连续失败时退避：streak>0 时下次尝试间隔按 900s×2^n 拉长，达 TIDY_FAIL_MAX 停止尝试；
+        安全阀与健康检查照常运行。"""
         if not TIERED_MEMORY_ENABLED:
             return
         while True:
+            tuning.refresh(globals())
             await asyncio.sleep(MEM_TIDY_INTERVAL)
             try:
                 if self._tidy_fail_streak >= TIDY_FAIL_MAX:
-                    pass   # 停试退避：不再烧 tidy 调用；原文保留在 qa_memory，机械阀兜底，结构化告警 会告警
+                    pass   # 停试退避：不再发起 tidy 调用；原文保留在 qa_memory，机械安全阀回退，结构化告警会提示
                 elif self._tidy_fail_streak > 0:
                     backoff = MEM_TIDY_INTERVAL * (2 ** min(self._tidy_fail_streak, 4))
                     if time.time() - self._tidy_last_fail_ts >= backoff and self.est_tokens() > MEM_TOKEN_TRIGGER:
                         await self.tidy_until_target("周期整理")
                 elif self.est_tokens() > MEM_TOKEN_TRIGGER:
                     await self.tidy_until_target("周期整理")
-                await self.mechanical_safety_valve()   # tidy 失败/停摆时的机械兜底（内部自判硬上限）
-                _memory_health_check()                 # 结构化告警：免衰减占比/pending为0/tidy停摆 三告警
+                await self.mechanical_safety_valve()   # tidy 失败或停摆时的机械回退（内部自行判断硬上限）
+                _memory_health_check()                 # 结构化告警：免衰减占比、pending 为 0、tidy 停摆三类
             except Exception as e:
                 log_msg(f"[分层记忆] 周期整理异常: {e}")
 
-    # ---------- 清空墓碑（!clear 调用：不动L0/L2存量，只追加记录） ----------
+    # ---------- 清空记录（!clear 调用：不改动 L0/L2 存量，只追加记录） ----------
     async def record_clear_tombstone(self):
         async with self._lock:
             _tomb_ts = time.time()
@@ -2374,11 +2702,11 @@ class AsyncTieredMemory:
             await asyncio.to_thread(self._save_l2)
 
     # ---------- 上下文组装（供 build_qa_prompt_with_memory 注入） ----------
-    #  清洗策略：sanitize_inject 只作用于**条目内容**（LLM/角色的话产出的不可信文本），
+    # 清洗策略：sanitize_inject 只作用于条目内容（由模型或使用方产出的不可信文本），
     # 不作用于本函数自己拼装的段头/结构换行——前者防伪造指令行，后者是代码写的可信文本。
-    # ----- N3-g 召回判定头（默认关，）-----
+    # ---------- 召回判定头（默认关闭） ----------
     def _n3g_person_inventory(self):
-        """v0 人名清单：认人条目 keywords 里 ≥2 字的词，封顶 200 个。只读不写。"""
+        """返回人名清单：认人类条目 keywords 中长度 ≥2 的词，最多 200 个。只读，不写盘。"""
         inv = set()
         for e in (self.l2_long_term or []):
             if not isinstance(e, dict) or e.get("topic") != persona.PERSONA["people_topic"]:
@@ -2396,7 +2724,7 @@ class AsyncTieredMemory:
         return inv
 
     def _n3g_gate(self, user_query):
-        """返回 (是否触发, 规则名)。纯只读判定，计数在调用点。"""
+        """返回 (是否触发, 规则名)。纯只读判定，计数在调用点完成。"""
         q = str(user_query or "")
         if not q:
             return False, ""
@@ -2410,18 +2738,20 @@ class AsyncTieredMemory:
         return False, ""
 
     def build_recall_context(self, user_query: str, top_k: int = 5) -> str:
+        tuning.refresh(globals())
         parts = []
         # L3核心锚点（全量注入，很小）
         l3 = self.l3_core
         l3_lines = [f"- 身份：{sanitize_inject(l3.get('identity', ''))}",
                     f"- 语气：{sanitize_inject(l3.get('tone', ''))}"]
         l3_lines += [f"- 规则：{sanitize_inject(r)}" for r in l3.get("rules", [])]
-        # N2 dormant（2026-11-30）：常驻预算接线。开关关=全量注入（False 分支与原实现逐字一致）；
-        # 开=按 L3_RESIDENT_BUDGET_CHARS 裁出常驻子集（满才沉；2026-12-12 起过期先沉——），
-        # 挤出的折成一行目录（只放分类条数不放摘要句，宪法③；「满了明说」+翻读指引——⑥）。
-        # 条目经 _l3_fact_text 取正文；推断条目行尾永挂「（机器推断，非原话）」——。
+        # 常驻预算接入：开关关闭时全量注入（False 分支与原实现一致）；
+        # 开启时按 L3_RESIDENT_BUDGET_CHARS 裁出常驻子集（预算满才移出，过期条目优先移出），
+        # 被移出的条目汇总成一行目录（只放分类条数，不放摘要句，并附翻读指引）。
+        # 条目正文经 _l3_fact_text 读取；推断条目行尾始终带「（机器推断，非原话）」。
+        _l3_facts_visible = [f for f in l3.get("facts", []) if _l3_fact_visible(f)]
         if L3_SINK_ENABLED:
-            _l3_resident, _l3_sunk = l3_sink_split(l3.get("facts", []), L3_RESIDENT_BUDGET_CHARS)
+            _l3_resident, _l3_sunk = l3_sink_split(_l3_facts_visible, L3_RESIDENT_BUDGET_CHARS)
             l3_lines += [f"- 事实：{sanitize_inject(_l3_fact_text(f))}"
                          + ("（机器推断，非原话）" if _l3_is_inferred(f) else "")
                          for f in _l3_resident]
@@ -2430,13 +2760,13 @@ class AsyncTieredMemory:
             parts.append("【核心认知】（你最底层的自我设定，由你整理记忆时自主沉淀，只增不删；"
                          "更早的事实超出常驻预算时不逐条展示，折在末行目录里，可翻回）\n" + "\n".join(l3_lines))
         else:
-            l3_lines += [f"- 事实：{sanitize_inject(f)}" for f in l3.get("facts", [])]
+            l3_lines += [f"- 事实：{sanitize_inject(_l3_fact_text(f))}" for f in _l3_facts_visible]
             if l3_lines:
                 parts.append("【核心认知】（你最底层的自我设定，由你整理记忆时自主沉淀，只增不删）\n" + "\n".join(l3_lines))
         # L2长期记忆召回：只选 active 条目；软匹配+重排序，不再只靠关键词精确命中
         selected = []
-        # N3-g 召回判定头（默认关）：开=未触发则整块跳过 L2 召回（含 recent_judgments 强制注入），
-        # 并清 _last_recall_hits/_last_recall_ids 防陈旧快照被 record_pair 重复判定；关=逐字原行为。
+        # 召回判定头（默认关闭）：开启时未触发则整块跳过 L2 召回（含 recent_judgments 强制注入），
+        # 并清空 _last_recall_hits/_last_recall_ids，避免陈旧快照被 record_pair 重复判定；关闭时行为不变。
         _n3g_open = True
         if N3G_GATE_ENABLED and self.l2_long_term:
             _fire, _rule = self._n3g_gate(user_query)
@@ -2453,8 +2783,8 @@ class AsyncTieredMemory:
                 self._ensure_entry_fields(e)
                 _st = e.get("status", ENTRY_STATUS_ACTIVE)
                 if _st == ENTRY_STATUS_ACTIVE or _st == ENTRY_STATUS_COLD:
-                    # cold 参与候选打分——真相关就上车，上车即复活（下方记账）。
-                    # 「不常驻」由零命中时的淘汰保证，不是从源头排除。
+                    # cold 条目参与候选打分：相关即入选，入选即恢复（下方计数）。
+                    # 「不常驻」由零命中时的淘汰保证，而非从源头排除。
                     active.append(e)
             if active:
                 scored = sorted(
@@ -2462,8 +2792,8 @@ class AsyncTieredMemory:
                     key=lambda x: x[0], reverse=True,
                 )
                 selected = [e for _, e in scored[:top_k]]
-                # N3-h 公平车道（默认关）：久未召回的 active 条目占名额上车，挤掉 top_k 尾部低分者。
-                # 只动初始 top_k 名单，1 跳扩展与 recent_judgments 逻辑照旧。
+                # 公平名额（默认关闭）：久未召回的 active 条目占用名额入选，替换 top_k 尾部低分条目。
+                # 只改动初始 top_k 名单，1 跳扩展与 recent_judgments 逻辑不变。
                 if N3H_FAIR_ENABLED and active:
                     _in_sel = {id(e) for e in selected}
                     _fair = sorted(
@@ -2478,9 +2808,9 @@ class AsyncTieredMemory:
                 for e in recent_judgments:
                     if e not in selected:
                         selected.append(e)
-                # 冷层复活通道——cold 条目参与打分（上面收集处一并收），
-                # 真被命中上车（top_k/fair/judgment 任何通道）即翻回 active 记账。
-                # ：挪出去的东西得真翻得回来，别挪完就沉底。cold_at 留作历史。
+                # 冷层恢复通道：cold 条目参与打分（在上方收集处一并纳入），
+                # 被任一通道（top_k、公平名额、judgment）选中即翻回 active 并计数。
+                # 移出的条目必须能被翻回。cold_at 保留为历史字段。
                 _revived = 0
                 for e in selected:
                     if e.get("status") == ENTRY_STATUS_COLD:
@@ -2511,7 +2841,7 @@ class AsyncTieredMemory:
                 selected = expanded
                 # 退化监控（记录型）：本轮 L2 召回的条目 id 原始序列先落日志，重合度统计后置离线算
                 self._last_recall_ids = [e.get("id") for e in selected]
-                # 注入侧丢弃计数（/R10）：top_k+1跳扩展之外的条数被静默砍掉——截断必须可见
+                # 注入侧丢弃计数：top_k 与 1 跳扩展之外被丢弃的条数需可见
                 _dropped = len(active) - len({id(e) for e in selected})
                 if _dropped > 0:
                     _ctr("inj_l2_dropped", _dropped)
@@ -2521,7 +2851,7 @@ class AsyncTieredMemory:
                     e["ref_count"] = e.get("ref_count", 0) + 1
                 except Exception:
                     pass
-            #  R1：保存本轮命中快照（id+实词关键词），record_pair 消费——
+            # 保存本轮命中快照（id 与实词关键词），供 record_pair 使用——
             # 每次召回覆盖（含空 selected），防陈旧 hits 被重复判定。
             try:
                 self._last_recall_hits = [
@@ -2532,7 +2862,7 @@ class AsyncTieredMemory:
             except Exception:
                 self._last_recall_hits = []
         if selected:
-            # 2.e 墓碑与打架标注的索引：id→条目、被某条更正的旧条目清单
+            # 更正标注索引：id→条目，以及被某条更正的旧条目清单
             _id2e = {str(e.get("id") or ""): e for e in self.l2_long_term if e.get("id")}
             _superseded_by = {}
             for e in self.l2_long_term:
@@ -2551,26 +2881,26 @@ class AsyncTieredMemory:
                     lines.append(f"▸ 话题：{tid}")
                 for e in es:
                     line = f"- [{e.get('date', '')}] {sanitize_inject(e.get('content', ''))}"
-                    #  编码情境展示（Tulving）：情境是将来按线索想起它的钥匙，召回时一并给出。
-                    # 机器代写的类目型 context（更正裁决/打架/试过不行）不重复展示。
+                    # 编码情境展示：情境是将来按线索回忆的入口，召回时一并给出。
+                    # 机器写入的类目型 context（更正裁决/冲突/试过不行）不重复展示。
                     _ctx = str(e.get("context") or "")
                     if (_ctx and not _ctx.startswith("（更正裁决")
                             and not _ctx.startswith("（与 ")
                             and not _ctx.startswith("（试过不行")):
                         line += f"\n  （当时情境：{sanitize_inject(_ctx)}）"
-                    # N3-a（2026-11-29， 裁定）：确认过的感受进召回行。feel 字段只在
-                    # verdict_feel「认」时写入（T4 转正，是角色的字，不带机器标记）；
+                    # 确认过的感受进召回行。feel 字段只在
+                    # verdict_feel 判「认」时写入（使用方原话，不带机器标记）；
                     # feel_ai 草稿保持惰性，永不注入。
                     _feel = str(e.get("feel") or "").strip()
                     if _feel:
                         line += f"\n  （感受：{sanitize_inject(_feel)}）"
                         _ctr("inj_feel_confirmed")
-                    # 2.e 墓碑一行（ 防旧值复活）：此条更正过的旧记录，摆一行防止把旧说法又捡回来
+                    # 更正标注一行：此条更正过的旧记录，防止把旧说法又捡回来
                     for _old in _superseded_by.get(str(e.get("id") or ""), []):
                         _trans = str(_old.get("transition") or "")
                         if _trans:
-                            #  角色写的过渡索引（带日期和原话骨头）优先于机器墓碑——
-                            # 旧值不盖，读的人看得见这条是改过的、不是一直这么写的
+                            # 使用方写的过渡说明（带日期与原话片段）优先于机器标注——
+                            # 不覆盖旧值，读时可看出该条经过更正
                             line += f"\n  （过渡批注：{sanitize_inject(_trans)}）"
                         else:
                             _reason = str(_old.get("superseded_reason") or "")
@@ -2578,7 +2908,7 @@ class AsyncTieredMemory:
                                      f"→ 已更正为本条，旧说法作废别再当真"
                                      + (f"；当时为什么错：{sanitize_inject(_reason)}" if _reason else "") + "）")
                         _tomb_cnt += 1
-                    # 2.e KEEP_BOTH「打架的」配对标注（条件 A）：不能并排摆着看起来像两条都成立
+                    # KEEP_BOTH 冲突配对标注：不能并排展示得像两条都成立
                     _cp = str(e.get("conflict_pair") or "")
                     if _cp:
                         _pe = _id2e.get(_cp)
@@ -2598,10 +2928,10 @@ class AsyncTieredMemory:
                         line += f"\n  （整理时的想法：{sanitize_inject(e['thoughts'])}）"
                     lines.append(line)
             if _tomb_cnt:
-                _ctr("inj_tombstone", _tomb_cnt)   # /：墓碑行注入计数
-            # 防RP边界：机器代写块必须一句话留痕（极简标签，不逐条标注——标签本身也是注入）
+                _ctr("inj_tombstone", _tomb_cnt)   # 更正标注注入计数
+            # 边界控制：机器写入块必须一句话留痕（极简标签，不逐条标注——标签本身也是注入）
             parts.append("【长期记忆·分层库】（机器在你睡眠时替你整理，非你手写；与{{NOTEBOOK_NAME}}矛盾时以{{NOTEBOOK_NAME}}为准；同话题条目已聚合）\n" + "\n".join(lines))
-        # L1.5 近期活动线索（滚动层，每次整理刷新，不参与衰减——治折叠断片）
+        # L1.5 近期活动线索（滚动层，每次整理刷新，不参与衰减，避免折叠后上下文断裂）
         at = self.activity_trace
         if at and (at.get("summary") or at.get("key_quotes") or at.get("open_items")):
             at_lines = []
@@ -2615,18 +2945,19 @@ class AsyncTieredMemory:
         return "\n\n".join(parts)
 
 
-tiered_memory = AsyncTieredMemory(AGENT_MEMORY_DIR)  # 导入期副作用（#5 登记）：单例设计（工具循环依赖），init 内会 makedirs 记忆目录 + 读盘，幂等
+tiered_memory = AsyncTieredMemory(AGENT_MEMORY_DIR)  # 导入期副作用：单例设计（工具间存在循环依赖），初始化会创建记忆目录并读盘，幂等
 
-# =====================【结构化告警 治理告警】=====================
+# ---------- 结构化告警 ----------
 # 三条告警（tidy_loop 每 900s 跑一次，进日志不弹窗）：
-# ① 免衰减条目占比 >70%——衰减管道实质停摆（当前 95%，上线即应触发）；
+# ① 免衰减条目占比 >70%——衰减管道实质停摆（实测约 95%，上线即应触发）；
 # ② pending_verify 持续为 0——衰减管道没有输入（连续 8 次检查 ≈2 小时仍为 0 才告警）；
-# ③ tidy 连续失败停摆——写路径归零家族。
-# 同一天的同类告警只发一轮，防刷屏；数字持续归零 48h = 有问题（pitfall #1）。
+# ③ tidy 连续失败停摆——写路径归零。
+# 同一天的同类告警只发一轮，避免刷屏；计数连续归零 48h 视为异常。
 _MEM_HEALTH = {"last_alert_day": "", "pending_zero_streak": 0}
 
 
 def _memory_health_check():
+    tuning.refresh(globals())
     try:
         tm = tiered_memory
         l2 = tm.l2_long_term or []
@@ -2635,7 +2966,7 @@ def _memory_health_check():
         cold_cnt = sum(1 for e in l2 if e.get("status") == ENTRY_STATUS_COLD)
         today = datetime.datetime.now(BJ_TZ).strftime("%Y-%m-%d")
         alerts = []
-        # L2 软上限两档——只告警不删不改，谁都不许替角色删。
+        # L2 软上限分两档：只告警，不删除不修改。
         # 计数器不进同日去重（每次检查都数），日志文案进同日去重（不刷屏）。
         if len(l2) > L2_SOFT_MAX:
             _ctr("l2_soft_max_exceeded")
@@ -2660,7 +2991,7 @@ def _memory_health_check():
         if getattr(tm, "_tidy_fail_streak", 0) >= TIDY_FAIL_MAX:
             alerts.append(f"tidy 连续失败 {tm._tidy_fail_streak} 次，已停试退避"
                           "（原文保留在 qa_memory，机械安全阀兜底）")
-        try:   # 守恒断言：三账不平并入 结构化告警（同日去重机制照用）
+        try:   # 守恒断言：不平项并入结构化告警（沿用同日去重）
             _cprobs = tm.assert_consistency()
             if _cprobs:
                 alerts.extend(f"守恒断言不平：{_p}" for _p in _cprobs)
@@ -2674,7 +3005,7 @@ def _memory_health_check():
     except Exception as e:
         log_msg(f"[结构化告警告警] 健康检查异常: {e}")
 
-# ========= 定期记忆总结（旧对话压缩成长期摘要，降低token消耗）=========
+# ---------- 定期记忆总结（旧对话压缩成长期摘要，降低 token 消耗） ----------
 QA_SUMMARY_PROMPT = """你是 {{AGENT_NAME}}。下面是你与用户（主要是你的部署者「{{OWNER_NAME}}」及其他用户）的过往对话记录。
 
 请把它压缩成一段长期记忆摘要，供你以后参考。要求：
@@ -2695,7 +3026,7 @@ QA_SUMMARY_PROMPT = """你是 {{AGENT_NAME}}。下面是你与用户（主要是
 {hist}
 """
 
-#  rolling 模式的压缩提示词：只产出新日行，不做「摘要的摘要」。
+# rolling 模式的压缩提示词：只产出新日行，不对摘要再做摘要。
 # 已有近期概要传给模型只为避免重复/支持当天行合并重写，不要求复述。
 QA_ROLLING_SUMMARY_PROMPT = """你是 {{AGENT_NAME}}。下面是即将从你的工作记忆中移除的对话记录（较旧部分）。
 
@@ -2717,14 +3048,14 @@ QA_ROLLING_SUMMARY_PROMPT = """你是 {{AGENT_NAME}}。下面是即将从你的�
 """
 
 
-# ========= 摘要内容独立存放（只挪存储位置，压缩/注入/清空机制不变）=========
+# ---------- 摘要内容独立存放（仅改变存储位置，压缩/注入/清空机制不变） ----------
 # 摘要正文不再写进 bot_state.json，单独存为 qa_summary.txt；
 # 启动时若独立文件不存在，会从旧存档的 qa_summary 字段一次性迁移过来。
 QA_SUMMARY_FILE = os.path.join(AGENT_MEMORY_DIR, "qa_summary.txt")
 
 
 def load_qa_summary_file() -> str:
-    """从独立摘要文件读取旧摘要正文（文件不存在/为空返回空串）"""
+    """从独立摘要文件读取摘要正文；文件不存在或为空返回空串。"""
     try:
         if os.path.exists(QA_SUMMARY_FILE):
             with open(QA_SUMMARY_FILE, "r", encoding="utf-8") as f:
@@ -2735,7 +3066,7 @@ def load_qa_summary_file() -> str:
 
 
 def save_qa_summary_file():
-    """把当前摘要正文写入独立摘要文件（原子替换，失败不影响主流程）"""
+    """把当前摘要正文写入独立摘要文件（原子替换）；失败不影响主流程。"""
     try:
         tmp = QA_SUMMARY_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -2744,29 +3075,29 @@ def save_qa_summary_file():
     except Exception as e:
         print(f"[摘要文件] 写入失败: {e}", flush=True)
 
-# ========= 人格锚：主前言 + 守则（preface / legacy 双模式）=========
-# 角色从自己的笔记归纳的第一人称自述（人格层唯一常驻载体）+ 操作纪律守则（原规则类钉选的合并版）。
-#   · preface 模式：前言+守则每轮注入；笔记/重要事件的钉选条目退出每轮注入
-#     （pinned 标志保留、召回排序不变——回退 legacy 即恢复注入，零数据迁移）。
-#   · legacy 模式：回退旧钉选注入。
-#   · 更新纪律：只允许角色整篇重写（rewrite_preface / rewrite_rules 工具），旧版自动留档；
+# ---------- 人格锚：主前言与守则（preface / legacy 双模式） ----------
+# 使用方根据自身笔记归纳的第一人称自述（人格层唯一常驻载体）与操作纪律守则（原固定选入规则合并版）。
+#   · preface 模式：前言与守则每轮注入；笔记/重要事件的固定选入条目退出每轮注入
+#     （pinned 标志保留、召回排序不变；回退 legacy 即恢复注入，无需数据迁移）。
+#   · legacy 模式：回退到旧的固定选入注入。
+#   · 更新方式：只允许整篇重写（rewrite_preface / rewrite_rules 工具），旧版自动留档；
 #     代码不做任何自动改写。前言与笔记内容矛盾时，以笔记为准。
-PERSONA_ANCHOR_MODE = "preface"   # "preface"=前言+人设锚+守则注入；"legacy"=回退旧钉选注入
+PERSONA_ANCHOR_MODE = "preface"   # "preface"=注入前言 + 人设锚 + 守则；"legacy"=回退到旧的固定选入注入
 PREFACE_FILE = os.path.join(AGENT_MEMORY_DIR, "agent_preface.txt")
 RULES_FILE = os.path.join(AGENT_MEMORY_DIR, "agent_rules.txt")
 PROFILE_FILE = os.path.join(AGENT_MEMORY_DIR, "agent_profile.txt")   # 人设锚：外貌/形态等固定设定（事实层）
 PREFACE_ARCHIVE_DIR = os.path.join(AGENT_MEMORY_DIR, "preface_archive")
 RULES_ARCHIVE_DIR = os.path.join(AGENT_MEMORY_DIR, "rules_archive")
 PROFILE_ARCHIVE_DIR = os.path.join(AGENT_MEMORY_DIR, "profile_archive")
-PREFACE_MAX_CHARS = 600          # 前言上限（方案定 500 字，留 100 字缓冲）
+PREFACE_MAX_CHARS = 600          # 前言上限（方案值 500 字，留 100 字缓冲）
 RULES_MAX_LINES = 20             # 守则条数上限（一行一条）
 RULES_MAX_CHARS = 1500           # 守则总字数上限
-PROFILE_MAX_CHARS = 4000         # 人设锚上限（2026-11-13 1500→4000：事实积累早已撑破 1500，现文件 3065 字）
+PROFILE_MAX_CHARS = 4000         # 人设锚上限（由 1500 上调至 4000：存量已达 1500 上限，现文件约 3065 字）
 _persona_anchor_cache = {"key": None, "text": ""}
 
 
 def _load_persona_anchor() -> str:
-    """读主前言+人设锚+守则（mtime 缓存：角色重写后无需重启即生效）。缺文件返回空串（不注入）。"""
+    """读取主前言、人设锚与守则的拼接文本；按 mtime 缓存，文件重写后无需重启即生效。缺文件返回空串。"""
     try:
         key, parts = [], []
         if os.path.exists(PREFACE_FILE):
@@ -2815,7 +3146,7 @@ def _load_persona_anchor() -> str:
 
 def _rewrite_anchor_file(path: str, archive_dir: str, new_text: str,
                          max_chars: int, max_lines: int, label: str) -> str:
-    """整篇重写人格锚文件（前言/守则共用）：旧版留档 + 原子写（注入缓存按 mtime 自动失效）。"""
+    """整篇重写人格锚文件（前言/守则共用）：旧版留档后原子写；注入缓存按 mtime 自动失效。"""
     new_text = (new_text or "").strip()
     if not new_text:
         return f"{label}内容为空，未写入。"
@@ -2845,25 +3176,54 @@ def _rewrite_anchor_file(path: str, archive_dir: str, new_text: str,
 
 
 def rewrite_preface(new_text: str) -> str:
-    """整篇重写主前言（人格锚）。只允许整篇重写，禁止碎片追加。"""
+    """整篇重写主前言（人格锚）。只允许整篇重写，不允许碎片追加。"""
     return _rewrite_anchor_file(PREFACE_FILE, PREFACE_ARCHIVE_DIR, new_text,
                                 PREFACE_MAX_CHARS, 0, "前言")
 
 
 def rewrite_profile(new_text: str) -> str:
-    """整篇重写人设锚（外貌/形态/称呼/认图标准等固定设定）。只允许整篇重写，禁止碎片追加。"""
+    """整篇重写人设锚（外貌/形态/称呼/认图标准等固定设定）。只允许整篇重写，不允许碎片追加。"""
     return _rewrite_anchor_file(PROFILE_FILE, PROFILE_ARCHIVE_DIR, new_text,
                                 PROFILE_MAX_CHARS, 0, "人设锚")
 
 
 def rewrite_rules(new_text: str) -> str:
-    """整篇重写守则（操作纪律与约定）。只允许整篇重写，禁止碎片追加。"""
+    """整篇重写守则（操作纪律与约定）。只允许整篇重写，不允许碎片追加。"""
     return _rewrite_anchor_file(RULES_FILE, RULES_ARCHIVE_DIR, new_text,
                                 RULES_MAX_CHARS, RULES_MAX_LINES, "守则")
 
+
+ANCHOR_KINDS = ("preface", "profile", "rules")   # 三类锚的机器名（工具提案与裁决使用）
+
+
+def validate_anchor(kind: str, text: str) -> tuple:
+    """校验一篇锚文本的长度与行数上限（不写盘、不落档），返回 (ok, error)。
+    preface ≤ PREFACE_MAX_CHARS 字；profile ≤ PROFILE_MAX_CHARS 字；
+    rules ≤ RULES_MAX_CHARS 字且 ≤ RULES_MAX_LINES 行。
+    上下文版提案裁决（tool_prompts.decide_anchor_proposal）与 rewrite_* 共用同一套上限。"""
+    kind = str(kind or "").strip().lower()
+    if kind not in ANCHOR_KINDS:
+        return False, "未知锚类型：%s（只支持 %s）" % (kind, "/".join(ANCHOR_KINDS))
+    new_text = (text or "").strip()
+    if not new_text:
+        return False, "锚内容为空，未写入"
+    if kind == "preface":
+        if len(new_text) > PREFACE_MAX_CHARS:
+            return False, "前言 %d 字超过 %d 字上限" % (len(new_text), PREFACE_MAX_CHARS)
+    elif kind == "profile":
+        if len(new_text) > PROFILE_MAX_CHARS:
+            return False, "人设锚 %d 字超过 %d 字上限" % (len(new_text), PROFILE_MAX_CHARS)
+    else:
+        if len(new_text) > RULES_MAX_CHARS:
+            return False, "守则 %d 字超过 %d 字上限" % (len(new_text), RULES_MAX_CHARS)
+        n_lines = len([l for l in new_text.splitlines() if l.strip()])
+        if n_lines > RULES_MAX_LINES:
+            return False, "守则共 %d 行超过 %d 行上限" % (n_lines, RULES_MAX_LINES)
+    return True, ""
+
 def recall_memory(query: str) -> str:
-    """会话目录召回：按关键词查更早的对话日行（滚动槽位目录全量 + 迁移进来的旧摘要行）。
-    最近 7 天每轮已自动注入，这里查的是更早的；原始对话留档在 agent_memory/sessions.jsonl。"""
+    """会话目录召回：按关键词检索更早的对话日行（滚动槽位目录全量 + 迁移进来的旧摘要行）。
+    最近 7 天已每轮自动注入，此处检索更早的内容；原始对话留档在 agent_memory/sessions.jsonl。"""
     if not diary._qa_rolling_lines:
         _load_qa_rolling()
     query = (query or "").strip()
@@ -2874,7 +3234,7 @@ def recall_memory(query: str) -> str:
         return (f'【未命中 · 对话概要】query="{query}" 在滚动槽位里没有匹配。'
                 "→ 试试 recall_sessions 直接翻原始对话留档，不要凭印象作答。")
     shown = hits[-20:]
-    # B 三档：整句子串匹配本身就是强命中；单字查询是弱档（字面撞上，别当确证）
+    # 命中强度分档：整句子串匹配为强命中；单字查询为弱档（仅字面命中，不作确证）
     _label = _hit_label("strong" if len(query) >= 2 else "weak")
     text = f"【{_label} {len(hits)} 条 · 对话概要】\n" + "\n".join(shown)
     if len(hits) > len(shown):
@@ -2883,7 +3243,7 @@ def recall_memory(query: str) -> str:
 
 
 def recall_sunk(query: str, mode: str = "关键词", limit: int = 8) -> str:
-    """2.i 沉底自翻：把不再主动冒出来、但角色可以自己翻出来的记忆捞给角色。"""
+    """检索已归档、不再主动注入的记忆并返回给使用方（mode 为检索方式，limit 为条数上限）。"""
     mode = (mode or "").strip()
     query = (query or "").strip()
     limit = _clamp_int(limit, 1, 15, 8)
@@ -2891,12 +3251,12 @@ def recall_sunk(query: str, mode: str = "关键词", limit: int = 8) -> str:
     now_day = datetime.datetime.now(BJ_TZ).strftime("%Y-%m-%d")
 
     def _sunk(e) -> bool:
-        # 沉底定义：salience<0.6（0.4/0.5 流水随时间沉了）或已进待核队列；superseded 不在此列（那是作废）
+        # 归档判定：salience<0.6（0.4/0.5 的流水随时间归档）或已进待核队列；superseded 不算（那是作废）
         return (float(e.get("salience") or 0) < 0.6
                 or e.get("status") == ENTRY_STATUS_PENDING_VERIFY)
 
     if mode.startswith("时间") or mode.lower() == "time":
-        # 时间翻法："回头查那阵子发生过什么"（条件 E：两种都要）
+        # 时间翻法：按时间区间回查该时段内容（两种翻法都必须支持）
         m = re.match(r"(\d{4}-\d{2})(-\d{2})?", query)
         if not m:
             return ("⚠️时间翻法要给年月：'YYYY-MM' 或 'YYYY-MM-DD'，"
@@ -2906,13 +3266,13 @@ def recall_sunk(query: str, mode: str = "关键词", limit: int = 8) -> str:
         for e in l2:
             tiered_memory._ensure_entry_fields(e)
             if e.get("status") not in (ENTRY_STATUS_ACTIVE, ENTRY_STATUS_COLD):
-                # 冷层也在这里翻——角色主动翻冷条即复活（下面统一记账）
+                # 冷层条目也可在此翻取：主动翻出即恢复（下方统一计数）
                 continue
             if str(e.get("date") or "").startswith(month + day) and _sunk(e):
                 cands.append(e)
         cands.sort(key=lambda e: str(e.get("date") or ""))
     else:
-        # 关键词翻法（默认）："记得有个词，把它捞出来"
+        # 关键词翻法（默认）：按词检索条目
         if len(query) < 2:
             return "⚠️给个至少 2 字的词，例如 recall_sunk(query='琥珀', mode='关键词')。"
         scored = []
@@ -2932,17 +3292,17 @@ def recall_sunk(query: str, mode: str = "关键词", limit: int = 8) -> str:
                 "沉底≠删除：要么它标了 0.8 没沉下去——改用 recall_memory / recall_sessions 查；"
                 "要么从来没记过——不许凭印象作答，直接说记不清。）")
     if len(cands) > limit:
-        _ctr("inj_sunk_dropped", len(cands) - limit)   # R10：截断可见
+        _ctr("inj_sunk_dropped", len(cands) - limit)   # 截断需可观测
         cands = cands[:limit]
     lines = [f"【沉底记忆 · 按{('时间' if (mode.startswith('时间') or mode.lower()=='time') else '关键词')}翻取】"
              f"query={query[:30]}（{len(cands)} 条；这些条已淡出每轮主动注入，原文如下，按日期可再翻）"]
     for e in cands:
-        # 翻到冷条即复活（cold→active 记账；cold_at 留作历史）——真翻得回来
+        # 翻到冷条目即恢复（cold→active 并计数；cold_at 保留为历史）
         if e.get("status") == ENTRY_STATUS_COLD:
             e["status"] = ENTRY_STATUS_ACTIVE
             _ctr("cold_revived")
             log_msg(f"[冷层] 沉底翻取复活条目 {e.get('id')}（cold→active，已记账）")
-        # 双账分离（条件 F）：角色主动翻出来 → sought_count++（ref_count 是"每轮被想起"的账，两笔分开记）
+        # 双账分离：主动翻出时 sought_count++（ref_count 记录每轮被想起，两者分开统计）
         e["sought_count"] = int(e.get("sought_count") or 0) + 1
         e["last_sought"] = now_day
         _ctr("sought_count_inc")
@@ -2953,24 +3313,24 @@ def recall_sunk(query: str, mode: str = "关键词", limit: int = 8) -> str:
                      + (f"（情境：{sanitize_inject(ctx[:40])}）" if ctx else "")
                      + sanitize_inject(ledger_anchor.anchor_label(e)))
         if int(e.get("sought_count") or 0) == RECONSOLIDATE_HITS:
-            # 再巩固（llm-memory  / Nader 2000 合规变体）：反复被翻出 ≠ 越用越活，是"越用越准"——
-            # 累计满 N 次自动送 verify 带原文对质；事实本体不动（宪法①），verify 通过才回 salience。
+            # 再巩固：反复被翻出不意味着应当提权，其中的需求是准确性——
+            # 累计满 N 次自动送 verify 对照原文核实；事实本体不动，verify 通过后才提升 salience。
             _ctr("reconsolidate_queued")
             log_msg(f"[再巩固] 条目 {e.get('id')} 主动回查满 {RECONSOLIDATE_HITS} 次，下次 verify_pass 送审")
     return "\n".join(lines)
 
 
-RECONSOLIDATE_HITS = 3   # 同一条被主动回查满 3 次 → 自动送 verify 再巩固（2.g，"越用越准"不加分）
+RECONSOLIDATE_HITS = 3   # 同一条被主动回查满 3 次即自动送 verify 再巩固（「越用越准」不加分）
 
 
 
 def revoke_source(batch: str = "", by: str = "用户", note: str = "", confirmed: bool = False) -> str:
-    """2.f 来源撤销（销账）。角色的三条边界（2026-11-17 裁定，落码规格）：
-    ①触发权归部署者——机器可判可提，按下的是用户：LLM 调用（confirmed=False）只记提议不执行，
-      真作废只走部署者命令通道（!销账）。角色自己不要销账权——"等于能自己删自己的记忆"。
-    ②每次销账状态行留一行（见 _ops_state_line 销账段）。
-    ③销账清单必须可查（read_revoke_log 工具）。
-    宪法①：只标记 status=superseded + 指针，原文永不物理动。每次留痕 revoke_log.jsonl（type=pending/done）。"""
+    """来源撤销：把条目标记为失效并留痕。
+    1) 触发权归部署者：模型调用（confirmed=False）只记录提议不执行，真正作废须经部署者命令通道，
+       避免模型自行删除记忆。
+    2) 每次撤销写入一行状态。
+    3) 撤销清单必须可查（read_revoke_log）。
+    只置 status=superseded 与指针，原文不物理改动；每次留痕到 revoke_log.jsonl（type=pending/done）。"""
     batch = (batch or "").strip()
     by = (by or "用户").strip()[:20]
     l2 = tiered_memory.l2_long_term or []
@@ -2992,7 +3352,7 @@ def revoke_source(batch: str = "", by: str = "用户", note: str = "", confirmed
                   if str(e.get("source_event_id") or "") == batch
                   and e.get("status") != ENTRY_STATUS_SUPERSEDED]
     if not confirmed:
-        # 角色的边界①：LLM 调用=记提议，不执行。候选数入账（type=pending），状态行与 read_revoke_log 可见。
+        # LLM 调用只记提议、不执行。候选数入账（type=pending），状态行与 read_revoke_log 可见。
         if not candidates:
             return f"批次 {batch} 里没有可销账的 active 条目（可能已全部作废过）——无需提议。"
         try:
@@ -3021,7 +3381,7 @@ def revoke_source(batch: str = "", by: str = "用户", note: str = "", confirmed
     except Exception as e:
         log_msg(f"[来源撤销-L2落盘失败] {e}")
         return f"作废标记完成 {hit} 条，但落盘失败（{e}）——重试一次 !销账 不会重复扣，请报告部署者。"
-    # 留痕（条件 B）：type=done —— 作废哪一批 / 谁说的 / 什么时候 / 几条 / 备注
+    # 记录：type=done，含作废批次、发起方、时间、条数与备注
     try:
         with open(REVOKE_LOG_FILE, "a", encoding="utf-8") as f:
             f.write(json.dumps({"ts": _now, "type": "done", "batch": batch, "by": by, "entries": hit,
@@ -3035,7 +3395,7 @@ def revoke_source(batch: str = "", by: str = "用户", note: str = "", confirmed
 
 
 def read_revoke_log() -> str:
-    """角色的边界③：销账清单必须可查。角色随时可调——type=pending 是待用户按下的提议，type=done 已生效。"""
+    """返回撤销清单：type=pending 为待部署者确认的提议，type=done 为已生效。"""
     if not os.path.exists(REVOKE_LOG_FILE):
         return "（销账清单是空的——从未有过销账提议或执行记录。）"
     lines = []
@@ -3078,11 +3438,11 @@ def read_revoke_log() -> str:
 
 
 def summarize_qa_memory(force_all: bool = False) -> bool:
-    """把 qa_memory 中较旧的部分交给AI压缩，并从记忆链移除。返回是否执行了压缩。
-     rolling 模式：压缩成「每日概要行」upsert 进滚动槽位；压缩前的原文整段落盘
-    sessions.jsonl（只追加）；更早的概要靠 recall_memory 召回。legacy 模式：旧行为不变。
+    """把 qa_memory 中较旧的部分交给模型压缩并从记忆链移除；返回是否执行了压缩。
+    rolling 模式：压缩结果作为「每日概要行」upsert 进滚动槽位；压缩前原文整段追加写入
+    sessions.jsonl；更早的概要经 recall_memory 召回。legacy 模式保持原有行为。
     force_all=True 时压缩全部记忆。
-    【注意】压缩只针对对话记忆，绝不读取/清空/重排 agent_notes.md（AI私人笔记）。"""
+    注意：压缩只针对对话记忆，不读取、不清空、不重排 agent_notes.md（模型私人笔记）。"""
     if not get_qa_memory():
         return False
     if force_all:
@@ -3096,7 +3456,7 @@ def summarize_qa_memory(force_all: bool = False) -> bool:
     if not old:
         return False
     def _hist_line(m):
-        # 行首拼上消息时间（北京时间），供压缩时提取日期；无 ts 时靠正文自带【时间：】前缀兜底
+        # 行首拼上消息时间（北京时间），供压缩时提取日期；无 ts 时由正文自带的【时间：】前缀代替
         try:
             t = m.get("ts")
             head = "[" + datetime.datetime.fromtimestamp(float(t), BJ_TZ).strftime("%Y-%m-%d %H:%M") + "] " if t else ""
@@ -3122,7 +3482,7 @@ def summarize_qa_memory(force_all: bool = False) -> bool:
             log_msg("[记忆总结] 模型返回为空，跳过压缩")
             return False
         if QA_SUMMARY_MODE == "rolling":
-            # 只要「·」开头的日行；模型没按格式来时兜底收全部非空行
+            # 只取「·」开头的日行；模型未按格式输出时退化为收全部非空行
             new_lines = [l.strip() for l in new_summary.splitlines() if l.strip().startswith("·")]
             if not new_lines:
                 new_lines = [l.strip() for l in new_summary.splitlines() if l.strip()]
@@ -3146,9 +3506,8 @@ def summarize_qa_memory(force_all: bool = False) -> bool:
 
 
 def maybe_summarize_memory():
-    """记忆超过阈值时自动压缩旧记忆（失败不影响正常回复）。
-     收敛后默认停用：rolling 日行由 tidy 顺带产出，此路径仅作回退
-    （QA_LEGACY_ROLLING_ENABLED=True 恢复旧行为）。"""
+    """记忆超过阈值时自动压缩旧记忆；失败不影响正常回复。
+    rolling 日行默认由 tidy 顺带产出，此路径仅作回退（QA_LEGACY_ROLLING_ENABLED=True 恢复旧行为）。"""
     if not QA_LEGACY_ROLLING_ENABLED:
         return
     if len(get_qa_memory()) > QA_SUMMARY_TRIGGER:
@@ -3156,9 +3515,9 @@ def maybe_summarize_memory():
 
 
 def clear_qa_summary():
-    """清空长期记忆摘要（供 !clear 指令调用）。
-     rolling 模式：滚动槽位/原文留档/冻结的旧摘要都是长期记忆本体，
-    !clear 只清对话记录（qa_memory，由调用方处理），这三个文件一概不碰。"""
+    """清空长期记忆摘要，供 !clear 指令调用。
+    rolling 模式下滚动槽位、原文留档与冻结的旧摘要都属于长期记忆本体；!clear 只清对话记录
+    （qa_memory 由调用方处理），这三个文件不改动。"""
     if QA_SUMMARY_MODE == "rolling":
         log_msg("[!clear] rolling 模式：qa_rolling.txt / sessions.jsonl / 冻结的 qa_summary.txt 均保留")
         return

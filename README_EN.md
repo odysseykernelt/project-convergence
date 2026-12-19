@@ -2,61 +2,67 @@
 
 [中文](README.md)
 
-A long-term memory system for agents: remember a person over time — what was said, what rules were set, what is still unfinished.
+A long-term memory system for DeepSeek Harness (DSH): per-conversation working memory, shared project memory bound to project folders, and importable persona memory — with a plain-language settings panel.
 
-Two parts:
+Two DSH plugins plus the memory core:
 
-- **`runtime/` + `coc_pc_napcat.py`** — a complete, working agent, in daily use. The memory system plus the conversation loop: event log, tiered memory, notes, recall, scheduled consolidation, persona anchors.
-- **`core/`** — a **standalone memory kernel** extracted from it. No host binding, no model calls, Python standard library only, with 6 spec documents (`spec/`) and 126 tests. If you want this kind of memory for your own agent, reuse this layer directly.
+- **`dsh-convergence-memory`** — memory stores: one working memory per conversation, one shared project memory per project folder, and one global persona memory.
+- **`dsh-convergence-tuner`** — DSH Settings → **Memory Tuning**: a memory-store map (double-click a store name to rename it), project-folder binding, Markdown persona-folder import, and 23 plain-language knobs.
+- **`runtime/` + `core/`** — stdlib-only storage and tuning logic.
 
-## Layout
+## Install (DSH)
 
-| Path | What it is | Status |
-|---|---|---|
-| `coc_pc_napcat.py` + `runtime/` | A complete agent: memory system + conversation loop | **Mature, running daily** |
-| `core/` | Memory kernel: event log (L0), summaries (L1), core slot (L3), salience, proposal/constraint ledgers, lexicon autonomy | Reusable standalone; productization ports ready, host wiring pending |
-| `spec/` | 6 kernel spec documents | Spec wins over code on conflict |
-| `tests/` | 126 acceptance tests | All green |
-| `init_data.py` | First-deploy data directory scaffolding (fills gaps, never overwrites) | |
-| `backup_store.py` / `restore_store.py` | Encrypted backup / restore | |
-| `source_ledger.py` | Outbound memory ledger (source accounting before upload) | |
+1. Put this repository somewhere you like.
+2. Install both plugin packages from DSH (plugin manager or `plugin_manager`):
 
-## Run the kernel tests
+   ```text
+   plugin_manager action:"install_bundle" target:"<repo>/dsh-convergence-memory"
+   plugin_manager action:"install_bundle" target:"<repo>/dsh-convergence-tuner"
+   ```
 
+3. Refresh DSH and open **Settings → Memory Tuning**.
+4. In **Connection Settings**, make sure Program Folder points at this repository (the folder containing `runtime/memory_stores.py`).
+
+## What the panel does
+
+- **Memory map** — purple: persona memory; blue: project memory; green: this conversation. Double-click a node or name to rename it (content, id and sharing relationships stay the same).
+- **Project folder** — enter a folder path to bind it to an existing shared project store or create one. Conversations and subagents under that folder share it automatically.
+- **Persona folder** — enter a folder containing `.md` files to merge and import them as persona memory. It is injected into every conversation on the next turn.
+- **Number settings** — 23 knobs in three groups: turning chats into memories, how much is remembered and where, and forgetting over time. Changes are logged and apply on the next use without restarting.
+
+## Storage
+
+Default memory root: `~/.dsh/convergence-memory`.
+
+```text
+<memoryRoot>/
+  registry.json
+  stores/<id>/persona/persona.md
+  stores/<id>/agent_memory/     project memory: L2_long_term.json + L3_core.json
+  stores/<id>/working/          working memory: L0_events.jsonl + L1_working.json
 ```
-python -m unittest discover -s tests -v
+
+Project sharing is by canonical working directory (longest prefix). Renaming only changes the display name in `registry.json`; the store id and directory never change.
+
+## Tools and commands
+
+- Tool `memory_store`: `status` / `list` / `rename` / `remember` / `recall` / `read`.
+- Slash command `/memory-store`: `list | rename <name> | remember <text> | recall <query>`.
+- Persona import, folder binding and sliders live in the settings panel.
+
+## Config
+
+`<DSH_HOME>/convergence-memory.json` and `<DSH_HOME>/convergence-tuner.json` (default `~/.dsh`). See the plugin READMEs for fields. If `repoDir` is empty, plugins first look next to their own folder (the parent of `dsh-convergence-memory/` when shipped inside the repo), then search upward from the current working directory for `runtime/memory_stores.py`.
+
+## Tests
+
+```text
+python -m unittest tests.test_memory_stores -v
+python -m unittest tests.test_tuning -v
+python -m unittest dsh-convergence-memory.tests.test_bridge -v
+node dsh-convergence-memory/tests/memory.test.mjs
+node dsh-convergence-tuner/tests/tuner.test.mjs
 ```
-
-Expect `Ran 126 tests ... OK`. Standard library only, Python 3.8+, nothing to install (a few tests that wire the reference runtime skip automatically when third-party deps are missing).
-
-## Using the kernel (core)
-
-```python
-from core import EventLog
-
-log = EventLog("persona.jsonl", "persona")
-rec = log.append("message", "talked about memory layering today", actor="user")
-print(rec["id"])       # stable ID, survives restarts
-print(log.verify())    # None = hash chain intact, nothing was altered
-```
-
-See [`spec/README.md`](spec/README.md) for the rules.
-
-## Deploying the reference implementation (runtime)
-
-1. Prepare a messaging channel: a protocol endpoint plus WebSocket; see `.env.example`.
-2. Copy `.env.example` to `.env`; fill in the model API key and channel settings.
-3. `python init_data.py` to scaffold the data directory.
-4. `python coc_pc_napcat.py` to start.
-
-The persona is not hardcoded: name, forms of address, notebook name, topic vocabulary and tone all live in `personas/<name>/persona.json`; missing fields fall back to the neutral defaults in `runtime/persona.py`, and switching at runtime is supported (`POST /persona`). The repo contains no real names, accounts or secrets — those live only in your local `.env` and persona directory.
-
-## Known limits
-
-- L2 (on-demand retrieval layer) of `core` is not built yet.
-- No claims about performance, scale, concurrency, or multi-instance leasing.
-- The package name `core` is a placeholder; it will be renamed before a proper release.
-- `coc_pc_napcat.py` needs `.env` and a messaging channel configured first; it will not start without them.
 
 ## License
 

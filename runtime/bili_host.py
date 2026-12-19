@@ -2,21 +2,9 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""runtime.bili_host —— B站功能（bili 包）宿主注入桥（ 前置拆分，2026-11-22）。
-
-从 coc_pc_napcat.py 机械搬出，逻辑零改动（拆分批禁改行为）。
-bili 模块设计约定：bili 包禁止 import 主文件，宿主能力经 bili.inject(host)
-注入后包内走 bili.HOST。本模块只做能力桥接（authorized 改动点见 bili 模块设计约定）：
-  - 会话上下文（_bili_session / _bili_note_session）：发分镜图 / 核实用户发言定位
-  - 发图桥（_bili_send_image / _bili_send_images）：经 OneBot 群聊/私聊发图
-  - LLM 桥（_bili_llm）：bili 侧独立小任务走主模型
-  - 工具层（_bili_dynamic_tools / _bili_tool_execute / _is_bili_url / 写操作三重门全家）
-  - bili.inject(host=...)：模块导入时注入（原来 coc 顶部区段执行时注入，时机略提前，
-    bili.HOST 为引用容器、使用时才取值，无行为差异）
-
-对外 4 符号被 tools.py（analyze_video 分流）/ ops.py（bili 域装载）/ chatloop.py引用：
-  _bili_dynamic_tools / _bili_tool_execute / _bili_note_session / _is_bili_url
-"""
+"""B 站功能（bili 包）的宿主注入桥。bili 包不 import 主文件，宿主能力经 bili.inject(host) 注入，包内经 bili.HOST 取用。
+本模块只做能力桥接：会话上下文、发图、LLM 调用、工具层与写操作校验。
+对外符号 _bili_dynamic_tools / _bili_tool_execute / _bili_note_session / _is_bili_url 由 tools.py、ops.py、chatloop.py 引用。"""
 import asyncio
 import os
 import re
@@ -39,10 +27,9 @@ from bili import bili_api as _bili_api, net as _bili_net
 from bili import surf as _bili_surf, watch as _bili_watch
 
 
-# =====================【B站功能（bili 包）宿主注入】=====================
-# bili 模块设计约定：bili 包禁止 import 本文件，宿主能力经 bili.inject(host)
-# 注入后包内走 bili.HOST。本块只做能力桥接（authorized 改动点见 bili 模块设计约定）：
-# 不触碰人格注入区、记忆读写函数与消息主循环。
+# ---------- B站功能（bili 包）宿主注入 ----------
+# bili 包不 import 本文件，宿主能力经 bili.inject(host) 注入后由包内通过 bili.HOST 取用。
+# 本区块只做能力桥接，不涉及人格注入、记忆读写与消息主循环。
 import bili
 from bili import browse as _bili_browse, config as _bili_config
 from bili import credential as _bili_credential, guard as _bili_guard
@@ -53,7 +40,7 @@ _bili_session: dict = {"kind": "", "id": 0}   # 当前会话（分发区刷新�
 
 
 def _bili_note_session(messages) -> None:
-    """从最近一条用户消息里认出当前会话（群号/私聊QQ）。认不出就置空（发图/核实自动降级）。"""
+    """从最近一条用户消息解析当前会话（群号或私聊 QQ 号）；解析不到时置空，发图与核实随之跳过。"""
     _bili_session["kind"], _bili_session["id"] = "", 0
     for m in reversed(messages or []):
         if not isinstance(m, dict) or m.get("role") != "user":
@@ -77,7 +64,7 @@ def _bili_note_session(messages) -> None:
 
 
 async def _bili_send_image(path) -> bool:
-    """发本地图片到当前会话（NapCat CQ 码）。返回是否成功。"""
+    """以 CQ 码向当前会话发送本地图片，返回是否发送成功。"""
     ws = get_ws()
     if not ws:
         return False
@@ -94,7 +81,7 @@ async def _bili_send_image(path) -> bool:
 
 
 def _bili_send_images(paths) -> None:
-    """把分镜图逐张发到当前会话（工具分发在子线程里跑，回投主事件循环执行）。"""
+    """逐张发送分镜图到当前会话；工具分发在子线程执行，这里回投主事件循环并等待结果。"""
     loop = get_loop()
     if not loop or not paths:
         return
@@ -106,7 +93,7 @@ def _bili_send_images(paths) -> None:
 
 
 def _bili_recent_chat() -> list:
-    """读当前会话最近消息（OneBot 事件列表），给草稿确认核实用户发言用。"""
+    """读取当前会话最近消息（OneBot 事件列表），供草稿确认时核实用户发言。"""
     ws = get_ws()
     loop = get_loop()
     if not ws or not loop:
@@ -127,7 +114,7 @@ def _bili_recent_chat() -> list:
 
 
 def _bili_llm(messages, temperature: float = 0.3) -> str:
-    """主模型对话（统一模型入口，自带备用链）。返回纯文本。"""
+    """经统一模型入口发起一次对话（含备用链路），返回纯文本内容。"""
     payload = {"model": MODEL, "messages": list(messages or []), "temperature": float(temperature)}
     data = llm_post(payload, 90)
     ch = ((data or {}).get("choices") or [{}])[0].get("message") or {}
@@ -135,12 +122,12 @@ def _bili_llm(messages, temperature: float = 0.3) -> str:
 
 
 def _is_bili_url(url) -> bool:
-    """B站链接识别：b23.tv 短链 / BV 号 / bilibili.com（供 analyze_video 入口分流）。"""
+    """判定是否为 B 站链接：b23.tv 短链、BV 号或 bilibili.com；供 analyze_video 入口分流。"""
     return bool(re.search(r"b23\.tv|bilibili\.com|(^|\W)BV[0-9A-Za-z]{10}", str(url or ""), re.I))
 
 
 def _bili_err_text(e: BaseException, verb: str) -> str:
-    """bili 模块的错误三分类 → 统一话术（分发层专用，不抛栈给模型）。"""
+    """把 bili 模块的三类错误转成统一提示文本；分发层专用，不向模型抛出调用栈。"""
     if isinstance(e, _bili_net.InputError):
         return f"没法{verb}：{e}"
     if isinstance(e, _bili_net.BiliError):
@@ -153,8 +140,8 @@ def _bili_err_text(e: BaseException, verb: str) -> str:
 
 
 def _bili_dynamic_tools() -> tuple:
-    """bili 域动态进域的工具：写操作配置非 off 才注册（每次组装工具列表时实时判断）；
-    任一写操作启用时一并带上 bili_confirm（草稿处置路径必须可用）。"""
+    """返回 bili 域本次应注册的工具：写操作配置非 off 才注册，每次组装工具列表时实时判断。
+    任一写操作启用时同时带上 bili_confirm，保证草稿处置路径可用。"""
     try:
         w = (_bili_config.get_config().get("write") or {})
         enabled = tuple(f"bili_{k}" for k in ("like", "fav", "comment", "follow")
@@ -176,7 +163,7 @@ def _bili_resolve_client():
 
 
 def _bili_write_payload(kind: str, args: dict) -> dict:
-    """把工具参数解析成具体写操作（解析只读接口，参数错在扣额度前就拦下）。"""
+    """把工具参数解析成具体写操作；解析阶段只读接口，参数错误在扣额度前即被拦截。"""
     args = args or {}
     if kind in ("like", "fav", "comment"):
         raw = str(args.get("url") or args.get("bvid") or "").strip()
@@ -236,7 +223,7 @@ def _bili_draft_desc(kind: str, p: dict) -> str:
 
 
 def _bili_write_now(kind: str, payload: dict) -> str:
-    """真正执行一个写操作（开关/风控/额度/草稿核实都已在调用前过完）。"""
+    """执行一个写操作；开关、风控、额度与草稿核实均由调用方在此之前完成。"""
     client = _bili_resolve_client()
     verb = _BILI_VERB.get(kind, kind)
     try:
@@ -269,7 +256,7 @@ def _bili_write_now(kind: str, payload: dict) -> str:
 
 
 def _bili_write_tool(kind: str, args: dict) -> str:
-    """写操作三重门（R7）：风控 → 每日额度 → ask 模式起草稿（auto 直接执行）。"""
+    """写操作的三重校验：风控状态、每日额度，然后按配置决定起草稿（ask）或直接执行（auto）。"""
     verb = _BILI_VERB.get(kind, kind)
     try:
         payload = _bili_write_payload(kind, args)
@@ -290,7 +277,7 @@ def _bili_write_tool(kind: str, args: dict) -> str:
 
 
 def _bili_confirm_tool(args: dict) -> str:
-    """bili_confirm：放行/丢弃草稿。send 时 guard 会先核实用户在草稿之后真的同意过。"""
+    """bili_confirm：放行或丢弃草稿。decision=send 时先由 guard 核实用户在起草之后确实同意过。"""
     try:
         did = int(args.get("draft_id") or 0)
     except (TypeError, ValueError):
@@ -311,7 +298,7 @@ def _bili_confirm_tool(args: dict) -> str:
 
 
 def _bili_tool_execute(func_name: str, args: dict) -> str:
-    """bili_* 工具统一分发：只读工具直调 bili 包；写操作走三重门；错误统一转统一话术。"""
+    """bili_* 工具的统一分发：只读工具直接调用 bili 包，写操作走三重校验，错误统一转成提示文本。"""
     verb = {"bili_look": "看", "bili_look_zoom": "放大看", "bili_find": "搜",
             "bili_feed": "刷列表", "bili_comments": "看评论", "bili_surf": "逛",
             "bili_like": "点赞", "bili_fav": "收藏", "bili_comment": "发评论",
@@ -358,10 +345,10 @@ def _bili_tool_execute(func_name: str, args: dict) -> str:
         return _bili_err_text(e, verb)
 
 
-bili.inject(host={  # 导入期副作用（#5 登记）：宿主注入桥（ 设计），bili 包 import 时即取宿主引用
+bili.inject(host={  # 导入期副作用：宿主注入桥，bili 包导入时即持有该引用
     "log": log_msg,
     "send_image": _bili_send_image,
-    "visual_describe": None,          # 缺省：bili.visual 自行走 VL 链路（与主文件 VL_* 默认一致）
+    "visual_describe": None,          # 缺省 None：由 bili.visual 自行使用 VL 链路
     "llm": _bili_llm,
     "recent_chat": _bili_recent_chat,
     "master_id": DEVELOPER_QQ if DEVELOPER_QQ else "",

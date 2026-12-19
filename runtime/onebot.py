@@ -2,23 +2,9 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""runtime.onebot —— OneBot11 API 请求-响应机制 / 发送重试 / 补发队列 / NapCat 自愈。
-
-自 coc_pc_napcat.py 机械搬移（ 批，2026-11-21），逻辑零改动，仅三处状态访问
-改走 runtime.state 统一出口（napcat_ws→get_ws()、pending_sends→get_pending_sends()、
-save_state()→request_save_state() 挂钩）。
-
-范围：
-- call_api：echo 关联的请求-响应机制（pending_api 私有于本模块，经
-  resolve_api_response 供 coc 的 handler 唤醒等待中的 future）
-- extract_forward_ids / _forward_items_from_card：合并转发卡片解析
-- send_group_msg / send_private_msg：分段发送（>200 字按标点自然分段）
-- _send_checked / _send_with_retry：发送校验+重试；失败入补发队列
-- pending_send_loop：补发后台任务（进程级，ws_server 启动时挂载）
-- NapCat 自愈：连续内核卡顿类发送失败 → 重启 QQ/NapCat（冷却期防反复）
-
-留守 coc：send_reply_with_tts（TTS 链）、handler/ws_server（组装层）、问候。
-"""
+"""OneBot11 API 的请求-响应机制、发送重试、补发队列与 NapCat 自愈。
+call_api 通过 echo 关联请求与响应（pending_api 仅本模块私有，由 resolve_api_response 供 handler 唤醒等待中的 future）；超过 200 字按标点分段，失败进入补发队列由 pending_send_loop 重发。
+状态访问统一经 runtime.state（get_ws / get_pending_sends / request_save_state）；send_reply_with_tts、handler / ws_server 仍留在 coc_pc_napcat.py。"""
 import asyncio
 import json
 import random
@@ -33,13 +19,13 @@ from runtime.persona import render_obj
 from runtime.state import get_ws, get_pending_sends, request_save_state
 
 
-# =====================【OneBot API 请求-响应机制】=====================
+# ---------- OneBot API 请求-响应机制 ----------
 # 部分 API（如 get_forward_msg）需要返回值，通过 echo 关联请求与响应
 pending_api = {}
 _api_echo_seq = 0
 
 async def call_api(ws, action: str, params: dict, timeout: float = 15.0):
-    """发送需要返回值的 OneBot API 请求，等待并返回响应 dict（超时返回 None）"""
+    """发送需要返回值的 OneBot API 请求并等待响应；超时或异常返回 None。"""
     global _api_echo_seq
     _api_echo_seq += 1
     echo = f"api_{_api_echo_seq}"
@@ -59,8 +45,10 @@ async def call_api(ws, action: str, params: dict, timeout: float = 15.0):
 
 
 def resolve_api_response(event) -> bool:
-    """handler 收到带 echo 的事件时，唤醒等待中的 call_api future。
-    返回 True 表示该事件已被消费（原 handler 内联逻辑原样搬移，2026-11-21 ）。"""
+    """handler 收到带 echo 的事件时唤醒等待中的 call_api future。
+
+    返回 True 表示该事件已被消费（属于某个未完成的 API 请求）。
+    """
     echo = event.get("echo")
     if echo and echo in pending_api:
         fut = pending_api.get(echo)
@@ -71,7 +59,7 @@ def resolve_api_response(event) -> bool:
 
 
 def _forward_items_from_card(card):
-    """从 QQ 卡片 JSON 中提取 (id, 预览文本) 列表"""
+    """从 QQ 卡片 JSON 中提取 (id, 预览文本) 列表；入参不是 dict 时返回空列表。"""
     items = []
     if not isinstance(card, dict):
         return items
@@ -94,9 +82,11 @@ def _forward_items_from_card(card):
 
 def extract_forward_ids(event):
     """提取聊天记录（合并转发）候选。
-    返回 [{'id': 转发ID, 'preview': 卡片预览, 'content': 消息段自带节点列表或None}, ...]
-    说明：NapCat 接收 forward 段时 data.content 会自带完整节点（标记[收]），
-    优先使用它，可避免 get_forward_msg 对部分记录返回空的问题。"""
+
+    返回 [{'id': 转发ID, 'preview': 卡片预览, 'content': 消息段自带节点列表或 None}, ...]，
+    同一 id 只保留一条并合并非空字段。NapCat 收 forward 段时 data.content 常自带完整
+    节点，优先使用它，可避开 get_forward_msg 对部分记录返回空的问题。
+    """
     from urllib.parse import unquote
     items = []
 
@@ -155,13 +145,13 @@ def extract_forward_ids(event):
     return out
 
 
-# ========= 发送失败补发队列（内核卡顿时延迟重发，避免消息静默丢失）=========
+# ---------- 发送失败补发队列（内核卡顿时延迟重发，避免消息丢失） ----------
 # pending_sends 队列本体迁 runtime/state.py（load_state 会整昵称绑定，from-import 会分叉）
 PENDING_SEND_MAX_TRIES = 4                      # 单条补发上限
 PENDING_SEND_BACKOFF = [30, 90, 180]            # 每次失败后的等待秒数（递增）
 PENDING_SEND_LOOP_INTERVAL = 15                 # 补发轮询间隔
 
-# ========= NapCat 自愈（连续内核卡顿类发送失败 → 重启 QQ/NapCat）=========
+# ---------- NapCat 自愈（连续内核卡顿类发送失败时重启 QQ/NapCat） ----------
 _send_fail_streak = 0                           # 连续“内核卡顿类”发送失败计数
 _last_napcat_restart = 0                        # 上次重启 NapCat 的时间戳
 NAPCAT_RESTART_THRESHOLD = 3                    # 连续失败达到该值触发重启
@@ -170,7 +160,7 @@ NAPCAT_ACCOUNT = str(BOT_QQ) if BOT_QQ else ""  # 机器人 QQ 号（launcher.ba
 
 
 def _enqueue_pending_send(action: str, params: dict, desc: str = ""):
-    """把发送失败的请求放进补发队列（持久化），内核恢复后由 pending_send_loop 自动补发"""
+    """把发送失败的请求写入持久化补发队列（上限 100 条），由 pending_send_loop 重发。"""
     try:
         pending_sends = get_pending_sends()
         pending_sends.append({
@@ -188,8 +178,10 @@ def _enqueue_pending_send(action: str, params: dict, desc: str = ""):
 
 
 def _is_kernel_stall(reason: str) -> bool:
-    """判断失败是否属于 NapCat 内核卡顿（仅 sendMsg 超时 / retcode=1200）。
-    HTTP/网络类失败（连不上、DNS、代理、连接重置等）不是内核卡顿，排除掉。"""
+    """判断失败是否属于 NapCat 内核卡顿：只认 sendMsg 超时与 retcode=1200。
+
+    连接、DNS、代理、连接重置等 HTTP/网络类失败不计为内核卡顿。
+    """
     r = (reason or "").lower()
     if not r:
         return False
@@ -201,7 +193,7 @@ def _is_kernel_stall(reason: str) -> bool:
 
 
 def _ws_alive(ws) -> bool:
-    """判断协议端连接是否真的可用（None / 已关闭 / 非 OPEN 一律视为不可用）"""
+    """判断协议端连接是否可用：None、已关闭或状态非 OPEN 一律视为不可用。"""
     if ws is None:
         return False
     try:
@@ -216,7 +208,7 @@ def _ws_alive(ws) -> bool:
 
 
 async def _restart_napcat():
-    """NapCat 内核卡顿时自动重启 QQ/NapCat 进程（冷却期内不重复触发）"""
+    """重启 QQ 与 NapCat 进程；处于冷却期时跳过，避免反复重启。"""
     global _last_napcat_restart, _send_fail_streak
     now = int(time.time())
     if now - _last_napcat_restart < NAPCAT_RESTART_COOLDOWN:
@@ -238,7 +230,7 @@ async def _restart_napcat():
 
 
 async def pending_send_loop():
-    """后台任务（进程级）：轮询补发队列，内核恢复后把之前发送失败的消息补发出去"""
+    """进程级后台任务：按间隔轮询补发队列，连接可用时重发失败消息，超过最大次数则放弃。"""
     while True:
         await asyncio.sleep(PENDING_SEND_LOOP_INTERVAL)
         pending_sends = get_pending_sends()
@@ -276,7 +268,10 @@ async def pending_send_loop():
 
 async def _send_checked(ws, action: str, params: dict, timeout: float = 12.0):
     """发送 OneBot API 并校验返回，返回 (是否成功, 失败原因, 是否超时)。
-    超时时可能消息已送达，调用方据此决定是否重试。"""
+
+    超时时消息可能已经送达，调用方据此决定是否重试。失败达到阈值且判定为内核卡顿时
+    触发重启。params 中的占位符在发送前渲染，入队用的是调用方给的原始 params。
+    """
     global _send_fail_streak
     params = render_obj(params)   # 人格占位符在出口填值；入补发队列的仍是调用方给的原始 params
     resp = await call_api(ws, action, params, timeout=timeout)
@@ -308,8 +303,10 @@ async def _send_checked(ws, action: str, params: dict, timeout: float = 12.0):
 async def _send_with_retry(ws, action: str, params: dict, timeout: float = 12.0,
                            attempts: int = 3, gap: float = 2.0,
                            enqueue_on_fail: bool = True, desc: str = ""):
-    """失败(含超时)时立即重试；最终仍失败则放入补发队列，内核恢复后自动补发。
-    返回 (是否成功, 失败原因)。"""
+    """失败或超时后立即重试，共 attempts 次；最终失败时按 enqueue_on_fail 入补发队列。
+
+    返回 (是否成功, 失败原因)。
+    """
     reason = ""
     for i in range(attempts):
         ok, reason, is_timeout = await _send_checked(ws, action, params, timeout=timeout)
@@ -326,7 +323,7 @@ async def _send_with_retry(ws, action: str, params: dict, timeout: float = 12.0,
 
 
 async def send_group_msg(ws, group_id: int, text: str, raw: bool = False):
-    """发送群消息。raw=True时不分段。超过200字按标点自然分段"""
+    """发送群消息；raw=True 时整条发送，否则超过 200 字按标点分段逐条发送。"""
     if raw:
         segments = [text]
     else:
@@ -360,7 +357,7 @@ async def send_group_msg(ws, group_id: int, text: str, raw: bool = False):
 
 
 async def send_private_msg(ws, user_id: int, text: str, raw: bool = False):
-    """发送私聊消息。raw=True时不分段。超过200字按标点自然分段"""
+    """发送私聊消息；raw=True 时整条发送，否则超过 200 字按标点分段逐条发送。"""
     if raw:
         segments = [text]
     else:
