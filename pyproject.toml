@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "project-convergence"
+version = "0.1.0"
+description = "Host-agnostic tiered long-term memory core: append-only event log, budgeted summaries, whole-file core slot."
+readme = "README.md"
+requires-python = ">=3.8"
+license = {text = "MPL-2.0"}
+keywords = ["memory", "llm", "agent", "long-term-memory", "context"]
+classifiers = [
+  "License :: OSI Approved :: Mozilla Public License 2.0 (MPL 2.0)",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+]
+dependencies = []
+
+[tool.setuptools]
+packages = ["core"]
