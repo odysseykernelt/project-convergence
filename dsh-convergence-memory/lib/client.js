@@ -1,5 +1,5 @@
 /**
- * 记忆调节（dsh-convergence-tuner 客户端部分，零构建）：
+ * 记忆调节（合并进 dsh-convergence-memory 的客户端部分，零构建）：
  * 在 DSH 宿主「设置」里注册一个 settings.section。
  *
  * 面板包含三部分：
@@ -10,7 +10,7 @@
  * 依赖只有宿主提供的 react，不读 DOM 全局，不需要构建。
  */
 window.__ModuleLoader__.load({
-  id: 'dsh-convergence-tuner',
+  id: 'dsh-convergence-memory',
   factory: (require) => {
     var module = { exports: {} }
     var exports = module.exports
@@ -18,7 +18,7 @@ window.__ModuleLoader__.load({
     const h = React.createElement
     const { useState, useEffect, useCallback } = React
 
-    const ROUTE_BASE = '/api/convergence-tuner'
+    const ROUTE_BASE = '/api/convergence-memory/tuner'
     const STATE_URL = ROUTE_BASE + '/state'
     const APPLY_URL = ROUTE_BASE + '/apply'
     const RESET_URL = ROUTE_BASE + '/reset'
@@ -399,16 +399,7 @@ window.__ModuleLoader__.load({
             repoDir: '', dataDir: '', python: c.python || 'python',
             memoryRoot: '', memoryRootChecked: c.memoryRootSet === true,
           })
-          // 数据目录要与记忆插件共用：调参桥按它读 constraints.jsonl，记忆桥按它读严格模式记录
-          if (dataDir) {
-            try {
-              await getJson(MEM_CONFIG_URL, {
-                method: 'POST',
-                headers: { 'content-type': 'application/json' },
-                body: JSON.stringify({ dataDir }),
-              })
-            } catch (syncErr) { /* 记忆插件未安装或未启用时不阻断调参保存 */ }
-          }
+          // 调参和记忆共用同一份配置文件（convergence-memory.json），上面一次保存即生效
           setCfgNotice('已保存')
           await loadState()
           await loadMemory()

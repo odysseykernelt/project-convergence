@@ -26,14 +26,26 @@ const dshHome = path.join(tmpRoot, 'dsh-home')
 fs.mkdirSync(dshHome, { recursive: true })
 process.env.DSH_HOME = dshHome
 
+import { register as __stubRegister } from 'node:module'
+const __STUB_HOOK = `export async function resolve(specifier, context, next) {
+  if (specifier === '@deepseek-ai/dsh-tools') {
+    return { url: 'data:text/javascript,' + encodeURIComponent('export const defineTool = (def) => def'), shortCircuit: true }
+  }
+  return next(specifier, context)
+}`
+__stubRegister('data:text/javascript,' + encodeURIComponent(__STUB_HOOK))
 const mod = await import('../lib/index.js')
+const tuner = await import('../lib/tuner.js')
 const TOKEN = mod.ensureHttpToken()
 
 function makeRes() {
   const box = { status: 0, body: null, raw: '' }
   const res = {
-    writeHead(status) { box.status = status; return res },
-    end(text) { box.raw = text || ''; box.body = text ? JSON.parse(text) : null },
+    statusCode: 0,
+    setHeader() {},
+    writeHead(status) { box.status = status; return res; },
+    end(text) {
+      if (!box.status) box.status = res.statusCode || 0; box.raw = text || ''; box.body = text ? JSON.parse(text) : null },
   }
   return { box, res }
 }
@@ -100,17 +112,17 @@ test('P1-4 兼容门：版本不匹配时 apply/reset/config 全部拒绝，且�
     mod.writeConfig({ python: 'py-marker' })
     const before = mod.readConfig()
 
-    const a = await call(mod.createHandler('apply', { bridge }), 'POST', { key: 'MEM_TOKEN_TRIGGER', value: 15000 })
+    const a = await call(tuner.createTunerHandler('apply', { bridge }), 'POST', { key: 'MEM_TOKEN_TRIGGER', value: 15000 })
     assert.equal(a.status, 409, tc.label + '：' + a.raw)
     assert.equal(a.body.ok, false)
     assert.match(a.body.error, /版本不兼容/, tc.label)
     assert.match(a.body.error, tc.error, tc.label)
     assert.match(a.body.error, /期望|实际|缺少/, tc.label + '：错误要写清实际/期望值或缺哪个字段')
 
-    const r = await call(mod.createHandler('reset', { bridge }), 'POST', {})
+    const r = await call(tuner.createTunerHandler('reset', { bridge }), 'POST', {})
     assert.equal(r.status, 409, tc.label)
 
-    const c = await call(mod.createHandler('config', { bridge }), 'POST', { python: 'python-new' })
+    const c = await call(tuner.createTunerHandler('config', { bridge }), 'POST', { python: 'python-new' })
     assert.equal(c.status, 409, tc.label)
     const after = mod.readConfig()
     assert.equal(after.python, before.python, tc.label + '：配置文件不应被改')
@@ -122,13 +134,13 @@ test('P1-4 兼容门：版本不匹配时 apply/reset/config 全部拒绝，且�
 
 test('P1-4 兼容门：缺字段 / 桥失败也拒绝写', async () => {
   const missing = mockBridge({ version: { ok: true, compat: { runtimeVersion: _COMPAT_JSON.runtimeVersion, serviceVersion: _COMPAT_JSON.serviceVersion } } })
-  const m = await call(mod.createHandler('apply', { bridge: missing.bridge }), 'POST', { key: 'MEM_TOKEN_TRIGGER', value: 15000 })
+  const m = await call(tuner.createTunerHandler('apply', { bridge: missing.bridge }), 'POST', { key: 'MEM_TOKEN_TRIGGER', value: 15000 })
   assert.equal(m.status, 409)
   assert.match(m.body.error, /storeSchema/)
   assert.match(m.body.error, /admissionPolicy/)
 
   const broken = mockBridge({ version: { ok: false, error: '桥起不来' } })
-  const b = await call(mod.createHandler('reset', { bridge: broken.bridge }), 'POST', {})
+  const b = await call(tuner.createTunerHandler('reset', { bridge: broken.bridge }), 'POST', {})
   assert.equal(b.status, 409)
   assert.match(b.body.error, /桥起不来/)
 })
@@ -139,7 +151,7 @@ test('P1-4 兼容门：版本兼容时放行写命令（registrySchema 显式 nu
     apply: () => ({ ok: true, event: { key: 'MEM_TOKEN_TRIGGER', value: 15000 } }),
   })
   assert.equal(GOOD_COMPAT.registrySchema, null, '放行用例要覆盖「显式 null = 还没读到登记表」')
-  const a = await call(mod.createHandler('apply', { bridge: good.bridge }), 'POST', { key: 'MEM_TOKEN_TRIGGER', value: 15000 })
+  const a = await call(tuner.createTunerHandler('apply', { bridge: good.bridge }), 'POST', { key: 'MEM_TOKEN_TRIGGER', value: 15000 })
   assert.equal(a.status, 200, a.raw)
   assert.equal(a.body.event.value, 15000)
   assert.equal(good.calls.filter((x) => x.command === 'apply').length, 1)
@@ -162,7 +174,7 @@ test('P2-1 + 脱敏：匿名 GET/HEAD state 403（无 tokenFile 字段），带 
     versions: GOOD_COMPAT,
   }
   const { bridge } = mockBridge({ state: leakyState, version: { ok: true, compat: GOOD_COMPAT } })
-  const handler = mod.createHandler('state', { bridge })
+  const handler = tuner.createTunerHandler('state', { bridge })
 
   const anon = await call(handler, 'GET', undefined, null)
   assert.equal(anon.status, 403)
@@ -193,7 +205,7 @@ test('脱敏：GET/POST config 只回「是否已设置」，不回 repoDir/data
     python: 'py-x',
   })
   const { bridge } = mockBridge({ version: { ok: true, compat: GOOD_COMPAT } })
-  const handler = mod.createHandler('config', { bridge })
+  const handler = tuner.createTunerHandler('config', { bridge })
 
   const g = await call(handler, 'GET')
   assert.equal(g.status, 200)
@@ -212,9 +224,9 @@ test('脱敏：GET/POST config 只回「是否已设置」，不回 repoDir/data
 })
 
 test('匿名 HEAD/GET 未知路由也先过鉴权（404 只在带令牌时可见）', async () => {
-  const anon = await call(mod.createHandler('nope'), 'GET', undefined, null)
+  const anon = await call(tuner.createTunerHandler('nope'), 'GET', undefined, null)
   assert.equal(anon.status, 403)
-  const authed = await call(mod.createHandler('nope'), 'GET')
+  const authed = await call(tuner.createTunerHandler('nope'), 'GET')
   assert.equal(authed.status, 404)
 })
 
@@ -268,7 +280,7 @@ test('P1-4 服务端门：真实 Python 桥在版本不匹配的 repo 上拒绝 
   fs.rmSync(fakeRepo, { recursive: true, force: true })
   buildFakeRepo(fakeRepo)
   const env = { ...process.env, CONVERGENCE_REPO: REPO, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' }
-  const bridgePy = path.join(PLUGIN_ROOT, 'python', 'bridge.py')
+  const bridgePy = path.join(PLUGIN_ROOT, 'python', 'tuner_bridge.py')
 
   const ver = spawnSync('python', [bridgePy, '--repo', fakeRepo, 'version'], { env, encoding: 'utf8' })
   assert.equal(ver.status, 0, ver.stderr)
@@ -298,7 +310,7 @@ test('P1-4 服务端门：真实 repo 上 version 命令返回兼容信息（供
   const realData = path.join(tmpRoot, 'real-data')
   fs.mkdirSync(realData, { recursive: true })
   const env = { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' }
-  const ver = spawnSync('python', [path.join(PLUGIN_ROOT, 'python', 'bridge.py'), '--repo', REPO, '--data', realData, 'version'], { env, encoding: 'utf8' })
+  const ver = spawnSync('python', [path.join(PLUGIN_ROOT, 'python', 'tuner_bridge.py'), '--repo', REPO, '--data', realData, 'version'], { env, encoding: 'utf8' })
   assert.equal(ver.status, 0, ver.stderr)
   const obj = JSON.parse(ver.stdout.split(/\r?\n/).filter(Boolean).pop())
   assert.equal(obj.ok, true)
@@ -320,7 +332,7 @@ test('P1-4 服务端门：真实 repo 上 version 命令返回兼容信息（供
 test('P1-4 compat.json 单源：篡改 admissionPolicy 报不匹配；compat.json 缺失 fail closed', { skip: canSpawn ? false : '当前环境没有可用的 python 命令' }, () => {
   assert.ok(REPO)
   const env = { ...process.env, CONVERGENCE_REPO: REPO, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' }
-  const bridgePy = path.join(PLUGIN_ROOT, 'python', 'bridge.py')
+  const bridgePy = path.join(PLUGIN_ROOT, 'python', 'tuner_bridge.py')
   const REAL_COMPAT = JSON.parse(fs.readFileSync(path.join(REPO, 'compat.json'), 'utf8'))
 
   // A) 版本常量与 compat.json 一致，但 compat.json 的 admissionPolicy 被篡改 → 拒绝
@@ -374,7 +386,7 @@ test('P1-4 compat.json 单源：篡改 admissionPolicy 报不匹配；compat.jso
 test('P1-4 --memory-root：registry 实读四种情况（不存在放行 / schema 2 拒 / 缺键拒 / 损坏拒），拒时约束账零写入', { skip: canSpawn ? false : '当前环境没有可用的 python 命令' }, () => {
   assert.ok(REPO)
   const env = { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' }
-  const bridgePy = path.join(PLUGIN_ROOT, 'python', 'bridge.py')
+  const bridgePy = path.join(PLUGIN_ROOT, 'python', 'tuner_bridge.py')
   const runVersion = (root) => {
     const r = spawnSync('python', [bridgePy, '--repo', REPO, '--memory-root', root, 'version'], { env, encoding: 'utf8' })
     assert.equal(r.status, 0, r.stderr)
@@ -436,7 +448,7 @@ test('P1-4 --memory-root：runtime 缺 read_registry_schema 接口且登记表�
   const dataDir = path.join(tmpRoot, 'noiface-data')
   fs.mkdirSync(dataDir, { recursive: true })
   const env = { ...process.env, CONVERGENCE_REPO: REPO, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' }
-  const bridgePy = path.join(PLUGIN_ROOT, 'python', 'bridge.py')
+  const bridgePy = path.join(PLUGIN_ROOT, 'python', 'tuner_bridge.py')
 
   const ver = spawnSync('python', [bridgePy, '--repo', fake2, '--memory-root', root, 'version'], { env, encoding: 'utf8' })
   const verObj = JSON.parse((ver.stdout || '').split(/\r?\n/).filter(Boolean).pop())

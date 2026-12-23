@@ -128,9 +128,28 @@ function readConfigFileStatus() {
   return { ok: true, kind: 'ok', raw, error: '' }
 }
 
+/** 迁移回退：旧 dsh-convergence-tuner 插件单独一份 convergence-tuner.json（只读，不写）。 */
+export function legacyTunerConfigFile() {
+  return path.join(dshHome(), 'convergence-tuner.json')
+}
+
+function readLegacyTunerConfig() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(legacyTunerConfigFile(), 'utf8'))
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw
+  } catch {}
+  return {}
+}
+
 export function readConfig() {
   const st = readConfigFileStatus()
   const raw = st.raw || {}
+  // 合并插件前 tuner 有自己那份配置：新配置里显式给了字段就按新配置，
+  // 字段缺失（新文件里没有这个键）且旧文件有值则回退读旧值；写只写新文件。
+  let legacy = {}
+  if (['repoDir', 'memoryRoot', 'dataDir', 'python'].some((k) => !(k in raw))) {
+    legacy = readLegacyTunerConfig()
+  }
   const cfg = {
     repoDir: typeof raw.repoDir === 'string' ? raw.repoDir.trim() : '',
     memoryRoot: typeof raw.memoryRoot === 'string' ? raw.memoryRoot.trim() : '',
@@ -144,6 +163,9 @@ export function readConfig() {
     notesInjectionEnabled: raw.notesInjectionEnabled !== false,
     dataDir: typeof raw.dataDir === 'string' ? raw.dataDir.trim() : '',
     python: typeof raw.python === 'string' && raw.python.trim() ? raw.python.trim() : 'python',
+  }
+  for (const key of ['repoDir', 'memoryRoot', 'dataDir', 'python']) {
+    if (!(key in raw) && typeof legacy[key] === 'string' && legacy[key].trim()) cfg[key] = legacy[key].trim()
   }
   // 配置读取状态随对象暴露：调用方可据此拒绝用默认路径执行写操作；
   // runBridge/runBridgeSync 见到 ok:false 会拒绝执行，writeConfig 落盘前会剥掉本字段。
@@ -178,9 +200,14 @@ export function validateConfigPatch(patch) {
   if ('memoryRoot' in patch) {
     if (typeof patch.memoryRoot !== 'string') throw new Error('memoryRoot 必须是字符串')
     const dir = patch.memoryRoot.trim()
-    if (dir && !fs.existsSync(dir)) {
-      const parent = path.dirname(path.resolve(dir))
-      if (!fs.existsSync(parent)) throw new Error('memoryRoot 的父目录不存在：' + parent)
+    if (dir) {
+      if (!path.isAbsolute(dir)) throw new Error('memoryRoot 必须是绝对路径：' + dir)
+      if (fs.existsSync(dir)) {
+        if (!fs.statSync(dir).isDirectory()) throw new Error('memoryRoot 不是目录：' + dir)
+      } else {
+        const parent = path.dirname(path.resolve(dir))
+        if (!fs.existsSync(parent)) throw new Error('memoryRoot 的父目录不存在：' + parent)
+      }
     }
     out.memoryRoot = dir ? path.resolve(dir) : ''
   }
@@ -685,16 +712,24 @@ export function findCompatRepo(opts = {}) {
   try { cfg = readConfig() } catch {}
   if (cfg.repoDir && isRepoDirLike(cfg.repoDir, marker)) return cfg.repoDir
   const pluginRoot = opts.pluginRoot || path.resolve(HERE, '..')
+  const probe = (dir) => {
+    if (!dir) return ''
+    if (isRepoDirLike(dir, marker)) return dir
+    const nested = path.join(dir, 'project-convergence')
+    return isRepoDirLike(nested, marker) ? nested : ''
+  }
   let dir = pluginRoot
   for (let i = 0; i < 4 && dir; i++) {
-    if (isRepoDirLike(dir, marker)) return dir
+    const hit = probe(dir)
+    if (hit) return hit
     const parent = path.dirname(dir)
     if (parent === dir) break
     dir = parent
   }
   dir = opts.cwd || process.cwd()
   for (let i = 0; i < 4 && dir; i++) {
-    if (isRepoDirLike(dir, marker)) return dir
+    const hit = probe(dir)
+    if (hit) return hit
     const parent = path.dirname(dir)
     if (parent === dir) break
     dir = parent

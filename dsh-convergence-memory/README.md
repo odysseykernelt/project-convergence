@@ -12,7 +12,8 @@
 
 1. 人格记忆（仅当 `personaEnabled=true` 且 `personaId` 指定了人格库时注入）；
 2. 当前项目记忆库的名字、核心内容、最近几条长期记忆；
-3. 本对话工作记忆：最近对话 + 最近看过的代码位置。
+3. 本对话工作记忆：最近对话 + 最近看过的代码位置；
+4. 近期活动线索（L1.5）：Agent 用 `memory_activity` 记下的「进行中」摘要、原话、未完成事项，折叠后仍可见。
 
 都有长度上限，不会把整个库塞进提示词。
 
@@ -28,6 +29,8 @@
 给 Agent 的工具：
 
 - `memory_store`：`status` / `list` / `rename` / `remember` / `recall` / `read`（可带 `query` 过滤，返回长期笔记摘要）/ `notes`（按 `query`/`part`/`limit` 检索长期笔记条目）/ `derived`（列派生/待审记忆，低信任）/ `candidates` / `l3_get` / `l3_propose` / `l3_proposals`
+- `memory_search`（只读）：跨会话检索项目记忆、当前会话工作记忆、L1.5 活动线索、人格/核心记忆，按原文子串（多个词是 AND，大小写不敏感）匹配；返回命中库/会话/时间/角色/字段/片段/命中词；查不到时附近邻线索；`scope` 可选 `all`（默认）/`project`/`session`，`limit` 默认 10、最大 30，可用 `start`/`end`（`YYYY-MM` 或 `YYYY-MM-DD`）限定时间。
+- `memory_activity`：读写当前会话的近期活动线索（`L1.5_activity_trace.json`）。读：不传任何写入字段；写：传 `summary` / `key_quotes` / `open_items` / `closed`（`closed` 从待办移除已完成项），摘要里「今天/明天/昨天」等相对时间按 `date`（默认当天）换成具体日期；`key_quotes` 留最近 3 条、`open_items` 留最多 8 条，旧+新去重合并；摘要或原话里像密钥的串会被打码。写入先过兼容门。
 - `memory_timeline`（只读）：`skeleton` 看整卷月份骨架、`month` 看某月逐日明细（YYYY-MM）、`search` 按关键词/日期范围搜时间线；不写任何记忆
 - `memory_annotate`：给长期笔记的某一行（`line_no` 或条目引用 `ref`）加批注，不改原文
 - 记录工具（按人格开关决定写进项目库还是人格库）：`memory_note` 一句话随手记录（追加一条，按日期+时段存进时间线的滚动日行，不覆盖同日旧记录）、`memory_summary` 带关键词的小结（进 L2 长期记忆，可被 `recall` 召回）、`memory_notebook` 长期笔记（append-only，带摘要/关键词/类型/来源/引用/`pinned` 置顶）、`memory_anchor_preface` / `memory_anchor_profile` / `memory_anchor_rules` 提交人格锚修改提案（只提案，面板批准后才生效）。每个工具的说明文字是可在设置面板里编辑的模板（占位符 `{{OWNER_NAME}}`、`{{NOTEBOOK_NAME}}`），保存/恢复/历史都留档；关掉的工具在新会话里不再注册，旧会话里也会在 execute 时被拒。派生/候选写入的结果文案会明确说明「不进入默认召回，需在设置页批准」。
@@ -66,6 +69,9 @@
   "personaEnabled": false,
   "personaId": "",
   "notesInjectionEnabled": true,
+  "userLabel": "",
+  "assistantLabel": "",
+  "dataDir": "",
   "python": "python"
 }
 ```
@@ -75,6 +81,9 @@
 - `projectDir` / `personaDir` 是上次在面板里填的路径，可留空。
 - `personaEnabled` 默认 `false`；设为 `true` 时 `personaId` 必填（人格库 id 或名字，须唯一）。
 - `notesInjectionEnabled` 默认 `true`；设为 `false` 时注入不带长期笔记摘要。
+- `userLabel` / `assistantLabel`：注入对话时给用户/助手呼替的称呼（各 ≤16 字，留空用默认「用户/助手」）；设置面板保存后立即生效。
+- `dataDir`：记忆调节面板写入的约束/统计目录（`constraints.jsonl`）；原 `dsh-convergence-tuner` 插件的 `dataDir` 会自动回退读取，迁移到本插件后只写新配置。
+- 原 `dsh-convergence-tuner` 插件的「记忆调节」面板已合并进本插件：路由统一挂在 `/api/convergence-memory/tuner/{auth,state,apply,reset,config}`，设置页里的入口不变；`repoDir` 未配时会从插件位置/工作目录向上找，也认同目录下的 `project-convergence` 子目录。
 - 桥接或 Python 失败时，工具和命令会返回明确的「失败：...」，不静默吞错。
 
 ## 安装与测试
@@ -99,3 +108,4 @@ cd dsh-convergence-memory && node --test
 - 旧的 QQ / 飞书机器人记忆不迁移，这个插件只服务 DSH 对话。
 - 对话工作记忆是滚动窗口；完整记录在 DSH 会话日志和本库 L0 哈希链里。
 - 项目记忆只做简单写入和关键词查找，不替代 `tiered.py` 的自动整理与冲突裁决。
+- 原 `dsh-convergence-tuner` 插件已并入本包，不再单独安装或启用。

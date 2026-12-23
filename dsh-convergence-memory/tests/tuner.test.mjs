@@ -24,13 +24,25 @@ fs.mkdirSync(path.join(tmpRoot, 'data', 'agent_memory'), { recursive: true })
 process.env.DSH_HOME = path.join(tmpRoot, 'dsh-home')
 fs.mkdirSync(process.env.DSH_HOME, { recursive: true })
 
+import { register as __stubRegister } from 'node:module'
+const __STUB_HOOK = `export async function resolve(specifier, context, next) {
+  if (specifier === '@deepseek-ai/dsh-tools') {
+    return { url: 'data:text/javascript,' + encodeURIComponent('export const defineTool = (def) => def'), shortCircuit: true }
+  }
+  return next(specifier, context)
+}`
+__stubRegister('data:text/javascript,' + encodeURIComponent(__STUB_HOOK))
 const mod = await import('../lib/index.js')
+const tuner = await import('../lib/tuner.js')
 
 function makeRes() {
   const box = { status: 0, body: null }
   const res = {
-    writeHead(status) { box.status = status; return res },
-    end(text) { box.body = text ? JSON.parse(text) : null },
+    statusCode: 0,
+    setHeader() {},
+    writeHead(status) { box.status = status; return res; },
+    end(text) {
+      if (!box.status) box.status = res.statusCode || 0; box.body = text ? JSON.parse(text) : null },
   }
   return { box, res }
 }
@@ -86,9 +98,9 @@ let canSpawn = true
 try { const r = spawnSync('python', ['--version']); canSpawn = !r.error } catch { canSpawn = false }
 
 test('routes: state -> apply -> state -> reset end to end', { skip: canSpawn ? false : '当前沙箱禁止 Node 子进程（spawn EPERM），路由的 Python 桥由 tests/test_tuning_wiring.py 与安装后的 curl 验证' }, async () => {
-  const stateHandler = mod.createHandler('state')
-  const applyHandler = mod.createHandler('apply')
-  const resetHandler = mod.createHandler('reset')
+  const stateHandler = tuner.createTunerHandler('state')
+  const applyHandler = tuner.createTunerHandler('apply')
+  const resetHandler = tuner.createTunerHandler('reset')
 
   const s0 = await call(stateHandler, 'GET')
   assert.equal(s0.status, 200, JSON.stringify(s0.body))
@@ -155,9 +167,9 @@ test('routes: state -> apply -> state -> reset end to end', { skip: canSpawn ? f
 })
 
 test('routes: unknown route / wrong method / bad json', async () => {
-  const unknown = await call(mod.createHandler('nope'), 'GET')
+  const unknown = await call(tuner.createTunerHandler('nope'), 'GET')
   assert.equal(unknown.status, 404)
-  const wrongMethod = await call(mod.createHandler('state'), 'POST', {})
+  const wrongMethod = await call(tuner.createTunerHandler('state'), 'POST', {})
   assert.equal(wrongMethod.status, 405)
   const { box, res } = makeRes()
   const req = {
@@ -165,13 +177,13 @@ test('routes: unknown route / wrong method / bad json', async () => {
     headers: { 'x-convergence-token': TOKEN },
     async *[Symbol.asyncIterator]() { yield Buffer.from('{not json') },
   }
-  await mod.createHandler('apply')(req, res)
+  await tuner.createTunerHandler('apply')(req, res)
   assert.equal(box.status, 400)
   assert.equal(box.body.ok, false)
 })
 
 test('D-10：请求体超过 1MB 直接 413（超限先于 JSON 解析，不整段缓冲）', async () => {
-  const handler = mod.createHandler('apply')
+  const handler = tuner.createTunerHandler('apply')
   const raw = async (text) => {
     const { box, res } = makeRes()
     const req = {
@@ -191,31 +203,31 @@ test('D-10：请求体超过 1MB 直接 413（超限先于 JSON 解析，不整�
 })
 
 test('A-01 鉴权：无令牌/跨站的写请求返回 403，同源取令牌可用', async () => {
-  const noToken = await call(mod.createHandler('apply'), 'POST', { key: 'MEM_TOKEN_TRIGGER', value: 15000 }, null)
+  const noToken = await call(tuner.createTunerHandler('apply'), 'POST', { key: 'MEM_TOKEN_TRIGGER', value: 15000 }, null)
   assert.equal(noToken.status, 403)
   assert.match(noToken.body.error, /令牌/)
-  const wrongToken = await call(mod.createHandler('apply'), 'POST', { key: 'MEM_TOKEN_TRIGGER', value: 15000 }, { 'x-convergence-token': 'nope' })
+  const wrongToken = await call(tuner.createTunerHandler('apply'), 'POST', { key: 'MEM_TOKEN_TRIGGER', value: 15000 }, { 'x-convergence-token': 'nope' })
   assert.equal(wrongToken.status, 403)
-  const crossSite = await call(mod.createHandler('apply'), 'POST', { key: 'MEM_TOKEN_TRIGGER', value: 15000 }, { 'sec-fetch-site': 'cross-site' })
+  const crossSite = await call(tuner.createTunerHandler('apply'), 'POST', { key: 'MEM_TOKEN_TRIGGER', value: 15000 }, { 'sec-fetch-site': 'cross-site' })
   assert.equal(crossSite.status, 403)
-  const badReset = await call(mod.createHandler('reset'), 'POST', {}, null)
+  const badReset = await call(tuner.createTunerHandler('reset'), 'POST', {}, null)
   assert.equal(badReset.status, 403)
-  const badConfig = await call(mod.createHandler('config'), 'POST', { python: 'python' }, null)
+  const badConfig = await call(tuner.createTunerHandler('config'), 'POST', { python: 'python' }, null)
   assert.equal(badConfig.status, 403)
   // 取令牌：跨站被拒，同源可拿
-  const authCross = await call(mod.createHandler('auth'), 'GET', undefined, { 'sec-fetch-site': 'cross-site' })
+  const authCross = await call(tuner.createTunerHandler('auth'), 'GET', undefined, { 'sec-fetch-site': 'cross-site' })
   assert.equal(authCross.status, 403)
-  const authSame = await call(mod.createHandler('auth'), 'GET', undefined, { 'sec-fetch-site': 'same-origin', host: '127.0.0.1:1' })
+  const authSame = await call(tuner.createTunerHandler('auth'), 'GET', undefined, { 'sec-fetch-site': 'same-origin', host: '127.0.0.1:1' })
   assert.equal(authSame.status, 200)
   assert.equal(authSame.body.token, TOKEN)
   // 只读 state 也需鉴权：匿名 GET/HEAD 一律 403，失败响应不带令牌文件路径
-  const stAnon = await call(mod.createHandler('state'), 'GET', undefined, null)
+  const stAnon = await call(tuner.createTunerHandler('state'), 'GET', undefined, null)
   assert.equal(stAnon.status, 403)
   assert.match(stAnon.body.error, /令牌/)
   assert.equal('tokenFile' in stAnon.body, false)
-  const stAnonHead = await call(mod.createHandler('state'), 'HEAD', undefined, null)
+  const stAnonHead = await call(tuner.createTunerHandler('state'), 'HEAD', undefined, null)
   assert.equal(stAnonHead.status, 403)
-  const cfgAnon = await call(mod.createHandler('config'), 'GET', undefined, null)
+  const cfgAnon = await call(tuner.createTunerHandler('config'), 'GET', undefined, null)
   assert.equal(cfgAnon.status, 403)
 })
 
@@ -227,7 +239,7 @@ test('client: module loader shape and settings.section registration', () => {
   }
   vm.runInNewContext(code, sandbox)
   assert.ok(definition)
-  assert.equal(definition.id, 'dsh-convergence-tuner')
+  assert.equal(definition.id, 'dsh-convergence-memory')
 
   const React = {
     createElement() { return null },
@@ -273,7 +285,7 @@ function loadClientWithFetch(calls) {
     window: { __ModuleLoader__: { load(def) { definition = def } } },
     fetch: async (url, opts) => {
       calls.push({ url, opts: opts || {} })
-      if (url === '/api/convergence-tuner/auth') {
+      if (url === '/api/convergence-memory/tuner/auth') {
         return { ok: true, status: 200, json: async () => ({ ok: true, token: 'tok-1' }) }
       }
       const body = String((opts && opts.body) || '')
@@ -352,7 +364,7 @@ test('client: tool-prompts / anchor-proposals 常量、纯逻辑与 getJson 调�
   })
   assert.equal(got.ok, true)
   assert.equal(calls.length, 2)
-  assert.equal(calls[0].url, '/api/convergence-tuner/auth')
+  assert.equal(calls[0].url, '/api/convergence-memory/tuner/auth')
   assert.equal(calls[1].url, '/api/convergence-memory/tool-prompts')
   assert.equal(calls[1].opts.method, 'POST')
   assert.equal(calls[1].opts.headers['x-convergence-token'], 'tok-1')

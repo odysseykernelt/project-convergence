@@ -19,15 +19,27 @@ const dshHome = path.join(tmpRoot, 'dsh-home')
 fs.mkdirSync(dshHome, { recursive: true })
 process.env.DSH_HOME = dshHome
 
+import { register as __stubRegister } from 'node:module'
+const __STUB_HOOK = `export async function resolve(specifier, context, next) {
+  if (specifier === '@deepseek-ai/dsh-tools') {
+    return { url: 'data:text/javascript,' + encodeURIComponent('export const defineTool = (def) => def'), shortCircuit: true }
+  }
+  return next(specifier, context)
+}`
+__stubRegister('data:text/javascript,' + encodeURIComponent(__STUB_HOOK))
 const mod = await import('../lib/index.js')
+const tuner = await import('../lib/tuner.js')
 const payload = await import('../lib/payload.js')
 const TOKEN = mod.ensureHttpToken()
 
 function makeRes() {
   const box = { status: 0, body: null, raw: '' }
   const res = {
-    writeHead(status) { box.status = status; return res },
-    end(text) { box.raw = text || ''; box.body = text ? JSON.parse(text) : null },
+    statusCode: 0,
+    setHeader() {},
+    writeHead(status) { box.status = status; return res; },
+    end(text) {
+      if (!box.status) box.status = res.statusCode || 0; box.raw = text || ''; box.body = text ? JSON.parse(text) : null },
   }
   return { box, res }
 }
@@ -113,8 +125,10 @@ test('validateConfigPatch：memoryRoot 相对路径/不存在/非目录拒绝，
   fs.writeFileSync(realFile, 'x')
 
   assert.throws(() => mod.validateConfigPatch({ memoryRoot: 'relative/dir' }), /绝对路径/)
-  assert.throws(() => mod.validateConfigPatch({ memoryRoot: path.join(tmpRoot, 'no-such-dir') }), /不存在/)
+  assert.throws(() => mod.validateConfigPatch({ memoryRoot: path.join(tmpRoot, 'no-such-parent', 'no-such-dir') }), /不存在/)
   assert.throws(() => mod.validateConfigPatch({ memoryRoot: realFile }), /目录/)
+  // 允许预先指定尚不存在、但父目录已存在的根目录（memory 侧首次写入时创建）
+  assert.equal(mod.validateConfigPatch({ memoryRoot: path.join(tmpRoot, 'new-root') }).memoryRoot, path.resolve(tmpRoot, 'new-root'))
   assert.equal(mod.validateConfigPatch({ memoryRoot: realDir + path.sep }).memoryRoot, path.resolve(realDir))
   assert.equal(mod.validateConfigPatch({ memoryRoot: '' }).memoryRoot, '', '空串 = 清除，允许')
 
@@ -126,11 +140,11 @@ test('validateConfigPatch：memoryRoot 相对路径/不存在/非目录拒绝，
 
 test('buildBridgeArgs：配置了 memoryRoot 才追加 --memory-root，未配置不追加且参数不变', () => {
   const base = { repoDir: 'D:\\repo', dataDir: '', memoryRoot: '' }
-  const a1 = mod.buildBridgeArgs('version', base)
+  const a1 = tuner.buildTunerBridgeArgs('version', base)
   assert.deepEqual(a1.slice(1), ['--repo', 'D:\\repo', 'version'])
-  const a2 = mod.buildBridgeArgs('version', { ...base, dataDir: 'D:\\data' })
+  const a2 = tuner.buildTunerBridgeArgs('version', { ...base, dataDir: 'D:\\data' })
   assert.deepEqual(a2.slice(1), ['--repo', 'D:\\repo', '--data', 'D:\\data', 'version'])
-  const a3 = mod.buildBridgeArgs('apply', { ...base, dataDir: 'D:\\data', memoryRoot: 'D:\\mem-root' })
+  const a3 = tuner.buildTunerBridgeArgs('apply', { ...base, dataDir: 'D:\\data', memoryRoot: 'D:\\mem-root' })
   assert.deepEqual(a3.slice(1), ['--repo', 'D:\\repo', '--data', 'D:\\data', '--memory-root', 'D:\\mem-root', 'apply'])
 })
 
@@ -148,11 +162,11 @@ test('Node 门：bridge 返回 compatible:false / compatErrors 时拒绝写，�
       },
     }
   })()
-  const a = await call(mod.createHandler('apply', { bridge }), 'POST', { key: 'MEM_TOKEN_TRIGGER', value: 15000 })
+  const a = await call(tuner.createTunerHandler('apply', { bridge }), 'POST', { key: 'MEM_TOKEN_TRIGGER', value: 15000 })
   assert.equal(a.status, 409, a.raw)
   assert.match(a.body.error, /版本不兼容/)
   assert.match(a.body.error, /读不出 schema/)
-  const r = await call(mod.createHandler('reset', { bridge }), 'POST', {})
+  const r = await call(tuner.createTunerHandler('reset', { bridge }), 'POST', {})
   assert.equal(r.status, 409)
   assert.equal(calls.filter((x) => x === 'apply').length, 0)
   assert.equal(calls.filter((x) => x === 'reset').length, 0)
@@ -162,7 +176,7 @@ test('Node 门：bridge 返回 compatible:false / compatErrors 时拒绝写，�
     if (command === 'version') return { ok: true, compat: { ...GOOD_COMPAT, error: '读取登记表失败' }, compatible: false, compatErrors: ['读取登记表失败'] }
     throw new Error('不应调用 ' + command)
   }
-  const c = await call(mod.createHandler('config', { bridge: bridge2 }), 'POST', { python: 'py' })
+  const c = await call(tuner.createTunerHandler('config', { bridge: bridge2 }), 'POST', { python: 'py' })
   assert.equal(c.status, 409)
 })
 
@@ -185,12 +199,12 @@ test('脱敏：config GET/POST 与 state GET 只回 memoryRootSet 布尔，不�
     version: { ok: true, compat: GOOD_COMPAT },
     state: { ok: true, fileExists: false, chain: { ok: true }, groups: [], knobs: [], events: [], versions: GOOD_COMPAT },
   })
-  const g = await call(mod.createHandler('config', { bridge }), 'GET')
+  const g = await call(tuner.createTunerHandler('config', { bridge }), 'GET')
   assert.equal(g.status, 200)
   assert.deepEqual(g.body.config, { repoDirSet: false, dataDirSet: false, python: 'python', memoryRootSet: true })
   assert.equal(g.raw.includes(leakyDir), false, 'config 响应不应含 memoryRoot 绝对路径')
 
-  const s = await call(mod.createHandler('state', { bridge }), 'GET')
+  const s = await call(tuner.createTunerHandler('state', { bridge }), 'GET')
   assert.equal(s.status, 200)
   assert.equal(s.body.memoryRootSet, true)
   assert.equal(s.raw.includes(leakyDir), false, 'state 响应不应含 memoryRoot 绝对路径')
@@ -208,7 +222,7 @@ test('state 兼容显示：versions.registryError 非空时 compat.ok=false，�
       versions: { ...GOOD_COMPAT, registryError: '登记表 registry.json 存在但读不出 schema（文件损坏或缺 schema 键）' },
     },
   })
-  const s = await call(mod.createHandler('state', { bridge }), 'GET')
+  const s = await call(tuner.createTunerHandler('state', { bridge }), 'GET')
   assert.equal(s.status, 200, s.raw)
   assert.equal(s.body.compat.ok, false)
   assert.ok(s.body.compat.errors.some((x) => /读不出 schema/.test(x)), JSON.stringify(s.body.compat))

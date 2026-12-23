@@ -841,3 +841,59 @@ test('G-1：personaId 校验的 status 探测用保存后的新配置 —— han
     clearAgents()
   }
 })
+
+// ---------- 称呼回归：POST config → 读回 → 注入缓存刷新 → inject 载荷带新称呼 ----------
+
+test('L-1 称呼：POST config userLabel/assistantLabel → 读回 → 注入缓存清空并刷新 → inject 载荷带新称呼', async () => {
+  writeBaseConfig()
+  const token = util.ensureHttpToken()
+  const auth = { 'x-convergence-token': token }
+  const injectCalls = []
+  const bridge = mockBridge((command, payload) => {
+    if (command === 'version') return OK_VERSION
+    if (command === 'ensure') return { ok: true, project: { id: 'proj-l1', name: 'l1' }, session: { id: payload.session_id } }
+    if (command === 'inject') {
+      injectCalls.push(payload)
+      return { ok: true, text: `称呼：${payload.user_label}/${payload.assistant_label}` }
+    }
+    if (command === 'tool_prompts') return okToolPrompts()
+    return { ok: true }
+  })
+  const { agents } = installAgents(bridge, ['sess-l1'])
+  await waitReady()
+  await new Promise((r) => setTimeout(r, 40))
+  const st = sessionState('sess-l1')
+  assert.equal(st.injection, '称呼：/')
+  const beforeInject = injectCalls.length
+  assert.ok(beforeInject >= 1)
+  assert.equal(injectCalls.at(-1).user_label, '')
+  assert.equal(injectCalls.at(-1).assistant_label, '')
+
+  const server = await makeServer(plugin.createHandler('config', { bridge }))
+  try {
+    const res = await request(server, 'POST', plugin.ROUTES.config, { userLabel: '小黑猫', assistantLabel: '小肥鱼' }, auth)
+    assert.equal(res.status, 200, res.text.slice(0, 200))
+    assert.equal(res.json.ok, true)
+    assert.equal(res.json.config.userLabel, '小黑猫')
+    assert.equal(res.json.config.assistantLabel, '小肥鱼')
+
+    // 读回（GET 与磁盘配置）
+    const got = await request(server, 'GET', plugin.ROUTES.config, undefined, auth)
+    assert.equal(got.json.config.userLabel, '小黑猫')
+    assert.equal(got.json.config.assistantLabel, '小肥鱼')
+    const fileCfg = util.readConfig()
+    assert.equal(fileCfg.userLabel, '小黑猫')
+    assert.equal(fileCfg.assistantLabel, '小肥鱼')
+
+    // 缓存立即清掉，250ms 后按新称呼重新注入
+    assert.equal(st.injection, '', '保存称呼后旧注入缓存必须立即清空')
+    await new Promise((r) => setTimeout(r, 420))
+    assert.equal(injectCalls.length, beforeInject + 1, '应触发一次带新称呼的 inject')
+    assert.equal(injectCalls.at(-1).user_label, '小黑猫')
+    assert.equal(injectCalls.at(-1).assistant_label, '小肥鱼')
+    assert.equal(st.injection, '称呼：小黑猫/小肥鱼')
+  } finally {
+    server.close()
+    clearAgents()
+  }
+})

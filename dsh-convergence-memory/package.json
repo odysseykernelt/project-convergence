@@ -4,17 +4,19 @@
   "private": false,
   "type": "module",
   "license": "MPL-2.0",
-  "description": "DSH memory stores: per-session working memory, renameable shared project memory bound to a project folder, and importable persona memory.",
+  "description": "DSH convergence memory: per-session working memory, renameable shared project memory bound to a project folder, importable persona memory, and the memory tuning panel.",
   "keywords": [
     "dsh",
     "deepseek-harness",
     "dsh-plugin",
     "project-convergence",
     "memory",
-    "session"
+    "session",
+    "tuning"
   ],
   "exports": {
     ".": "./lib/index.js",
+    "./client": "./lib/client.js",
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
@@ -37,6 +39,9 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
     }
   },
   "peerDependencies": {

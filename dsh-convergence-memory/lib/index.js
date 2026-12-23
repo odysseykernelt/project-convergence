@@ -11,6 +11,7 @@ import {
   readConfig, validateConfigPatch, writeConfig, runBridge, runBridgeSync,
   extractEvents, ensureHttpToken, guardHttp, checkSameOrigin, checkRuntimeCompat,
 } from './util.js'
+import { TUNER_ROUTES, createTunerHandler } from './tuner.js'
 
 export const name = 'dsh-convergence-memory'
 export const inject = ['webServer']
@@ -225,6 +226,103 @@ function makeMemoryTool(getState, opts = {}) {
         out = { ok: false, error: '未知 action：' + String(action) }
       }
       return { ok: !(out && out.ok === false), text: toolText(out) }
+    },
+  })
+}
+
+// ---------- L1.5 活动线索 + 跨库关键词搜索工具 ----------
+
+function makeActivityTool(getState, opts = {}) {
+  const bridge = opts.bridge || runBridge
+  return defineTool({
+    name: 'memory_activity',
+    description: '读或更新「近期活动线索」(L1.5)——这是折叠后仍持续可见的进行中话题/事项，写进注入的【近期活动线索】段。不传更新字段就是读；写可以传：summary（新的进行中摘要，非空覆盖）、key_quotes（新增原话，逐字保留，只留最近 3 条）、open_items（新增未完成事项，去重留 8 条）、closed（已做完的事项，从 open_items 移除）。summary 和 open_items 里的「今天/昨天/明天」等相对时间会按 date（默认今天）换成绝对日期；key_quotes 保持原话不动。所有字段过密钥脱敏。长期记忆用 memory_store 的 remember，不要拿它当长期记忆。',
+    parameters: {
+      summary: { type: 'string', description: '进行中话题的一句话摘要；非空时覆盖旧的 summary' },
+      key_quotes: { type: 'array', items: { type: 'string' }, description: '要保留的原话（逐字），去重后只留最近 3 条' },
+      open_items: { type: 'array', items: { type: 'string' }, description: '还没做完的事项，去重后最多留 8 条' },
+      closed: { type: 'array', items: { type: 'string' }, description: '已经做完/不再需要的事项，从 open_items 里移除' },
+      date: { type: 'string', description: '相对时间换算的基准日期 YYYY-MM-DD（默认今天，北京时间）' },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: false, properties: {
+        ok: { type: 'boolean', required: true },
+        text: { type: 'string', required: true },
+      } },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
+    async execute(args, exec) {
+      const st = getState(exec.agent)
+      const a = args && typeof args === 'object' ? args : {}
+      const payload = { session_id: st.sessionId, project_store_id: st.projectId || '' }
+      for (const k of ['summary', 'key_quotes', 'open_items', 'closed', 'date']) {
+        if (a[k] !== undefined) payload[k] = a[k]
+      }
+      const out = await bridge('activity', payload)
+      if (out && out.ok !== false && out.saved) scheduleRefresh(st)
+      return { ok: !(out && out.ok === false), text: activityToolText(out) }
+    },
+  })
+}
+
+function activityToolText(out) {
+  if (!out || out.ok === false) return '活动线索读取失败：' + String((out && out.error) || '未知错误')
+  const act = (out && out.activity) || {}
+  const lines = ['活动线索（' + (out.scope === 'project' ? '项目' : '会话') + '：' + String(out.store || '') + '）：']
+  lines.push('- 进行中：' + (act.summary || '（空）'))
+  const quotes = Array.isArray(act.key_quotes) ? act.key_quotes : []
+  const items = Array.isArray(act.open_items) ? act.open_items : []
+  for (const q of quotes.slice(0, 3)) lines.push('- 原话：' + String(q))
+  for (const t of items.slice(0, 8)) lines.push('- 未完成：' + String(t))
+  if (out.saved) lines.push('已保存，下一次注入生效。')
+  return lines.join('\n')
+}
+
+function searchToolText(out) {
+  if (!out || out.ok === false) return '搜索失败：' + String((out && out.error) || '未知错误')
+  const hits = Array.isArray(out.hits) ? out.hits : []
+  if (!hits.length) {
+    const near = Array.isArray(out.nearby) ? out.nearby : []
+    let text = (out.hint || '没有命中。') + '\n'
+    for (const n of near) text += '- ' + String(n) + '\n'
+    return text.trim()
+  }
+  const lines = [`搜索「${out.query}」命中 ${out.total} 条（显示 ${hits.length} 条）：`]
+  for (const h of hits) {
+    const sid = h.session_id ? ' 会话 ' + h.session_id : ''
+    lines.push(`- [${h.date || '无日期'} ${h.time || ''}] ${h.store || ''}${sid} · ${h.role || ''} · ${h.field || ''}\n  ${String(h.snippet || '').replace(/\n/g, ' ')}`)
+  }
+  return lines.join('\n')
+}
+
+function makeSearchTool(getState, opts = {}) {
+  const bridge = opts.bridge || runBridge
+  return defineTool({
+    name: 'memory_search',
+    description: '跨库搜索记忆（只读）：在当前项目记忆库和绑定到本项目的会话工作记忆（包括别的会话）里按关键词找原文。search scope：all（默认，项目库+绑定会话）/ project（只项目库）/ session（只当前会话）；query 按空格拆成多个词，全部命中才算（大小写不敏感的子串）。可带 start/end（YYYY-MM 或 YYYY-MM-DD，按北京时间）过滤时间。结果返回库名、会话、日期、角色、字段（L1 原文 / L2 长期 / L3 核心 / L1.5 活动线索）和上下文片段，按时间倒序。没命中时会给出内容最接近的几条联想线索，那是线索不是原文。',
+    parameters: {
+      query: { type: 'string', required: true, description: '要搜的关键词，空格分隔多个词（全部命中）' },
+      scope: { type: 'string', enum: ['all', 'project', 'session'], description: '搜索范围：all 项目库+绑定会话（默认），project 只项目库，session 只当前会话' },
+      limit: { type: 'integer', description: '返回条数，默认 10，最大 30' },
+      start: { type: 'string', description: '起始时间：YYYY-MM 或 YYYY-MM-DD' },
+      end: { type: 'string', description: '结束时间：YYYY-MM 或 YYYY-MM-DD' },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: false, properties: {
+        ok: { type: 'boolean', required: true },
+        text: { type: 'string', required: true },
+      } },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
+    async execute(args, exec) {
+      const st = getState(exec.agent)
+      const a = args && typeof args === 'object' ? args : {}
+      const out = await bridge('search', {
+        session_id: st.sessionId, project_store_id: st.projectId || '',
+        query: a.query || '', scope: a.scope || 'all', limit: a.limit || 10,
+        start: a.start || '', end: a.end || '',
+      })
+      return { ok: !(out && out.ok === false), text: searchToolText(out) }
     },
   })
 }
@@ -543,7 +641,8 @@ function refreshInjection(state) {
   const payload = { session_id: state.sessionId, query: state.query || '', ...personaInjectOpts(cfg) }
   // 已绑定项目库时显式带上：项目改绑后无需等桥端会话状态更新，注入立即切到新库
   if (state.projectId) payload.project_store_id = state.projectId
-  runBridge('inject', payload)
+  const injectBridge = state.bridge || runBridge
+  injectBridge('inject', payload)
     .then((res) => {
       if (res && res.ok && typeof (res.text ?? res.result) === 'string') state.injection = res.text ?? res.result
     })
@@ -634,6 +733,8 @@ export function installAgent(agent, ctx, opts = {}) {
     // 3) 记忆工具：查看/重命名/检索/记项目记忆；再加六个记录工具（面板关掉的不注册）、时间线与批注。
     agent.ctx.inject(['tools'], (toolCtx) => {
       toolCtx.tools.register(makeMemoryTool((a) => ACTIVE_AGENTS.get(a) || state, opts))
+      toolCtx.tools.register(makeSearchTool((a) => ACTIVE_AGENTS.get(a) || state, opts))
+      toolCtx.tools.register(makeActivityTool((a) => ACTIVE_AGENTS.get(a) || state, opts))
       for (const tool of makeRecordTools(state, opts)) toolCtx.tools.register(tool)
       toolCtx.tools.register(makeTimelineTool(opts))
       toolCtx.tools.register(makeAnnotateTool(opts))
@@ -1359,6 +1460,9 @@ export function createHandler(kind, opts = {}) {
           const refresh = opts.refresh || scheduleRefresh
           for (const st of ACTIVE_AGENTS.values()) {
             try {
+              // 配置可能改了称呼等注入内容：先丢掉缓存的旧注入文本，
+              // 让下一轮取 context 时立刻用新配置（同步回退也读新配置），再触发用新配置刷新
+              st.injection = ''
               refresh(st)
               refreshPrompts(st, opts).catch(() => {})
             } catch (refreshErr) {
@@ -1582,6 +1686,19 @@ export function apply(ctx, opts = {}) {
         webCtx.effect(() => dispose, `convergence-memory: route ${routePath}`)
       } catch (err) {
         ctx.logger?.warn?.(`convergence-memory: route ${routePath} 注册失败: ${err && err.message}`)
+      }
+    }
+    // 原 dsh-convergence-tuner 的路由：/api/convergence-memory/tuner/{auth,state,apply,reset,config}
+    for (const [route, routePath] of Object.entries(TUNER_ROUTES)) {
+      try {
+        const dispose = webCtx.webServer.register({
+          kind: 'exact',
+          path: routePath,
+          handler: createTunerHandler(route, opts),
+        })
+        webCtx.effect(() => dispose, `convergence-memory: tuner route ${routePath}`)
+      } catch (err) {
+        ctx.logger?.warn?.(`convergence-memory: tuner route ${routePath} 注册失败: ${err && err.message}`)
       }
     }
   })

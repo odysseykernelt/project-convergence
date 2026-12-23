@@ -38,14 +38,26 @@ process.env.DSH_HOME = path.join(TMP, 'dsh-home')
 fs.mkdirSync(process.env.DSH_HOME, { recursive: true })
 test.after(() => { try { fs.rmSync(TMP, { recursive: true, force: true }) } catch {} })
 
+import { register as __stubRegister } from 'node:module'
+const __STUB_HOOK = `export async function resolve(specifier, context, next) {
+  if (specifier === '@deepseek-ai/dsh-tools') {
+    return { url: 'data:text/javascript,' + encodeURIComponent('export const defineTool = (def) => def'), shortCircuit: true }
+  }
+  return next(specifier, context)
+}`
+__stubRegister('data:text/javascript,' + encodeURIComponent(__STUB_HOOK))
 const mod = await import('../lib/index.js')
+const tuner = await import('../lib/tuner.js')
 const TOKEN = mod.ensureHttpToken()
 
 function makeRes() {
   const box = { status: 0, raw: '' }
   const res = {
-    writeHead(status) { box.status = status; return res },
-    end(text) { box.raw = text || '' },
+    statusCode: 0,
+    setHeader() {},
+    writeHead(status) { box.status = status; return res; },
+    end(text) {
+      if (!box.status) box.status = res.statusCode || 0; box.raw = text || '' },
   }
   return { box, res }
 }
@@ -63,12 +75,12 @@ async function call(handler, method, body, extraHeaders) {
 }
 
 const PRIVACY = ['convergence-http-token', PLUGIN_ROOT, TMP, 'dsh-home']
-const READ_ROUTES = Object.keys(mod.ROUTES).filter((k) => k !== 'auth')
+const READ_ROUTES = Object.keys(tuner.TUNER_ROUTES).filter((k) => k !== 'auth')
 
 test('P2-1: 除 /auth 外所有路由匿名 GET/HEAD 全 403，响应无 tokenFile/绝对路径', async () => {
   const bridge = async () => ({ ok: true })
   for (const kind of READ_ROUTES) {
-    const handler = mod.createHandler(kind, { bridge })
+    const handler = tuner.createTunerHandler(kind, { bridge })
     for (const method of ['GET', 'HEAD']) {
       // null = 完全匿名（不带 token、不带同源头）
       const anon = await call(handler, method, undefined, null)
@@ -79,7 +91,7 @@ test('P2-1: 除 /auth 外所有路由匿名 GET/HEAD 全 403，响应无 tokenFi
     }
   }
   // /auth 是设置面板取 token 的唯一豁免路由：同源匿名可取，但不回显 tokenFile 文件名
-  const authBox = await call(mod.createHandler('auth', { bridge }), 'GET', undefined,
+  const authBox = await call(tuner.createTunerHandler('auth', { bridge }), 'GET', undefined,
     { 'sec-fetch-site': 'same-origin' })
   assert.equal(authBox.status, 200, 'auth 路由同源 GET 应 200')
   assert.ok(!authBox.raw.includes('convergence-http-token'), 'auth 响应不应包含 tokenFile 文件名')
@@ -94,7 +106,7 @@ test('P2-1: 带 token + 同源 GET 可用（200，仅读路由）；写路由带
     return { ok: true }
   }
   for (const kind of READ_ROUTES) {
-    const handler = mod.createHandler(kind, { bridge })
+    const handler = tuner.createTunerHandler(kind, { bridge })
     const okBox = await call(handler, 'GET', undefined, { 'sec-fetch-site': 'same-origin' })
     if (kind === 'state' || kind === 'config') {
       assert.equal(okBox.status, 200, `${kind} 带 token 同源 GET 应 200，实际 ${okBox.status} ${okBox.raw.slice(0, 160)}`)
@@ -106,7 +118,7 @@ test('P2-1: 带 token + 同源 GET 可用（200，仅读路由）；写路由带
       assert.ok(!okBox.raw.includes(needle), `${kind} 响应不应包含 ${needle}`)
     }
   }
-  const cross = await call(mod.createHandler('apply', { bridge }), 'POST',
+  const cross = await call(tuner.createTunerHandler('apply', { bridge }), 'POST',
     { key: 'MEM_TOKEN_TRIGGER', value: 15000 }, { 'x-convergence-token': TOKEN, 'sec-fetch-site': 'cross-site' })
   assert.equal(cross.status, 403, '跨站写请求应 403')
 })
@@ -128,7 +140,7 @@ test('P1-4/P3-1: 兼容门精确匹配——补丁漂移/旧策略/缺 registryS
     }
     mod.writeConfig({ python: 'py-audit5-marker' })
     const before = mod.readConfig()
-    const box = await call(mod.createHandler('apply', { bridge }), 'POST', { key: 'MEM_TOKEN_TRIGGER', value: 15000 })
+    const box = await call(tuner.createTunerHandler('apply', { bridge }), 'POST', { key: 'MEM_TOKEN_TRIGGER', value: 15000 })
     assert.equal(box.status, 409, tc.label + '：应 409，实际 ' + box.status + ' ' + box.raw.slice(0, 160))
     assert.match(box.raw, /版本不兼容/, tc.label + ' 错误信息应说明版本不兼容')
     assert.match(box.raw, tc.needle, tc.label + ' 错误信息应含实际/期望值')

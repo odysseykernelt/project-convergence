@@ -131,5 +131,122 @@ class BridgeTest(unittest.TestCase):
         self.assertIn("外松内紧", inject_p["result"])
 
 
+    def test_inject_labels(self):
+        o = call(self.root, "ensure", {"session_id": "s-labels", "agent_id": "a1", "cwd": "C:/proj/Labels"})
+        self.assertTrue(o["ok"], o)
+        for seq, role, text in ((1, "user", "在吗"), (2, "assistant", "在")):
+            a = call(self.root, "append", {"session_id": "s-labels", "event": {
+                "type": "message", "role": role, "text": text, "source_seq": seq,
+            }})
+            self.assertTrue(a["ok"], a)
+        inj = call(self.root, "inject", {"session_id": "s-labels", "user_label": "小黑猫", "assistant_label": "小肥鱼"})
+        self.assertTrue(inj["ok"], inj)
+        self.assertIn("- 小黑猫: 在吗", inj["result"])
+        self.assertIn("- 小肥鱼: 在", inj["result"])
+        inj2 = call(self.root, "inject", {"session_id": "s-labels"})
+        self.assertIn("- 用户: 在吗", inj2["result"])
+        self.assertIn("- 助手: 在", inj2["result"])
+
+    def test_activity_and_inject_tail(self):
+        o = call(self.root, "ensure", {"session_id": "s-act", "agent_id": "a1", "cwd": "C:/proj/Act"})
+        self.assertTrue(o["ok"], o)
+        r0 = call(self.root, "activity", {"session_id": "s-act"})
+        self.assertTrue(r0["ok"], r0)
+        self.assertFalse(r0["saved"])
+        self.assertEqual(r0["activity"]["summary"], "")
+
+        w = call(self.root, "activity", {
+            "session_id": "s-act", "summary": "今天定方案，明天继续", "key_quotes": ["原话一"],
+            "open_items": ["今天写测试", "旧任务"], "closed": ["旧任务"], "date": "2026-12-23",
+        })
+        self.assertTrue(w["ok"], w)
+        self.assertTrue(w["saved"])
+        act = w["activity"]
+        self.assertEqual(act["summary"], "2026-12-23定方案，2026-12-24继续")
+        self.assertEqual(act["key_quotes"], ["原话一"])
+        self.assertEqual(act["open_items"], ["2026-12-23写测试"])
+
+        # 合并：旧摘要保留；原话旧+新去重留 3；closed 移除旧事项
+        w2 = call(self.root, "activity", {
+            "session_id": "s-act", "key_quotes": ["原话一", "原话二", "原话三", "原话四"],
+            "open_items": ["旧任务"], "closed": ["2026-12-23写测试"], "date": "2026-12-23",
+        })
+        self.assertTrue(w2["ok"], w2)
+        self.assertEqual(w2["activity"]["summary"], "2026-12-23定方案，2026-12-24继续")
+        self.assertEqual(w2["activity"]["key_quotes"], ["原话一", "原话二", "原话三"])
+        self.assertEqual(w2["activity"]["open_items"], ["旧任务"])
+
+        inj = call(self.root, "inject", {"session_id": "s-act"})
+        self.assertTrue(inj["ok"], inj)
+        self.assertIn("【近期活动线索】（你正在进行的话题/事项，折叠后仍持续可见）", inj["result"])
+        self.assertIn("- 进行中：2026-12-23定方案，2026-12-24继续", inj["result"])
+        self.assertIn("- 原话：原话一", inj["result"])
+        self.assertIn("- 未完成：旧任务", inj["result"])
+
+    def test_search(self):
+        o = call(self.root, "ensure", {"session_id": "s-search", "agent_id": "a1", "cwd": "C:/proj/Search"})
+        self.assertTrue(o["ok"], o)
+        o2 = call(self.root, "ensure", {"session_id": "s-search2", "agent_id": "a2", "cwd": "C:/proj/Search/sub"})
+        self.assertTrue(o2["ok"], o2)
+        a = call(self.root, "append", {"session_id": "s-search", "event": {
+            "type": "message", "role": "user", "text": "我们讨论了 memory_search 的关键词搜索", "source_seq": 1,
+        }})
+        self.assertTrue(a["ok"], a)
+        a2 = call(self.root, "append", {"session_id": "s-search", "event": {
+            "type": "message", "role": "user",
+            "text": "<system-reminder>折叠提醒里的 memory_search 不应被搜到</system-reminder>", "source_seq": 2,
+        }})
+        self.assertTrue(a2["ok"], a2)
+        r = call(self.root, "remember", {
+            "session_id": "s-search", "content": "项目记忆库支持跨库检索 memory_search",
+            "keywords": ["memory_search"], "author": "user",
+        })
+        self.assertTrue(r["ok"], r)
+        w = call(self.root, "activity", {"session_id": "s-search", "summary": "进行中的 memory_search 接入", "date": "2026-12-23"})
+        self.assertTrue(w["ok"], w)
+
+        res = call(self.root, "search", {"session_id": "s-search", "query": "memory_search"})
+        self.assertTrue(res["ok"], res)
+        fields = [h["field"] for h in res["hits"]]
+        self.assertIn("L1", fields)
+        self.assertIn("L2", fields)
+        self.assertIn("L1.5/summary", fields)
+        self.assertTrue(all("折叠提醒" not in h["snippet"] for h in res["hits"]), "system-reminder 噪声不应命中")
+        self.assertTrue(res["total"] >= 3, res)
+
+        # 多个词 AND + 大小写不敏感
+        andres = call(self.root, "search", {"session_id": "s-search", "query": "MEMORY_SEARCH 关键词搜索"})
+        self.assertTrue(andres["ok"], andres)
+        self.assertEqual(andres["total"], 1)
+        self.assertEqual(andres["hits"][0]["field"], "L1")
+        self.assertIn("关键词搜索", andres["hits"][0]["snippet"])
+
+        # scope：project 只搜项目库；session 只搜当前会话
+        proj = call(self.root, "search", {"session_id": "s-search", "query": "memory_search", "scope": "project"})
+        self.assertTrue(proj["ok"], proj)
+        self.assertTrue(all(h["session_id"] is None for h in proj["hits"]), proj["hits"])
+        sess = call(self.root, "search", {"session_id": "s-search", "query": "memory_search", "scope": "session"})
+        self.assertTrue(sess["ok"], sess)
+        self.assertTrue(all(h["session_id"] == "s-search" for h in sess["hits"]), sess["hits"])
+        self.assertTrue(all(not str(h["field"]).startswith("L2") for h in sess["hits"]), sess["hits"])
+
+        # 没命中：hint + 近邻线索
+        miss = call(self.root, "search", {"session_id": "s-search", "query": "memory_search never"})
+        self.assertTrue(miss["ok"], miss)
+        self.assertEqual(miss["total"], 0)
+        self.assertIn("hint", miss)
+        self.assertIn("nearby", miss)
+
+        # 时间过滤
+        fut = call(self.root, "search", {"session_id": "s-search", "query": "memory_search", "start": "2099-01"})
+        self.assertTrue(fut["ok"], fut)
+        self.assertEqual(fut["total"], 0)
+
+        # 空 query / 非法 scope / 非法日期 报错
+        self.assertFalse(call(self.root, "search", {"session_id": "s-search", "query": "  "})["ok"])
+        self.assertFalse(call(self.root, "search", {"session_id": "s-search", "query": "x", "scope": "everything"})["ok"])
+        self.assertFalse(call(self.root, "search", {"session_id": "s-search", "query": "x", "start": "2026"})["ok"])
+
+
 if __name__ == "__main__":
     unittest.main()

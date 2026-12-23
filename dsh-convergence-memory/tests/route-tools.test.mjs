@@ -333,3 +333,70 @@ test('六个记录工具：注册过滤、payload 组装、兼容闸与成功文
   assert.match(out4.text, /记忆运行时版本不兼容/)
   assert.ok(!badVersionBridge.calls.some((c) => c.command === 'record'), '兼容闸失败不应调 record')
 })
+
+test('L1.5 / 跨库搜索工具：注册、payload 组装、读/写输出文案', async () => {
+  writeBaseConfig()
+  const bridge = mockBridge((command, payload) => {
+    if (command === 'version') return OK_VERSION
+    if (command === 'ensure') return { ok: true, project: { id: 'proj-1' }, session: { id: payload.session_id } }
+    if (command === 'search') {
+      if (payload.query === '空') return { ok: true, query: '空', total: 0, hits: [], hint: 'query 没有命中。', nearby: ['相近的一条'] }
+      return {
+        ok: true, query: payload.query, total: 1, hits: [{
+          date: '2026-12-20', time: '10:00', store: 'proj', session_id: 'sess-x', role: 'user', field: 'L1 原文', snippet: 'hello ' + payload.query,
+        }],
+      }
+    }
+    if (command === 'activity') {
+      if (payload.summary) {
+        return { ok: true, scope: 'project', store: 'proj', saved: true, activity: { summary: payload.summary, key_quotes: [], open_items: [] } }
+      }
+      return { ok: true, scope: 'project', store: 'proj', saved: false, activity: { summary: '进行中话题', key_quotes: ['原话一枚'], open_items: ['还没做完'] } }
+    }
+    return { ok: true }
+  })
+  const agent = makeFakeAgent('sess-newtools')
+  plugin.installAgent(agent, {}, { bridge, bridgeSync: SYNC_STUB })
+  await new Promise((r) => setTimeout(r, 20))
+
+  const names = agent.registered.map((x) => x.name)
+  assert.ok(names.includes('memory_search'), '应注册 memory_search')
+  assert.ok(names.includes('memory_activity'), '应注册 memory_activity')
+
+  const searchTool = agent.registered.find((x) => x.name === 'memory_search')
+  const out = await searchTool.execute({ query: 'x y', scope: 'project', limit: 5, start: '2026-12', end: '2026-12-31' }, { agent })
+  assert.equal(out.ok, true)
+  assert.match(out.text, /命中 1 条/)
+  assert.match(out.text, /hello x y/)
+  assert.deepEqual(bridge.calls.find((c) => c.command === 'search').payload, {
+    session_id: 'sess-newtools', project_store_id: 'proj-1', query: 'x y', scope: 'project', limit: 5, start: '2026-12', end: '2026-12-31',
+  })
+
+  // 没命中：hint + 联想线索
+  const miss = await searchTool.execute({ query: '空' }, { agent })
+  assert.equal(miss.ok, true)
+  assert.match(miss.text, /没有命中/)
+  assert.match(miss.text, /相近的一条/)
+  // 默认参数
+  assert.deepEqual(bridge.calls.filter((c) => c.command === 'search').at(-1).payload, {
+    session_id: 'sess-newtools', project_store_id: 'proj-1', query: '空', scope: 'all', limit: 10, start: '', end: '',
+  })
+
+  const actTool = agent.registered.find((x) => x.name === 'memory_activity')
+  const readOut = await actTool.execute({}, { agent })
+  assert.equal(readOut.ok, true)
+  assert.match(readOut.text, /进行中话题/)
+  assert.match(readOut.text, /原话一枚/)
+  assert.match(readOut.text, /还没做完/)
+  assert.deepEqual(bridge.calls.filter((c) => c.command === 'activity').at(-1).payload, {
+    session_id: 'sess-newtools', project_store_id: 'proj-1',
+  })
+
+  const writeOut = await actTool.execute({ summary: '新摘要', key_quotes: ['q'], open_items: ['t'], closed: ['c'], date: '2026-12-23' }, { agent })
+  assert.equal(writeOut.ok, true)
+  assert.match(writeOut.text, /已保存/)
+  assert.deepEqual(bridge.calls.filter((c) => c.command === 'activity').at(-1).payload, {
+    session_id: 'sess-newtools', project_store_id: 'proj-1',
+    summary: '新摘要', key_quotes: ['q'], open_items: ['t'], closed: ['c'], date: '2026-12-23',
+  })
+})
