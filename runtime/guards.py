@@ -21,13 +21,15 @@ _ART_DENY_WORDS = ("没画", "没生成", "画不了", "画不出", "没成功",
 _ART_ID_RE = re.compile(r"\b(\d{8}_\d{6}_[0-9a-f]{6})\b")
 
 
-def _art_real_ids() -> set:
-    """从索引读取真实存在的画作编号，索引损坏时返回空集。"""
+def _art_real_ids():
+    """从索引读取真实存在的画作编号；索引损坏时返回 None（表示无法核对，不要据此判成胡编）。"""
     try:
         entries = _space_index_load()
+        if entries is None:
+            return None
         return {e.get("id", "") for e in entries if e.get("id")}
     except Exception:
-        return set()
+        return None
 
 
 def _art_fake_ids(text: str) -> list:
@@ -36,6 +38,8 @@ def _art_fake_ids(text: str) -> list:
     if not found:
         return []
     real = _art_real_ids()
+    if real is None:
+        return []
     return [aid for aid in found if aid not in real]
 
 
@@ -333,7 +337,7 @@ def guard_streak_restore(d) -> None:
 _QUOTE_DATE_RE = re.compile(r"\d{4}[-/年]\d{1,2}[-/月]\d{1,2}[日]?|(?:\d{1,2}月\d{1,2}[日号])")
 _QUOTE_CITE_RE = re.compile(r"「([^」]{6,})」")
 # 归一化字符集 + 写声明识别（用于纠正语分流）
-_QUOTE_NORM_RE = re.compile(r"[\s，。！？、；：·「」『』“”\"'()\-—…,.!?;:【】\n\r]+")
+_QUOTE_NORM_RE = re.compile(r"[\s，。！？、；：·「」『』“”\"'（）()\-—…,.!?;:【】\n\r]+")
 _QUOTE_WRITE_HINT_RE = re.compile(r"(写入|写进|记在|记进|记到|记下|写到|画好了|追加了|存进|存到|补在|补进)")
 
 

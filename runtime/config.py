@@ -208,8 +208,9 @@ BOT_QQ = int(os.environ.get("AGENT_BOT_QQ") or 0)   # 机器人自身 QQ 号（.
 FRIEND_GREET_USER = int(os.environ.get("AGENT_FRIEND_GREET_QQ") or 0)   # 加好友后发送问候的对象（.env 的 AGENT_FRIEND_GREET_QQ；0=停用该功能）
 
 # ---------- 视觉模型配置（图片识别） ----------
-# 默认使用本地 Ollama 视觉模型（离线、免费）。DeepSeek-chat 不支持图片，故图片走这里。
-VL_PROVIDER = "ollama"                    # "ollama"=本地Ollama；"openai"=云端OpenAI兼容接口
+# 主模型（MODEL，多模态）看图：云端不可用时宁可失败，也不落本地纯文本模型（会编造画面）。
+# 本地 Ollama 与云端 OpenAI 兼容接口的代码全部保留，仅由 VL_PROVIDER 切换。
+VL_PROVIDER = "main"                      # "main"=主模型；"ollama"=本地Ollama；"openai"=云端OpenAI兼容接口
 OLLAMA_BASE = "http://127.0.0.1:11434"    # 本地Ollama服务地址
 VL_MODEL = "qwen3-vl:4b"                 # 视觉模型名（本地Ollama模型）
 VL_TIMEOUT = 120                          # 单张图片识别超时（秒）
@@ -274,10 +275,10 @@ SPACE_LINE_MAX_CHARS = 200                # 窗/纸单条上限
 SPACE_PROMPT_TAIL = 8                     # 注入提示词时只取最近 N 条
 SPACE_FILE_MAX_BYTES = 1024 * 1024        # 单个 jsonl 超过 1MB 轮转一次
 SPACE_ART_SIZE = 512                      # 画布默认边长
-SPACE_ART_MAX_COUNT = 200                 # 画作最多保留张数，超出删最旧的
-SPACE_ART_MAX_BYTES = 2 * 1024 * 1024     # 单张 png 体积上限
+SPACE_ART_MAX_COUNT = 200                 # 仅作状态提示的历史参考值，已不再据此删除画作
+SPACE_ART_MAX_BYTES = 2 * 1024 * 1024     # 已停用（不再限制单张体积），保留常量以免外部引用报错
 SPACE_RENDER_TIMEOUT = 15                 # 单次渲染墙钟上限（秒）
-SPACE_SKETCH_MAX_CHARS = 4000             # 草图代码长度上限
+SPACE_SKETCH_MAX_CHARS = 4000             # 已停用（不再限制草图字数），保留常量以免外部引用报错
 SPACE_DOOR_MIN_DWELL = 30                 # 门两次切换的最小间隔（秒），防抖动
 SPACE_AUTO_CLOSE_IDLE = 3 * 3600          # 部署者静默 3 小时自动关门
 SPACE_AUTO_CLOSE_NIGHT = (1, 6)           # 凌晨 1:00-6:00 自动关门

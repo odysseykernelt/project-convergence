@@ -815,18 +815,19 @@ SEARCH_TOOLS = [
         "function": {
             "name": "draw_art",
             "description": (
-                "用 p5.js 给自己画一幅画（512×512 静态图），画完你会收到一段画面描述。"
+                "用 p5.js 给自己画一幅画（512×512 静态图），画完你会收到几个标签。"
+                "标签由画面自动生成，之后能用它当关键词翻到这幅画。"
                 "code 是 p5 全局模式代码：必须定义 setup()，在里面 createCanvas(512,512)；"
                 "画静态画面，画完调用 noLoop()。"
                 "悠着点：不要写几千层嵌套循环、不要塞上万粒子、不要追求复杂 3D；"
-                "单个草图要在 15 秒内跑完，否则会被强制中断；一回合最多画一张。"
+                "单个草图渲染超过 15 秒会被强制中断。"
                 "门关着时画不了。"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "title": {"type": "string", "description": "这幅画的名字"},
-                    "code": {"type": "string", "description": "p5.js 草图代码，4000 字以内"},
+                    "code": {"type": "string", "description": "p5.js 草图代码"},
                     "seed": {"type": "integer",
                              "description": "随机种子；不填或 0 表示随机生成，填同一个种子可复现同一幅画"},
                 },
@@ -839,13 +840,16 @@ SEARCH_TOOLS = [
         "function": {
             "name": "list_arts",
             "description": (
-                "列出你画过的画（编号、名字、时间、一句话印象）。想看哪幅的细节，再用 view_art。"
-                "门关着时看不到。"
+                "翻看画过的画（分页，最近的在前）：可用关键词搜索标题、描述和标签。"
+                "想看某一幅的细节，再用 view_art。门关着时看不到。"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "limit": {"type": "integer", "description": "返回最近几幅，默认 10，最多 50"},
+                    "query": {"type": "string", "description":
+                              "关键词，可空格分隔多个；会同时匹配画名、描述和标签"},
+                    "page": {"type": "integer", "description": "第几页，从 1 开始（最近的在前），默认 1"},
+                    "size": {"type": "integer", "description": "每页几幅，默认 10，最多 50"},
                 },
                 "required": [],
             },
@@ -856,19 +860,183 @@ SEARCH_TOOLS = [
         "function": {
             "name": "view_art",
             "description": (
-                "回看某一幅画：系统会重新看一遍画面并描述给你，可选把当时的草图代码一起返回。"
+                "回看某一幅画：系统会把这张画本身直接给你看，可选把当时的草图代码一起返回。"
+                "不用记编号，用 ref 说「最近画的」「第2张」「关于××的那张」就行。"
                 "门关着时看不到。"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "art_id": {"type": "string", "description":
-                               "画作编号（来自 list_arts）；不知道编号就改用 ref 传描述，或直接传描述也可（系统会解析）"},
-                    "with_code": {"type": "boolean", "description": "是否同时返回当时的草图代码，默认 false"},
+                               "画作编号（可只写前缀）；不确定就留空，改用 ref"},
                     "ref": {"type": "string", "description":
-                            "用描述/序数指定画（推荐）：「我刚画的那张」「最近画的关于××的那张」「第2张」"}
+                            "用描述/序数指定画（推荐）：「最近画的」「第2张」「关于××的那张」"},
+                    "with_code": {"type": "boolean", "description": "是否同时返回当时的草图代码，默认 false"},
                 },
-                "required": ["art_id"],
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "find_images",
+            "description": (
+                "翻用户以前发过的图（收件箱，QQ/飞书都存）。按关键词命中标签或来源，翻页列出。"
+                "用户说「之前那张图」「我上周发的截图」时先翻这里，别让用户重发。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "关键词，空格分词且需全部命中；留空=全部"},
+                    "page": {"type": "integer", "description": "第几页，默认 1"},
+                    "size": {"type": "integer", "description": "每页条数，默认 10，最多 50"},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "view_image",
+            "description": (
+                "回看用户以前发过的一张图：图本身会直接给你看。不用记编号，"
+                "用 ref 说「最近那张」「第3张」「关于猫的那张」就行。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "image_id": {"type": "string", "description": "收件编号（可只写前缀）；不确定就留空用 ref"},
+                    "ref": {"type": "string", "description": "「最近那张」「第3张」「关于××的那张」"},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "feishu_doc",
+            "description": (
+                "飞书云文档：create 建文档（会自动共享给用户）、append 追加、read 读。"
+                "读别人的文档要先让对方把文档共享给应用。内容用 markdown 的行结构，空行分段。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["create", "append", "read"]},
+                    "title": {"type": "string", "description": "create 时的标题"},
+                    "content": {"type": "string", "description": "create/append 的正文，可多行"},
+                    "doc_id": {"type": "string", "description": "append/read 用，可传文档链接"},
+                    "folder_token": {"type": "string", "description": "可选，放哪个文件夹；默认用记住的那个"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "feishu_drive",
+            "description": "飞书云空间：mkdir 建文件夹（名字自己起）、list 列目录、upload 上传本地文件。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["mkdir", "list", "upload"]},
+                    "name": {"type": "string", "description": "mkdir 的文件夹名"},
+                    "folder_token": {"type": "string", "description": "可选，指定父目录"},
+                    "path": {"type": "string", "description": "upload 时的本地路径"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "feishu_sheet",
+            "description": "飞书电子表格：create 建表并可带数据、write 按区域覆盖写、read 读区域。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["create", "read", "write"]},
+                    "title": {"type": "string", "description": "create 的标题"},
+                    "spreadsheet_token": {"type": "string", "description": "表格 token 或链接"},
+                    "sheet_id": {"type": "string", "description": "可选，默认第一个工作表"},
+                    "range": {"type": "string", "description": "read 的区域，如 sheetId!A1:F20"},
+                    "values": {"type": "array", "items": {"type": "array", "items": {}},
+                               "description": "二维数组，write/create 时写的数据"},
+                    "start": {"type": "string", "description": "write 的起始格，默认 A1"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "feishu_bitable",
+            "description": (
+                "飞书多维表格（当素材库）：create 建库（字段：名称/类型/链接/标签/备注/时间）、"
+                "add 记条目、query 按关键词查。建一次就会记住，之后直接 add。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["create", "add", "query"]},
+                    "name": {"type": "string", "description": "create 的库名"},
+                    "records": {"type": "array", "items": {"type": "object"},
+                                "description": "add 的条目，如 [{\"名称\":\"...\",\"链接\":\"...\",\"标签\":\"...\"}]"},
+                    "query": {"type": "string", "description": "query 的关键词，空格分词"},
+                    "limit": {"type": "integer", "description": "query 条数，默认 20"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "feishu_calendar",
+            "description": (
+                "飞书日历：freebusy 查某人某段时间忙不忙（能看到忙闲，看不到日程标题）、"
+                "create 在应用日历上建日程并邀请用户（用户收到邀请后进用户自己的日历）。"
+                "时间格式 2026-12-31 15:00。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["freebusy", "create"]},
+                    "time_min": {"type": "string", "description": "freebusy 开始时间"},
+                    "time_max": {"type": "string", "description": "freebusy 结束时间"},
+                    "summary": {"type": "string", "description": "create 的日程标题"},
+                    "start": {"type": "string", "description": "create 开始时间"},
+                    "end": {"type": "string", "description": "create 结束时间"},
+                    "description": {"type": "string", "description": "create 的备注"},
+                    "user_open_id": {"type": "string", "description": "可选，查谁的忙闲，默认是用户本人"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "send_card",
+            "description": (
+                "给当前对话发一张卡片（飞书生效；QQ 等渠道只回一句「不支持」，内容要自己写进回复）。"
+                "适合：汇报、清单、对比、总结这类结构化内容。普通聊天不要用，会显得像客服。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "卡片标题，尽量 8 字内"},
+                    "blocks": {"type": "array", "items": {"type": "string"},
+                               "description": "正文分块，每块一段 markdown；最多 8 块，每块 2000 字内，代码用 ``` 包住"},
+                    "footer": {"type": "string", "description": "灰色脚注，可不填"},
+                },
+                "required": ["title", "blocks"],
             },
         },
     },
@@ -895,6 +1063,18 @@ SEARCH_TOOLS = [
         },
     },
 ]
+
+# =====================【飞书工具定义（feishu 域）】=====================
+# 飞书办公（云文档/云盘/表格/多维表格/日历）+ 主动发卡片。常驻会撑大每轮请求，
+# 所以按域装载：模型先 ops(domain="feishu")，下一轮这些工具才进请求。
+_FEISHU_TOOL_NAMES = frozenset({
+    "send_card", "feishu_doc", "feishu_drive",
+    "feishu_sheet", "feishu_bitable", "feishu_calendar",
+})
+FEISHU_TOOLS = [t for t in SEARCH_TOOLS
+                if t.get("function", {}).get("name") in _FEISHU_TOOL_NAMES]
+SEARCH_TOOLS = [t for t in SEARCH_TOOLS
+                if t.get("function", {}).get("name") not in _FEISHU_TOOL_NAMES]
 
 # ---------- B站工具定义（bili 域） ----------
 # 行为准则体例参考 dsh-bili-eyes：素材、人格锚、记想法三条写入工具描述。

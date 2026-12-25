@@ -20,12 +20,13 @@ import requests
 import source_ledger          # 来源记录：视觉识别等外部接口的成败记录（source_ledger.jsonl）
 
 from .config import (
-    IMG_HEADERS, NAPCAT_DIR, OLLAMA_BASE, VL_API_KEY,
+    IMG_HEADERS, MODEL, NAPCAT_DIR, OLLAMA_BASE, VL_API_KEY,
     VL_API_URL, VL_DOWNLOAD_RETRY, VL_JPEG_QUALITY, VL_MAX_B64_BYTES,
     VL_MAX_DOWNLOAD_BYTES, VL_MAX_LONG_EDGE, VL_MODEL, VL_NUM_CTX,
     VL_PROMPT, VL_PROVIDER, VL_RETRY, VL_SCHEMA_SYSTEM,
     VL_TIMEOUT, VL_TOTAL_BUDGET,
 )
+from .llm import llm_post
 from .logging_sec import log_msg
 
 
@@ -302,13 +303,16 @@ def _find_napcat_local_file(file_id: str) -> str:
 
 
 def recognize_image(image_url: str, prompt: str = "", file_id: str = "",
-               fresh_url: str = "", local_path: str = "") -> str:
-    """识别图片：按 VL_PROVIDER 选择本地 Ollama 或云端 OpenAI 兼容接口，返回注入主模型的日志行。
+               fresh_url: str = "", local_path: str = "", save_meta: dict = None) -> str:
+    """识别图片：main=主模型（多模态），ollama=本地 Ollama，openai=云端 OpenAI 兼容接口，
+    返回注入主模型的日志行。
 
     fresh_url（带新鲜 rkey 的 CDN URL）与 local_path（NapCat 本地缓存）由 async 调用方提前
     准备好，用来避开 download_image 中的 WS 死锁风险；prompt 为空时用 VL_PROMPT。
-    """
+    save_meta 非空时把这张图留档到收件箱（channel/sender/chat/name），供以后回读。"""
     prompt = prompt or VL_PROMPT
+    if VL_PROVIDER == "main":
+        return recognize_image_main(image_url, prompt, file_id, fresh_url, local_path, save_meta)
     if VL_PROVIDER == "ollama":
         return recognize_image_ollama(image_url, prompt, file_id, fresh_url, local_path)
     return recognize_image_cloud(image_url, prompt, file_id, fresh_url, local_path)
@@ -326,15 +330,15 @@ def _recognize_image_serialized(*args) -> str:
 
 
 async def recognize_image_async(image_url: str, prompt: str = "", file_id: str = "",
-                                fresh_url: str = "", local_path: str = "") -> str:
+                                fresh_url: str = "", local_path: str = "",
+                                save_meta: dict = None) -> str:
     """异步版 recognize_image：线程池执行、全局串行化，并受 VL_TOTAL_BUDGET 总耗时预算限制。
 
-    供消息处理协程直接 await，不阻塞事件循环。超时返回错误标记文本，不抛异常。
-    """
+    供消息处理协程直接 await，不阻塞事件循环。超时返回错误标记文本，不抛异常。"""
     try:
         return await asyncio.wait_for(
             asyncio.to_thread(_recognize_image_serialized,
-                              image_url, prompt, file_id, fresh_url, local_path),
+                              image_url, prompt, file_id, fresh_url, local_path, save_meta),
             timeout=VL_TOTAL_BUDGET)
     except asyncio.TimeoutError:
         log_msg(f"[图片识别] 超过总预算 {VL_TOTAL_BUDGET}s，放弃该图")
@@ -494,6 +498,112 @@ def _recognize_ollama_b64(b64: str, prompt: str) -> str:
     return _vl_error_marker(f"本地模型连续{attempts}次未返回内容，最后一次：{last_err}")
 
 
+def _main_model_ask(b64: str, system_prompt: str, user_text: str,
+                    content_type: str = "image/jpeg") -> str:
+    """把一张已预处理（base64）的图交给主模型（多模态），返回原始文本。
+    allow_local=False：云端不可用时直接失败，绝不落本地纯文本模型（否则会编造画面）。"""
+    payload = {
+        "model": MODEL,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": [
+                {"type": "image_url",
+                 "image_url": {"url": f"data:{content_type};base64,{b64}"}},
+                {"type": "text", "text": user_text},
+            ]},
+        ],
+        "temperature": 0.2,
+        "stream": False,
+    }
+    data = llm_post(payload, timeout=VL_TIMEOUT, allow_local=False)
+    return str((((data.get("choices") or [{}])[0]).get("message") or {}).get("content") or "").strip()
+
+
+_VL_TAGS_SYSTEM = (
+    "看这幅画，用简体中文给出 3-6 个日后能用来检索它的关键词（题材/主体/颜色/风格），"
+    "不要写编号或文件名，不要写成整段画面描述。\n"
+    "只输出一个 JSON 对象：{\"tags\":[\"...\"]}，不要任何多余文字、不要代码块。"
+)
+
+
+def tags_with_main(b64: str, hint: str = "", content_type: str = "image/jpeg") -> list:
+    """让主模型看一张已预处理的图，只产出检索标签（不产出画面描述）。
+    失败或模型不按格式返回时给空列表——调用方不要把失败文案写进索引/图元数据。"""
+    if not b64:
+        return []
+    if not MODEL:
+        log_msg("[主模型看图] 未配置主模型（MODEL 为空）")
+        source_ledger.record("vision", "vision:main", False, error="未配置主模型（MODEL 为空）")
+        return []
+    user_text = (hint or "这幅画该用什么关键词检索？") + "\n（按系统要求返回 JSON。）"
+    try:
+        content = _main_model_ask(b64, _VL_TAGS_SYSTEM, user_text, content_type)
+    except Exception as e:
+        log_msg(f"[主模型看图] 失败：{str(e)[:160]}")
+        source_ledger.record("vision", "vision:main", False, error=str(e)[:200])
+        return []
+    if not content:
+        log_msg("[主模型看图] 返回内容为空")
+        source_ledger.record("vision", "vision:main", False, error="返回内容为空")
+        return []
+    obj = _parse_vl_json(content)
+    raw_tags = obj.get("tags")
+    if not isinstance(raw_tags, list):
+        # 没按 JSON 返回：按分隔符猜一行标签，猜不出就放弃
+        guess = _clean_vl_output(content)
+        raw_tags = [x for x in re.split(r"[、,，\s]+", guess) if x][:8] if guess else []
+    tags = []
+    for t in raw_tags:
+        t = str(t).strip().lstrip("#").strip()
+        if t and t not in tags:
+            tags.append(t[:20])
+    source_ledger.record("vision", "vision:main", True, content=("、".join(tags) or content)[:200])
+    return tags[:6]
+
+
+def _recognize_main_b64(b64: str, prompt: str, content_type: str = "image/jpeg") -> str:
+    """用主模型识别一张图，输出与云/本地链路同构的结构化日志行"""
+    try:
+        content = _main_model_ask(b64, VL_SCHEMA_SYSTEM,
+                                  (prompt or "").strip() or VL_PROMPT, content_type)
+    except Exception as e:
+        log_msg(f"[图片识别] 主模型失败：{str(e)[:160]}")
+        source_ledger.record("vision", "vision:main", False, error=str(e)[:200])
+        return _vl_error_marker(f"主模型识别失败：{str(e)[:120]}")
+    if not content:
+        source_ledger.record("vision", "vision:main", False, error="返回内容为空")
+        return _vl_error_marker("主模型返回内容为空")
+    obj = _parse_vl_json(content)
+    result = _format_vl_log(obj, content)
+    log_msg(f"[图片识别] 主模型成功 结构化={bool(obj)} 结果={result[:200]}")
+    source_ledger.record("vision", "vision:main", True, content=result[:300])
+    return result
+
+
+def recognize_image_main(image_url: str, prompt: str, file_id: str = "",
+                         fresh_url: str = "", local_path: str = "",
+                         save_meta: dict = None) -> str:
+    """下载 + 预处理后交给主模型识别（VL_PROVIDER="main"）"""
+    if not MODEL:
+        source_ledger.record("vision", "vision:main", False, error="未配置主模型（MODEL 为空）")
+        return _vl_error_marker("主模型未配置")
+    b64, ct = download_image(image_url, file_id=file_id,
+                             fresh_url=fresh_url, local_path=local_path)
+    if not b64:
+        return _vl_error_marker("图片下载或预处理失败，详见来源账本 vision:download 记录")
+    if save_meta is not None:
+        try:
+            from . import inbox
+            inbox.save_image(base64.b64decode(b64),
+                             channel=str(save_meta.get("channel", "")),
+                             sender=str(save_meta.get("sender", "")),
+                             chat=str(save_meta.get("chat", "")),
+                             name=str(save_meta.get("name", "")))
+        except Exception as e:
+            log_msg(f"[收件箱] 聊天图留档失败: {e}")
+    return _recognize_main_b64(b64, prompt, ct or "image/jpeg")
+
+
 def recognize_image_ollama(image_url: str, prompt: str, file_id: str = "",
                                      fresh_url: str = "", local_path: str = "") -> str:
     """下载并按预处理链路处理图片，再调用本地 Ollama 视觉模型；未配置模型时返回错误标记。"""
@@ -560,7 +670,9 @@ def recognize_image_cloud(image_url: str, prompt: str, file_id: str = "",
 
 
 def vision_enabled() -> bool:
-    """判断图片识别是否可用：按 VL_PROVIDER 检查对应链路所需的配置项是否齐全。"""
+    """判断图片识别是否可用：按 VL_PROVIDER 检查对应链路所需的配置项是否齐全（main=主模型 MODEL）。"""
+    if VL_PROVIDER == "main":
+        return bool(MODEL)
     if VL_PROVIDER == "ollama":
         return bool(VL_MODEL and OLLAMA_BASE)
     return bool(VL_API_KEY and VL_API_URL and VL_MODEL)

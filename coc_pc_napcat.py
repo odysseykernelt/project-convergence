@@ -42,14 +42,16 @@ from runtime import anchor_evolution  # 记忆锚演化记录，仅由程序写�
 from runtime import persona  # 人格层：身份、称呼、词表；配置的列出/读取/保存/切换接口（前端编辑接点）
 from runtime import ledger_anchor     # 摘要与 L0 原文的时间索引，read_ledger_span 按需回溯原文
 from runtime.llm import llm_post, _backup_ready  # 统一模型入口
-from runtime.vision import extract_image_segments, recognize_image_async, vision_enabled  # 图像识别
+from runtime.vision import extract_image_segments, recognize_image_async, vision_enabled, preprocess_image_bytes  # 图像识别（preprocess_image_bytes 供飞书收图预处理）
+from runtime.inbox import save_image  # 收到的图留档（QQ 在视觉链路里存，飞书在业务层存）
+from runtime.docs import extract_text as extract_doc_text, build_prompt as build_doc_prompt  # 文件解析（docx/xlsx/pdf）
 from runtime.msgseg import strip_forward_cq, _forward_nodes, _format_forward_nodes  # 消息段与转发节点处理
 from runtime.tts import split_voice_text, _cleanup_tts_cache, tts_text_to_mp3, TTS_CFG  # TTS 语音合成
 from runtime.webfetch import web_search, fetch_url, _external_urls_in_turn, now_bj_str  # 网页搜索与抓取
 from runtime.space import (space_record_window,  # 私人空间状态与提示词
                            space_door_set, space_prompt_block, capsule_prompt_line,
                            _capsule_open_date, _space_door_read, _space_tail, _space_index_load,
-                           _space_door_ensure)
+                           _space_door_ensure, space_art_path)
 from runtime import text_game  # 文字游戏：游玩记忆、档案卡与自主游玩
 from runtime.text_game import read_game_memory, read_game_checkpoint, game_profile_card  # 游戏记忆与存档读取
 from runtime.probe import (strip_time_marks, extract_reminder_markers, _hb_state_load, _hb_state_save,  # 梦境记录、心跳配额与提醒解析
@@ -1525,8 +1527,8 @@ async def call_qa(ws, group_id: int, question: str, sender_name: str = "", user_
         await send_group_msg(ws, group_id, f"【AI异常】{str(e)}")
 
 
-async def call_qa_private(ws, user_id: int, question: str, sender_name: str = "", force_note_override=None, note_ctx: dict = None, skip_dream_inject: bool = False, channel: str = "qq", sender_id: str = "") -> str:
-    """在私聊中生成回答并返回文本，不直接发送，由调用方负责发送。"""
+async def call_qa_private(ws, user_id: int, question: str, sender_name: str = "", force_note_override=None, note_ctx: dict = None, skip_dream_inject: bool = False, channel: str = "qq", sender_id: str = "", images: list = None) -> str:
+    """在私聊中生成回答并返回文本，不直接发送，由调用方负责发送（images 里的图直接随本条消息给主模型看）。"""
     global pending_dream_recall
     if channel == "feishu":
         is_dev = True
@@ -1558,7 +1560,16 @@ async def call_qa_private(ws, user_id: int, question: str, sender_name: str = ""
         if _last_dream:
             user_msg += f"\n\n【待机做梦·唤醒】你刚才在待机时做过这样一段梦：「{_last_dream}」。请自然地先带出或提到这个梦，再回应用户。"
         pending_dream_recall = False
-    messages.append({"role": "user", "content": user_msg})
+    _imgs = [b for b in (images or []) if b][:4]
+    if _imgs:
+        # 图片直接随本条消息给主模型看（data URL），不再走"先描述成文字"的二手转述
+        _content = [{"type": "text", "text": user_msg}]
+        for _b in _imgs:
+            _content.append({"type": "image_url",
+                             "image_url": {"url": f"data:image/jpeg;base64,{_b}"}})
+        messages.append({"role": "user", "content": _content})
+    else:
+        messages.append({"role": "user", "content": user_msg})
 
     try:
         # 带 Function Calling 的调用（支持 web_search / fetch_url 联网搜索）
@@ -1793,7 +1804,7 @@ def _probe_note_reset_if_new_day():
 def _idle_probe_question(note_allowed: bool = True):
     q = _hb_quota()
     door = _space_door_read()
-    arts = _space_index_load()
+    arts = _space_index_load() or []      # 索引损坏时为 None（已备份）
     papers = _space_tail(SPACE_PAPER_FILE, 9999)
     idle_txt = (f"你已经 {int((time.time() - last_human_msg_ts) // 60)} 分钟没收到用户消息"
                 if last_human_msg_ts > 0 else "你已经很久没收到用户消息")
@@ -1923,7 +1934,7 @@ async def run_idle_probe(ws):
     q_before = _hb_quota()
     _snap_before = (_space_door_read()["open"],
                     len(_space_tail(SPACE_PAPER_FILE, 9999)),
-                    len(_space_index_load()))
+                    len(_space_index_load() or []))
     _probe_note_reset_if_new_day()
     note_allowed = probe_note_count < PROBE_NOTE_MAX_PER_DAY
     log_msg(f"[房间心跳] 触发（今日写{{NOTEBOOK_NAME}} {probe_note_count}/{PROBE_NOTE_MAX_PER_DAY}，"
@@ -2051,7 +2062,7 @@ async def run_idle_probe(ws):
     # 房间里动过东西（门/纸/画）也算"做了事"
     _snap_after = (_space_door_read()["open"],
                    len(_space_tail(SPACE_PAPER_FILE, 9999)),
-                   len(_space_index_load()))
+                   len(_space_index_load() or []))
     if _snap_after != _snap_before:
         acted = True
     log_msg(f"[房间心跳] 本次结束：{'做了事' if acted else '什么都没做'}")
@@ -2678,29 +2689,129 @@ async def lark_handle_command(text: str, meta: dict) -> str:
         return (f"【状态】模式={bot_mode}｜QA记忆={len(qa_memory)}条｜"
                 f"旧摘要={len(qa_summary or '')}字｜长期记忆={len(tiered_memory.l2_long_term)}条")
     if cmd.startswith("!帮助") or cmd.startswith("!help") or cmd == "!":
-        return "飞书侧可用指令：\n!clear / !清空 — 清空对话记忆\n!状态 — 查看记忆状态\n其余指令（PC 剧情、KP、染色等）仅 QQ 侧支持"
+        return ("飞书侧可用指令：\n!clear / !清空 — 清空对话记忆\n"
+                "!状态 — 查看记忆状态\n!测试卡 — 发一张测试卡片（验证卡片/图片/文件链路）\n"
+                "其余指令（PC 剧情、KP、染色等）仅 QQ 侧支持")
+    if cmd.startswith("!测试卡") or cmd.startswith("！测试卡"):
+        if not lark_gateway:
+            return "飞书网关未启动，没有可用的发送接口"
+        card = lark_gateway.make_card(
+            "{{AGENT_NAME}} · 测试卡",
+            ["这是一张**测试卡片**。\n- 加粗正常\n- 行内代码 `like_this` 正常\n\n"
+             "```python\nprint(\"hello\")\n```"],
+            footer="能看到加粗和代码块，说明卡片链路是通的",
+        )
+        return [{"type": "card", "card": card}]
     return "该指令目前仅在 QQ 侧支持"
 
 
 async def lark_business_handler(text: str, meta: dict):
-    """把飞书消息接入现有 AI 管线：以 ! 或 ！ 开头的走指令分支，其余调用 call_qa_private。"""
-    if not text:
+    """把飞书消息接入现有 AI 管线：以 ! 或 ！ 开头的走指令分支，其余调用 call_qa_private。
+    支持文字、图片（直接给主模型看并留档）、文件（docx/xlsx/pdf 抽文本后进对话）；
+    返回可以是 str，也可以是 [str, {"type":"image","path":...}] 这样的多段。"""
+    images_raw = meta.get("images") or []
+    files = meta.get("files") or []
+    if not text and not images_raw and not files:
         return None
     _t = text.lstrip()
-    if _t[:1] in ("!", "！"):
+    if _t[:1] in ("!", "！") and not images_raw and not files:
         return await lark_handle_command(_t, meta)
+
+    _imgs = []
+    for raw in images_raw[:4]:
+        b64, _ct = preprocess_image_bytes(raw)
+        if b64:
+            _imgs.append(b64)
+    if images_raw and not _imgs:
+        return "图片取到了但解不开（可能不是常见图片格式），换一张试试？"
+
+    # 图片留档：以后能 find_images / view_image 回看，不用重发
+    _saved_ids = []
+    for raw in images_raw[:4]:
+        _e, _err = save_image(raw, channel="feishu", sender=meta.get("open_id", ""),
+                              chat=meta.get("chat_id", ""))
+        if _e:
+            _saved_ids.append(_e["id"])
+        elif _err:
+            log_msg(f"[收件箱] 飞书图未留档: {_err}")
+
+    # 文件解析：docx/xlsx/pdf/纯文本 → 文本进对话
+    _doc_text, _doc_meta, _doc_err = "", "", ""
+    for f in files[:3]:
+        _txt, _meta = extract_doc_text(f.get("path", ""))
+        if _txt:
+            _doc_text += ("\n\n" if _doc_text else "") + _txt
+            _doc_meta += ("；" if _doc_meta else "") + _meta
+        else:
+            _doc_err = _meta
+    if files and not _doc_text:
+        return f"文件没读出来：{_doc_err}"
+
+    _question = text or ""
+    if _doc_text:
+        _question = build_doc_prompt(_doc_text, _doc_meta, _question)
+    if not _question:
+        _question = "（我发了一张图给你，你看看）"
+    if _saved_ids:
+        _question += "\n[图已留档：" + "、".join(_saved_ids) + "，以后可直接回看]"
+
     uid = _lark_pseudo_uid(meta.get("open_id", ""))
+    ctx = {}
+    _chat_id = meta.get("chat_id", "")
+    _reply_to = meta.get("message_id", "")
+
+    def _send_card_sync(title, blocks, footer=""):
+        """供 send_card 工具在子线程里调用：发一张卡片，返回是否成功。"""
+        if lark_gateway is None:
+            return False
+        loop = get_loop()
+        if loop is None:
+            return False
+        try:
+            cards = lark_gateway.pack_cards(title or "{{AGENT_NAME}}", blocks, footer or "")
+            if not cards:
+                return False
+            fut = asyncio.run_coroutine_threadsafe(
+                lark_gateway.send_card(_chat_id, cards[0], _reply_to), loop)
+            return bool(fut.result(timeout=30))
+        except Exception as e:
+            log_msg(f"[飞书] send_card 工具失败: {e}")
+            return False
+
+    ctx["send_card"] = _send_card_sync
     try:
         ans = await call_qa_private(
-            None, uid, text,
+            None, uid, _question,
             sender_name=meta.get("sender_name", "飞书用户"),
             channel="feishu",
             sender_id=meta.get("open_id", ""),
+            images=_imgs,
+            note_ctx=ctx,
         )
     except Exception as e:
         log_msg(f"[飞书] AI处理异常: {e}")
         return f"【AI异常】{e}"
-    return ans
+
+    # 长回复 / 多代码块 → 自动包装成卡片（纯函数，失败就退回纯文本）
+    segs = [ans]
+    if lark_gateway is not None and ans and lark_gateway.should_use_card(ans):
+        try:
+            cards = lark_gateway.pack_cards("{{AGENT_NAME}}", lark_gateway.md_to_blocks(ans), "")
+            if cards:
+                segs = [{"type": "card", "card": c} for c in cards]
+                log_msg(f"[飞书] 长回复转卡片：{len(ans)}字 → {len(cards)}张")
+        except Exception as e:
+            log_msg(f"[飞书] 转卡片失败，改发文本: {e}")
+            segs = [ans]
+    # 画完 / 回看的画，附带发一张原图（优先本轮新画的）
+    art_id = ctx.get("drawn_art_id") or ctx.get("viewed_art_id") or ""
+    if art_id:
+        path = space_art_path(art_id)
+        if path:
+            segs.append({"type": "image", "path": path})
+        else:
+            log_msg(f"[飞书] 画作文件找不到，未附图 art_id={art_id}")
+    return segs
 
 async def ws_server():
     global idle_probe_task, pending_send_task, reminder_task, daily_greet_task

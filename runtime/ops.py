@@ -19,7 +19,7 @@ from runtime.integrity import _recovery_notice_fragment
 from runtime.space import _space_door_read
 from runtime.state import get_bot_mode
 from runtime import anchor_evolution
-from runtime.tools import SEARCH_TOOLS, BILI_TOOLS, _BILI_TOOL_NAMES  # _BILI_TOOL_NAMES 供启动一致性检查使用
+from runtime.tools import SEARCH_TOOLS, BILI_TOOLS, FEISHU_TOOLS, _BILI_TOOL_NAMES, _FEISHU_TOOL_NAMES  # _BILI_TOOL_NAMES/_FEISHU_TOOL_NAMES 供启动一致性检查使用
 from runtime.bili_host import _bili_dynamic_tools
 
 
@@ -50,6 +50,8 @@ OPS_CORE_TOOLS = (
     "read_revoke_log",    # 销账清单：要求可随时查询，常驻只读
     "read_anchor_evolution",  # 锚演化记录：随时查看锚的变动情况，常驻只读，不含建议
     "source_ledger_stats",
+    "find_images",        # 收件箱：翻用户以前发的图（不然每次都要重发）
+    "view_image",         # 收件箱：回看某张图，图直接进上下文
 )
 
 OPS_DOMAINS = {
@@ -71,6 +73,10 @@ OPS_DOMAINS = {
         "desc": "B站：看视频、搜索、刷列表、逛、互动",
         "tools": ("bili_look", "bili_look_zoom", "bili_find", "bili_feed",
                   "bili_comments", "bili_surf"),
+    },
+    "feishu": {
+        "desc": "飞书办公：云文档/云盘/表格/素材库(多维表格)/日历，以及主动发卡片",
+        "tools": tuple(sorted(_FEISHU_TOOL_NAMES)),
     },
     "admin": {
         "desc": "索引重建（笔记/重要事件索引出问题时的修复工具）",
@@ -220,7 +226,7 @@ def _ops_dispatch_tools(local_mode: bool) -> list:
         n = t.get("function", {}).get("name")
         if n and n not in assigned:
             names.add(n)
-    all_tools = SEARCH_TOOLS + BILI_TOOLS
+    all_tools = SEARCH_TOOLS + BILI_TOOLS + FEISHU_TOOLS
     return [t for t in all_tools if t.get("function", {}).get("name") in names] + [OPS_TOOL_DEF]
 
 
@@ -274,7 +280,7 @@ def _tool_meta():
     global _TOOL_META
     if _TOOL_META is None:
         m = {}
-        for t in SEARCH_TOOLS + BILI_TOOLS:
+        for t in SEARCH_TOOLS + BILI_TOOLS + FEISHU_TOOLS:
             f = t.get("function", {}) if isinstance(t, dict) else {}
             n = f.get("name")
             if n:
@@ -408,6 +414,9 @@ def _anchor_apply_ref(func_name: str, args: dict):
             res = None
         if res is not None:
             if res["status"] != "ok":
+                if func_name == "view_art":
+                    # 注册表落空不算失败：space_view_art 自己能按「最近/第N张/关键词」再解析一次
+                    return None
                 _ctr("anchor_miss_" + res["status"])
                 return _anchor_miss_text(res)
             _ctr("anchor_resolved")
@@ -423,11 +432,10 @@ def _anchor_apply_ref(func_name: str, args: dict):
             aid = str(args.get("art_id") or "").strip()
             if aid and not re.match(r"^\d{8}_\d{6}_[0-9a-f]{6}$", aid):
                 res = _anchor_resolve("art_id", aid)
-                if res["status"] != "ok":
-                    _ctr("anchor_miss_" + res["status"])
-                    return _anchor_miss_text(res)
-                _ctr("anchor_resolved")
-                args["art_id"] = res["value"]
+                if res["status"] == "ok":
+                    _ctr("anchor_resolved")
+                    args["art_id"] = res["value"]
+                # 落空：保留原字面描述，交给 space_view_art 的关键词解析
     return None
 
 
@@ -446,7 +454,7 @@ def _startup_tool_consistency_check():
             with open(_p, "r", encoding="utf-8") as f:
                 src += f.read()
         dispatched = set(re.findall(r'func_name\s*==\s*"(\w+)"', src))
-        dispatched |= set(_BILI_TOOL_NAMES) | {"ops"}
+        dispatched |= set(_BILI_TOOL_NAMES) | set(_FEISHU_TOOL_NAMES) | {"ops"}
         schema_names = set(_tool_meta().keys()) | {"ops"}
         dispatch_only = sorted(n for n in dispatched if n not in schema_names)
         schema_only = sorted(n for n in schema_names if n not in dispatched)

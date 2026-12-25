@@ -19,9 +19,10 @@ from runtime.config import (MODEL_THINK, SEARCH_MAX_ROUND, SPACE_PAPER_FILE,
 from runtime.logging_sec import log_msg
 from runtime.llm import llm_post, _net_probe, _backup_ready, llm_last_local
 from runtime.webfetch import web_search, read_search_history, fetch_url, _external_urls_in_turn
-from runtime.space import (space_door_set, space_draw_art, space_list_arts, space_view_art,
+from runtime.space import (space_door_set, space_draw_art, space_list_arts, space_view_art_raw,
                            space_write_paper, _space_door_read, _space_tail, _SP_ART_LOCK)
-from runtime import text_game
+from runtime.inbox import find_images, list_images_text, view_image_data
+from runtime.feishu_work import handle_tool_call as feishu_work_call
 from runtime.text_game import read_game_memory, read_game_checkpoint, list_game_checkpoints
 from runtime.probe import read_dreams
 from runtime.common import _ctr, _clamp_int
@@ -110,7 +111,14 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
     force_attempts = 0
     need_force = bool(force_tool)
     # 走本地回退模型时按只读白名单过滤（ops 分发：core + 已装载域 + ops 调度器）
-    for _ in range(SEARCH_MAX_ROUND + 6):
+    # 调用方（如飞书收图）可能在首条消息里就带了图片 → 直接切到支持图片的 MODEL
+    _img_in_ctx = any(
+        isinstance(m.get("content"), list)
+        and any(isinstance(p, dict) and p.get("type") == "image_url" for p in m["content"])
+        for m in (messages or []) if isinstance(m, dict)
+    )
+    # 轮数 = 搜索额度 + 8 轮固定往返（绘图/看图类多步任务需要更多往返）
+    for _ in range(SEARCH_MAX_ROUND + 8):
         _local_mode = llm_last_local() or (not _net_probe() and not _backup_ready())
         _mode = "forced" if (need_force and not _local_mode) else "auto"
         if _mode == "forced":
@@ -133,7 +141,7 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
             _OPS_LOST_PENDING["domains"] = None
             _ctr("unload_notified")
         payload = {
-            "model": MODEL_THINK,
+            "model": MODEL if _img_in_ctx else MODEL_THINK,
             "messages": messages,
             "temperature": temperature,
             "tools": _payload_tools,
@@ -285,6 +293,7 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                 args = json.loads(tc.get("function", {}).get("arguments", "{}"))
             except Exception:
                 args = {}
+            _tool_img = ""      # 工具结果附带要直接给模型看的图（base64，目前只有 view_art 用）
             # 闭世界校验：工具名不在本轮 _avail_tools 中时不执行任何逻辑。
             # 幻觉调用不经过任何上游校验，因此必须先做闭世界校验再分发，
             # 否则未装载的写类工具可被绕过装载检查直接执行。
@@ -681,9 +690,7 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                 result = space_write_paper(args.get("content", ""))
                 log_msg(f"[私人空间] write_paper -> {result}")
             elif func_name == "draw_art":
-                if art_count >= 1:
-                    result = "这一回合已经画过一张了，剩下的留到下一回合再画。"
-                elif not _SP_ART_LOCK.acquire(blocking=False):
+                if not _SP_ART_LOCK.acquire(blocking=False):
                     result = "上一幅还在画，这次先不画了，等它画完再说。"
                 else:
                     # 配额只在真正成功时消耗：失败也计数会白耗名额，
@@ -701,6 +708,8 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                     _mA = re.match(r"画好了：(\S+?)（", result)
                     if _mA:
                         _anchor_register("draw_art", "art_id", args.get("title") or "（无题）", _mA.group(1))
+                        if isinstance(note_ctx, dict):
+                            note_ctx["drawn_art_id"] = _mA.group(1)   # 渠道层据此把画发出去
                         result = _sanitize_receipt_anchors(result)
                 else:
                     # 失败时同时返回拒绝与说明文案：只回一句拒绝时，
@@ -716,11 +725,33 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                                        "先 ops 装载 game，再 space_door 开门，门开了再 draw_art。")
                 log_msg(f"[私人空间] draw_art -> {result[:80]}")
             elif func_name == "list_arts":
-                result = space_list_arts(args.get("limit", 10) or 10)
+                result = space_list_arts(args.get("page", 1) or 1,
+                                         args.get("size", 10) or 10,
+                                         args.get("query", "") or "")
                 log_msg(f"[私人空间] list_arts -> {result[:60]}")
             elif func_name == "view_art":
-                result = space_view_art(args.get("art_id", ""), bool(args.get("with_code")))
-                log_msg(f"[私人空间] view_art -> {result[:60]}")
+                # 直接把画给主模型看（不再是视觉模型转述的一段文字）
+                result, _tool_img = space_view_art_raw(
+                    args.get("art_id", "") or "", bool(args.get("with_code")),
+                    args.get("ref", "") or "", with_image=True)
+                log_msg(f"[私人空间] view_art -> {result[:60]} img={'有' if _tool_img else '无'}")
+                if isinstance(note_ctx, dict):
+                    _mV = re.match(r"(\d{8}_\d{6}_[0-9a-f]{6})", result)
+                    if _mV:
+                        note_ctx["viewed_art_id"] = _mV.group(1)   # 渠道层据此把回看的画也发出去
+            elif func_name == "find_images":
+                result = list_images_text(args.get("query", "") or "",
+                                          args.get("page", 1) or 1,
+                                          args.get("size", 10) or 10)
+                log_msg(f"[收件箱] find_images -> {result[:60]}")
+            elif func_name == "view_image":
+                result, _tool_img = view_image_data(args.get("image_id", "") or "",
+                                                    args.get("ref", "") or "")
+                log_msg(f"[收件箱] view_image -> {result[:60]} img={'有' if _tool_img else '无'}")
+            elif func_name in ("feishu_doc", "feishu_drive", "feishu_sheet",
+                               "feishu_bitable", "feishu_calendar"):
+                result = feishu_work_call(func_name, args)
+                log_msg(f"[飞书办公] {func_name} -> {result[:80]}")
             elif func_name == "analyze_video":
                 result = analyze_video(args.get("url", ""), need_visual=bool(args.get("need_visual")))
                 log_msg(f"[视频解析] url={args.get('url','')[:80]} need_visual={args.get('need_visual')} len={len(result)}")
@@ -729,6 +760,26 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                 # 结果里的 image_paths 已在 _bili_tool_execute 中经注入的 send_image 发到当前会话
                 result = _bili_tool_execute(func_name, args)
                 log_msg(f"[bili] {func_name} -> len={len(result)} head={result[:60]!r}")
+            elif func_name == "send_card":
+                # 渠道注入的同步发送器（飞书绑卡片；QQ 不注入 → 提示她改写进回复）
+                _sender = note_ctx.get("send_card") if isinstance(note_ctx, dict) else None
+                if not callable(_sender):
+                    result = "当前渠道不支持卡片（只有飞书能发），把内容直接写进回复就行。"
+                else:
+                    _title = str(args.get("title") or "").strip()[:40]
+                    _blocks = [str(b)[:2000] for b in (args.get("blocks") or [])
+                               if str(b).strip()][:8]
+                    _footer = str(args.get("footer") or "")[:120]
+                    if not _title or not _blocks:
+                        result = "send_card 需要 title 和至少一个 block。"
+                    else:
+                        try:
+                            _ok = bool(_sender(_title, _blocks, _footer))
+                        except Exception as _e:
+                            _ok = False
+                            log_msg(f"[卡片] 发送异常: {_e}")
+                        result = "卡片已发出。" if _ok else "卡片发送失败，把内容写进回复里。"
+                log_msg(f"[卡片] send_card -> {result}")
             else:
                 result = f"未知工具：{func_name}"
             if func_name in _CLAIM_READ_TOOLS:
@@ -738,11 +789,23 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                 "tool_call_id": tc.get("id"),
                 "content": result,
             })
+            if _tool_img:
+                # tool 消息只能是文本，所以图片单独作为一条 user 消息紧跟其后
+                _img_in_ctx = True
+                messages.append({
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "（这是刚才回看的那幅画本身，你直接看。）"},
+                        {"type": "image_url",
+                         "image_url": {"url": f"data:image/jpeg;base64,{_tool_img}"}},
+                    ],
+                })
     # 本轮实际执行过的工具名写入状态头记录（下一轮注入，用于校正"我刚才用过"的误记）
     _LAST_FC_CALLS[:] = _round_call_names
     # 循环结束仍未得到纯文本，再取一次
     try:
-        payload = {"model": MODEL_THINK, "messages": messages, "temperature": temperature}
+        payload = {"model": MODEL if _img_in_ctx else MODEL_THINK,
+                   "messages": messages, "temperature": temperature}
         _txt = llm_post(payload, 80)["choices"][0]["message"]["content"]
         if not art_ok and _art_claim_in(_txt or ""):
             _streak = guard_trip("art")   # 收尾轮检出也计 streak

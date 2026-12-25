@@ -317,11 +317,13 @@ def _log_usage(data, provider: str):
         pass
 
 
-def llm_post(payload: dict, timeout: float = 80) -> dict:
+def llm_post(payload: dict, timeout: float = 80, allow_local: bool = True) -> dict:
     """统一模型入口：主链 Gemini → DeepSeek（多 key 顺承，额度耗尽自动换下一个 key）
     → 备用接口（OpenAI 兼容）→ 本地 Qwen（Ollama），返回 OpenAI 格式的 json。
 
     全部链路失败时抛 RuntimeError。payload 中的占位符在发出前统一渲染。
+    allow_local=False 时不落本地兜底（视觉请求必须传 False：本地 Qwen 是纯文本模型，
+    收到带图 payload 会无视图片直接编造画面描述）。
     """
     global _LLM_FALLBACK_LOG_TS, _LLM_LAST_LOCAL
     payload = render_obj(payload)   # 人格占位符统一在发给模型的出口填值
@@ -353,6 +355,8 @@ def llm_post(payload: dict, timeout: float = 80) -> dict:
         except Exception as e:
             errs.append(f"备用接口 {str(e)[:100]}")
 
+    if not allow_local:
+        raise RuntimeError("云端不可用（此请求不允许走本地兜底）：" + "；".join(errs))
     if not LOCAL_LLM_ENABLED:
         raise RuntimeError("云端不可用：" + "；".join(errs))
     try:
