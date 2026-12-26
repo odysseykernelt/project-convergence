@@ -20,7 +20,7 @@ import requests
 import source_ledger          # 来源记录：视觉识别等外部接口的成败记录（source_ledger.jsonl）
 
 from .config import (
-    IMG_HEADERS, MODEL, NAPCAT_DIR, OLLAMA_BASE, VL_API_KEY,
+    GEMINI_KEYS, IMG_HEADERS, MODEL, NAPCAT_DIR, OLLAMA_BASE, VL_API_KEY,
     VL_API_URL, VL_DOWNLOAD_RETRY, VL_JPEG_QUALITY, VL_MAX_B64_BYTES,
     VL_MAX_DOWNLOAD_BYTES, VL_MAX_LONG_EDGE, VL_MODEL, VL_NUM_CTX,
     VL_PROMPT, VL_PROVIDER, VL_RETRY, VL_SCHEMA_SYSTEM,
@@ -502,6 +502,10 @@ def _main_model_ask(b64: str, system_prompt: str, user_text: str,
                     content_type: str = "image/jpeg") -> str:
     """把一张已预处理（base64）的图交给主模型（多模态），返回原始文本。
     allow_local=False：云端不可用时直接失败，绝不落本地纯文本模型（否则会编造画面）。"""
+    if not GEMINI_KEYS:
+        raise RuntimeError(
+            "VL_PROVIDER=main 需要多模态主模型，但未配置 GEMINI_API_KEYS；"
+            "请配置 Gemini key，或把 VL_PROVIDER 改为 ollama / openai。")
     payload = {
         "model": MODEL,
         "messages": [
@@ -672,7 +676,9 @@ def recognize_image_cloud(image_url: str, prompt: str, file_id: str = "",
 def vision_enabled() -> bool:
     """判断图片识别是否可用：按 VL_PROVIDER 检查对应链路所需的配置项是否齐全（main=主模型 MODEL）。"""
     if VL_PROVIDER == "main":
-        return bool(MODEL)
+        # 主模型 MODEL 是纯文本 deepseek-chat；只有配了 Gemini（多模态）才算可用，
+        # 否则图片请求会落到文本模型报错或编造画面
+        return bool(MODEL) and bool(GEMINI_KEYS)
     if VL_PROVIDER == "ollama":
         return bool(VL_MODEL and OLLAMA_BASE)
     return bool(VL_API_KEY and VL_API_URL and VL_MODEL)

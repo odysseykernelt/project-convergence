@@ -143,8 +143,12 @@ def _hb_mark_spoken():
     _hb_state_save(st)
 
 
-def strip_time_marks(text):
-    """去掉模型回复中可能泄露的时间标注、时间戳与来源标注；这些只供内部使用，不发给用户。"""
+def strip_time_marks(text, preserve_newlines=False):
+    """去掉模型回复中可能泄露的时间标注、时间戳与来源标注；这些只供内部使用，不发给用户。
+
+    preserve_newlines=True 时保留换行（飞书 Markdown / 卡片需要），只有 QQ 单行出口才压平。
+    只剥离带括号的时间标注：正文里裸写的「YYYY-MM-DD HH:MM」（如日程结果）是正常内容，不能删。
+    """
     if not text:
         return text
     # 【…】/[…]/（…）形式的 时间/来源/发送者 标注
@@ -156,10 +160,9 @@ def strip_time_marks(text):
     tm = r"\d{1,2}:\d{2}(?::\d{2})?"
     # 方括号/圆括号包裹的 日期+时间 / 纯日期 / 纯时间
     text = re.sub(rf"[\[［（(]\s*(?:{dt}\s*(?:{tm})?|{tm})\s*[\]］）)]", "", text)
-    # 裸写的 日期+时间（不含纯日期，避免误删正常的日聊内容）
-    text = re.sub(rf"{dt}\s*{tm}", "", text)
-    # 去掉换行/空行/行首空格：整条回复必须连续输出，句与句之间只用标点连接
-    text = re.sub(r"[ \t\u3000]*[\r\n]+[ \t\u3000]*", "", text)
+    if not preserve_newlines:
+        # 去掉换行/空行/行首空格：QQ 整条回复必须连续输出，句与句之间只用标点连接
+        text = re.sub(r"[ \t\u3000]*[\r\n]+[ \t\u3000]*", "", text)
     return text.strip()
 
 

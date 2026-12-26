@@ -14,7 +14,7 @@ import re
 
 import source_ledger          # 来源记录：视觉识别/文字游戏等外部接口的成败流水（source_ledger.jsonl）
 
-from runtime.config import (MODEL_THINK, SEARCH_MAX_ROUND, SPACE_PAPER_FILE,
+from runtime.config import (MODEL, MODEL_THINK, SEARCH_MAX_ROUND, SPACE_PAPER_FILE,
                             SPACE_PROMPT_TAIL, SPACE_WINDOW_FILE)
 from runtime.logging_sec import log_msg
 from runtime.llm import llm_post, _net_probe, _backup_ready, llm_last_local
@@ -23,6 +23,7 @@ from runtime.space import (space_door_set, space_draw_art, space_list_arts, spac
                            space_write_paper, _space_door_read, _space_tail, _SP_ART_LOCK)
 from runtime.inbox import find_images, list_images_text, view_image_data
 from runtime.feishu_work import handle_tool_call as feishu_work_call
+from runtime import text_game
 from runtime.text_game import read_game_memory, read_game_checkpoint, list_game_checkpoints
 from runtime.probe import read_dreams
 from runtime.common import _ctr, _clamp_int
@@ -149,7 +150,8 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                             if _mode == "forced" else "auto"),
         }
         try:
-            data = llm_post(payload, 80)
+            # 带图请求禁止落本地纯文本模型：本地分支会把图片替换成 "[图片]" 后编造画面
+            data = llm_post(payload, 80, allow_local=not _img_in_ctx)
         except Exception as e:
             guard_round_end()   # 异常出口同样清零
             return f"【AI异常】{e}"
@@ -287,6 +289,7 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
             return _final_text
         # 执行工具调用
         messages.append(msg)  # 保留 assistant 的 tool_calls 消息
+        _round_imgs = []    # 本轮工具产出的图片（base64），等全部 tool 消息落完再统一追加
         for tc in tool_calls:
             func_name = tc.get("function", {}).get("name", "")
             try:
@@ -790,23 +793,35 @@ def _chat_with_tools(messages: list, temperature: float = 0.5, force_note=False,
                 "content": result,
             })
             if _tool_img:
-                # tool 消息只能是文本，所以图片单独作为一条 user 消息紧跟其后
-                _img_in_ctx = True
-                messages.append({
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": "（这是刚才回看的那幅画本身，你直接看。）"},
-                        {"type": "image_url",
-                         "image_url": {"url": f"data:image/jpeg;base64,{_tool_img}"}},
-                    ],
-                })
+                # tool 消息只能是文本，图片先收集；插在并行 tool_calls 中间会破坏
+                # assistant(tool_calls) → 全部 tool 消息 的协议顺序
+                _round_imgs.append((func_name, _tool_img))
+        if _round_imgs:
+            # 全部 tool 响应都已落完，此时追加这一条 user 图片消息才符合协议
+            _img_in_ctx = True
+            _seen_art = any(n == "view_art" for n, _ in _round_imgs)
+            _seen_img = any(n == "view_image" for n, _ in _round_imgs)
+            if _seen_art and not _seen_img:
+                _img_hint = "（这是刚才回看的那幅画本身，你直接看。）"
+            elif _seen_img and not _seen_art:
+                _img_hint = "（这是刚才回看的那张图片本身，你直接看。）"
+            else:
+                _img_hint = "（这是刚才回看的画作/图片本身，你直接看。）"
+            messages.append({
+                "role": "user",
+                "content": [{"type": "text", "text": _img_hint}] + [
+                    {"type": "image_url",
+                     "image_url": {"url": f"data:image/jpeg;base64,{img}"}}
+                    for _, img in _round_imgs
+                ],
+            })
     # 本轮实际执行过的工具名写入状态头记录（下一轮注入，用于校正"我刚才用过"的误记）
     _LAST_FC_CALLS[:] = _round_call_names
     # 循环结束仍未得到纯文本，再取一次
     try:
         payload = {"model": MODEL if _img_in_ctx else MODEL_THINK,
                    "messages": messages, "temperature": temperature}
-        _txt = llm_post(payload, 80)["choices"][0]["message"]["content"]
+        _txt = llm_post(payload, 80, allow_local=not _img_in_ctx)["choices"][0]["message"]["content"]
         if not art_ok and _art_claim_in(_txt or ""):
             _streak = guard_trip("art")   # 收尾轮检出也计 streak
             if guard_should_swallow("art"):

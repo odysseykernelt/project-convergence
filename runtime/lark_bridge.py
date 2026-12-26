@@ -30,3 +30,13 @@ def _lark_pseudo_uid(open_id: str) -> int:
     """把飞书 open_id 映射为稳定的伪 QQ 号，供记忆与部署者判定复用。"""
     import hashlib
     return 900000000 + int(hashlib.md5((open_id or "").encode("utf-8")).hexdigest()[:8], 16) % 99999999
+
+
+def lark_owner_open_ids() -> set:
+    """部署者（主人）的飞书 open_id 集合：取 lark_config.json 的 owner_open_ids。
+    留空表示飞书侧没有人被当作部署者，全员按普通用户对待。"""
+    try:
+        ids = (lark_gateway.cfg.get("owner_open_ids") or []) if lark_gateway is not None else []
+    except Exception:
+        ids = []
+    return {str(i).strip() for i in ids if str(i).strip()}

@@ -20,6 +20,7 @@ agent-memory-audit-*.md
 
 # internal working docs
 project-convergence-sync-guide.md
+docs/
 
 # 运行期数据与临时产物（不入库）
 agent_memory/

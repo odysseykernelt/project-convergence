@@ -939,14 +939,17 @@ SEARCH_TOOLS = [
         "type": "function",
         "function": {
             "name": "feishu_drive",
-            "description": "飞书云空间：mkdir 建文件夹（名字自己起）、list 列目录、upload 上传本地文件。",
+            "description": (
+                "飞书云空间：mkdir 建文件夹（名字自己起）、list 列目录、upload 上传本地文件。"
+                "upload 只能传运行产物目录（收件箱文件、画作）里的文件，其余路径会被拒绝。"
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["mkdir", "list", "upload"]},
                     "name": {"type": "string", "description": "mkdir 的文件夹名"},
                     "folder_token": {"type": "string", "description": "可选，指定父目录"},
-                    "path": {"type": "string", "description": "upload 时的本地路径"},
+                    "path": {"type": "string", "description": "upload 时的本地路径（限运行产物目录）"},
                 },
                 "required": ["action"],
             },

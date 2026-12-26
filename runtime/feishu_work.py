@@ -252,9 +252,38 @@ def drive_list(folder_token: str = "") -> tuple:
     return True, "目录内容：\n" + "\n".join(lines)
 
 
-def drive_upload(path: str, folder_token: str = "") -> tuple:
-    if not path or not os.path.isfile(path):
+# 云盘上传白名单：只允许把运行产物目录里的文件传出，
+# 防止 .env / lark_config.json / bot_state.json / http_token 等敏感文件被一句话外传
+_UPLOAD_ALLOW_DIRS = ("agent_inbox/files", "agent_space/arts")
+_UPLOAD_DENY_NAMES = {".env", "lark_config.json", "bot_state.json", "http_token"}
+
+
+def _upload_check(path: str) -> tuple:
+    """(是否允许, 拒绝原因)：只认运行产物目录下的真实文件。"""
+    if not path:
+        return False, "没给要上传的文件路径"
+    real = os.path.normcase(os.path.realpath(path))
+    if not os.path.isfile(real):
         return False, f"找不到文件：{path}"
+    name = os.path.basename(real).lower()
+    if name in _UPLOAD_DENY_NAMES or name.startswith(".env"):
+        return False, f"不允许上传敏感文件：{name}"
+    for rel in _UPLOAD_ALLOW_DIRS:
+        root = os.path.normcase(os.path.realpath(os.path.join(DATA_ROOT, rel)))
+        try:
+            if os.path.commonpath([real, root]) == root:
+                return True, ""
+        except ValueError:      # 不同盘符，直接跳过
+            continue
+    return False, ("只允许上传运行产物目录内的文件（" + "、".join(_UPLOAD_ALLOW_DIRS)
+                   + f"），已拒绝：{path}")
+
+
+def drive_upload(path: str, folder_token: str = "") -> tuple:
+    ok, why = _upload_check(path)
+    if not ok:
+        log_msg(f"[飞书办公] 拒绝上传: {why}")
+        return False, why
     st = _state()
     folder = folder_token or st.get("folder_token", "")
     tok = _token()

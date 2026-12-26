@@ -48,7 +48,9 @@ DEFAULT_CONFIG = {
     "enabled": True,
     "app_id": "",
     "app_secret": "",
-    "allowed_open_ids": [],
+    "allowed_open_ids": [],           # 白名单；留空=拒绝所有飞书消息（fail-closed，与 QQ 侧一致）
+    "owner_open_ids": [],             # 部署者 open_id；留空=飞书侧没人被当作部署者
+    "bot_open_id": "",                # 本机器人 open_id（群聊 @ 判断）；留空=启动时自动从 bot/v3/info 拉取
     "group_require_mention": True,
     "reply_chunk_chars": 2000,
     "dedupe_ttl_sec": 900,
@@ -93,7 +95,9 @@ class FeishuGateway:
         self._lock_fh = None
         self._dedupe = OrderedDict()  # key -> ts
         self._started = False
+        self._bot_open_id = ""
         self._load_config()
+        self._bot_open_id = str(self.cfg.get("bot_open_id") or "").strip()
 
     # ---------------- 配置 / 单实例 ----------------
     def _load_config(self):
@@ -160,6 +164,7 @@ class FeishuGateway:
         self._thread = threading.Thread(target=self._run_ws_thread, name="lark-ws", daemon=True)
         self._thread.start()
         self.log("[飞书] 客户端启动中，等待长连接建立…")
+        await asyncio.to_thread(self._load_bot_open_id)
         asyncio.create_task(self._watch_connection())
 
     def _build_clients(self):
@@ -216,6 +221,35 @@ class FeishuGateway:
         finally:
             self.log("[飞书] 长连接已退出")
 
+    def _load_bot_open_id(self):
+        """启动时缓存机器人自身 open_id：群聊里只认「@ 的是本机器人」，别的 @ 不算触发。"""
+        if self._bot_open_id:
+            return
+        try:
+            import requests
+            r = requests.post("https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
+                              json={"app_id": self.cfg.get("app_id", ""),
+                                    "app_secret": self.cfg.get("app_secret", "")},
+                              timeout=10)
+            js = r.json() or {}
+            tok = js.get("tenant_access_token", "") or ""
+            if not tok:
+                self.log(f"[飞书] 机器人 open_id 获取失败（取 token 失败 {js.get('code')} {js.get('msg')}），"
+                         "群聊 @ 判断将按「未 @」处理")
+                return
+            r2 = requests.get("https://open.feishu.cn/open-apis/bot/v3/info",
+                              headers={"Authorization": f"Bearer {tok}"}, timeout=10)
+            js2 = r2.json() or {}
+            bot = (js2.get("bot") or {}).get("open_id", "") or ""
+            if js2.get("code") == 0 and bot:
+                self._bot_open_id = bot
+                self.log(f"[飞书] 机器人 open_id 已缓存：{bot}")
+            else:
+                self.log(f"[飞书] 机器人 open_id 获取失败（{js2.get('code')} {js2.get('msg')}），"
+                         "群聊 @ 判断将按「未 @」处理")
+        except Exception as e:
+            self.log(f"[飞书] 机器人 open_id 获取异常: {e}（群聊 @ 判断将按「未 @」处理）")
+
     # ---------------- 事件入口（SDK 线程，必须立刻返回） ----------------
     def _on_message(self, data):
         try:
@@ -226,8 +260,7 @@ class FeishuGateway:
         except Exception as e:
             self.log(f"[飞书] 事件处理器异常: {e}")
 
-    @staticmethod
-    def _extract(data):
+    def _extract(self, data):
         event = getattr(data, "event", None)
         if event is None:
             return None
@@ -241,7 +274,12 @@ class FeishuGateway:
         open_id = getattr(sender_id_obj, "open_id", "") if sender_id_obj else ""
         sender_type = getattr(sender, "sender_type", "") or ""
 
-        mentions = [getattr(m, "key", "") for m in (getattr(msg, "mentions", None) or [])]
+        mention_keys = []
+        mention_open_ids = []
+        for m in (getattr(msg, "mentions", None) or []):
+            mention_keys.append(getattr(m, "key", ""))
+            mid = getattr(m, "id", None)
+            mention_open_ids.append(getattr(mid, "open_id", "") if mid else "")
         content_raw = getattr(msg, "content", "") or ""
         msg_type = getattr(msg, "message_type", "") or ""
         text = ""
@@ -273,7 +311,7 @@ class FeishuGateway:
                     elif isinstance(seg, dict) and seg.get("tag") == "at":
                         parts.append("@" + str(seg.get("user_name") or seg.get("user_id") or ""))
             text = "\n".join(p for p in parts if p)
-        for key in mentions:
+        for key in mention_keys:
             if key:
                 text = text.replace(key, "")
         text = text.strip()
@@ -290,7 +328,7 @@ class FeishuGateway:
             "file_name": file_name,
             "open_id": open_id,
             "sender_type": sender_type,
-            "mentioned": bool(mentions),
+            "mentioned": bool(self._bot_open_id) and self._bot_open_id in mention_open_ids,
             "ts": time.time(),
         }
 
@@ -337,12 +375,14 @@ class FeishuGateway:
 
         allowed = self.cfg.get("allowed_open_ids") or []
         open_id = payload.get("open_id", "")
-        if allowed and open_id not in allowed:
+        if not allowed:
+            # fail-closed：空白名单不做任何放行，避免默认部署被任意人触发
+            self.log(f"[飞书] 白名单为空，已拒绝 open_id={open_id}"
+                     "（把此值填入 lark_config.json 的 allowed_open_ids 后重启）")
+            return
+        if open_id not in allowed:
             self.log(f"[飞书] 非白名单用户已拦截 open_id={open_id}")
             return
-        if not allowed:
-            # 白名单为空时放行，并在日志里给出 open_id，方便填进配置
-            self.log(f"[飞书] 白名单为空，已放行 open_id={open_id}（可复制此值填入 allowed_open_ids）")
 
         if payload.get("chat_type") == "group" and self.cfg.get("group_require_mention", True):
             if not payload.get("mentioned"):

@@ -60,7 +60,7 @@ from runtime.probe import (strip_time_marks, extract_reminder_markers, _hb_state
 from runtime.offline import mark_msg_processed, _is_bot_msg, _bot_last_msg_time  # 离线恢复去重与自身消息判别
 from runtime.http_cmd import (manual_local_backup, backup_list_text, manual_rollback,  # HTTP 命令服务辅助函数
                               _load_or_create_http_token, _http_log, _http_rate_limited, HTTP_ACCESS_LOG)
-from runtime.lark_bridge import lark_gateway, _lark_pseudo_uid  # 飞书网关与伪 QQ 标识映射
+from runtime.lark_bridge import lark_gateway, _lark_pseudo_uid, lark_owner_open_ids  # 飞书网关与伪 QQ 标识映射
 from runtime.state import (get_ws, set_ws, get_loop, set_loop, get_pending_sends,  # 共享可变状态读写
                            set_pending_sends, set_save_state_hook)
 from runtime.onebot import (call_api, extract_forward_ids, _ws_alive, resolve_api_response,  # OneBot 发送与 WebSocket 连接
@@ -784,11 +784,12 @@ persona.on_change(_on_persona_change)
 # DEVELOPER_QQ 定义在 runtime.config（由 .env 的 AGENT_WHITELIST_QQ 派生）
 
 
-def build_qa_prompt(question: str, sender_name: str = "", user_id: int = 0, channel: str = "qq") -> str:
+def build_qa_prompt(question: str, sender_name: str = "", user_id: int = 0, channel: str = "qq",
+                    sender_open_id: str = "") -> str:
     """返回问答模式的系统提示词，使用主体人格；question 为当前用户消息。"""
-    # 部署者检测
+    # 部署者检测：飞书按配置的 owner_open_ids 判定，不再是整个渠道默认部署者
     if channel == "feishu":
-        is_dev = True
+        is_dev = bool(sender_open_id) and sender_open_id in lark_owner_open_ids()
     elif DEVELOPER_QQ and user_id == DEVELOPER_QQ:
         is_dev = True
     elif DEVELOPER_NAME and sender_name == DEVELOPER_NAME:
@@ -806,15 +807,17 @@ def build_qa_prompt(question: str, sender_name: str = "", user_id: int = 0, chan
             "{{KNOWN_FACTS}}"
         )
     else:
+        _who = "飞书用户" if channel == "feishu" else f"QQ号{user_id}"
         dev_prefix = (
-            f"当前用户是「{sender_name}」（QQ号{user_id}），普通人类。\n\n"
+            f"当前用户是「{sender_name}」（{_who}），普通人类。\n\n"
         )
 
     prompt = dev_prefix + (
         "你是{{AGENT_NAME}}，{{AGENT_BRIEF}}。\n"
         "不说脏话，不辱骂，不人身攻击。\n"
-        "用正常中文标点断句，写完整的句子。整条回复必须连续输出：禁止换行、禁止空行、禁止行首空格。\n"
-        "\n"
+        "用正常中文标点断句，写完整的句子。"
+        + ("\n" if channel == "feishu" else "整条回复必须连续输出：禁止换行、禁止空行、禁止行首空格。\n")
+        + "\n"
         "记忆库中每条用户消息前有【发送者：身份·名字（QQ:号码）】标注，用于区分消息来源。\n"
         "你要根据标注判断每条消息来自部署者还是普通用户，对不同发送者态度不同。\n"
         "\n"
@@ -1153,9 +1156,11 @@ def _p10_stable_final(total_chars: int) -> None:
     st["cur"] = []
 
 
-def build_qa_prompt_with_memory(question: str, sender_name: str = "", user_id: int = 0, channel: str = "qq") -> str:
+def build_qa_prompt_with_memory(question: str, sender_name: str = "", user_id: int = 0, channel: str = "qq",
+                                sender_open_id: str = "") -> str:
     """返回问答模式的系统提示词，附带记忆链上下文与人格锚。"""
-    base_prompt = build_qa_prompt(question, sender_name, user_id, channel=channel)
+    base_prompt = build_qa_prompt(question, sender_name, user_id, channel=channel,
+                                  sender_open_id=sender_open_id)
     _p10_mark("base", base_prompt)
     # ---------- 人格锚（preface / legacy 双模式） ----------
     # preface：主前言+守则每轮注入，固定条目退出每轮注入（pinned 标志保留，回退 legacy 即恢复）
@@ -1531,7 +1536,8 @@ async def call_qa_private(ws, user_id: int, question: str, sender_name: str = ""
     """在私聊中生成回答并返回文本，不直接发送，由调用方负责发送（images 里的图直接随本条消息给主模型看）。"""
     global pending_dream_recall
     if channel == "feishu":
-        is_dev = True
+        # 部署者身份只认 lark_config.json 的 owner_open_ids，不再按渠道整段放行
+        is_dev = bool(sender_id) and sender_id in lark_owner_open_ids()
     elif DEVELOPER_QQ and user_id == DEVELOPER_QQ:
         is_dev = True
     elif sender_name == DEVELOPER_NAME:
@@ -1539,7 +1545,7 @@ async def call_qa_private(ws, user_id: int, question: str, sender_name: str = ""
     else:
         is_dev = False
     print(f"[私聊QA] uid={user_id} sender={sender_name!r} is_dev={is_dev}", flush=True)
-    messages = [{"role": "system", "content": build_qa_prompt_with_memory(question, sender_name, user_id, channel=channel) + "\n\n【私聊模式】\n用正常中文写，带标点符号，写完整的句子。"}]
+    messages = [{"role": "system", "content": build_qa_prompt_with_memory(question, sender_name, user_id, channel=channel, sender_open_id=sender_id) + "\n\n【私聊模式】\n用正常中文写，带标点符号，写完整的句子。"}]
     # 统一记忆库：所有用户对话共享
     messages.extend(qa_memory)
     # 当前消息标注来源与时间
@@ -1591,8 +1597,9 @@ async def call_qa_private(ws, user_id: int, question: str, sender_name: str = ""
                 pass
         raw_mem = raw_ans
         rems, ans = extract_reminder_markers(raw_ans)
-        ans = strip_time_marks(ans)
-        mem_ans = strip_time_marks(extract_reminder_markers(raw_mem)[1])
+        ans = strip_time_marks(ans, preserve_newlines=(channel == "feishu"))
+        mem_ans = strip_time_marks(extract_reminder_markers(raw_mem)[1],
+                                   preserve_newlines=(channel == "feishu"))
         for _dt, _content in rems:
             add_reminder(_dt, _content, user_id, sender_name, 0)
         # 退化监控：私聊出口与群聊一致
