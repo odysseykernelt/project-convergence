@@ -24,4 +24,5 @@ docs/
 
 # 运行期数据与临时产物（不入库）
 agent_memory/
+agent_notes.index.json
 .conv-mem-bridge-tests/
