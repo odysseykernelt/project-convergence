@@ -20,21 +20,20 @@ from runtime.llm import llm_post
 from runtime.onebot import call_api, _send_with_retry
 from runtime.state import get_ws, get_loop
 
-import bili
-from bili import browse as _bili_browse, config as _bili_config
-from bili import credential as _bili_credential, guard as _bili_guard
-from bili import bili_api as _bili_api, net as _bili_net
-from bili import surf as _bili_surf, watch as _bili_watch
-
-
-# ---------- B站功能（bili 包）宿主注入 ----------
-# bili 包不 import 本文件，宿主能力经 bili.inject(host) 注入后由包内通过 bili.HOST 取用。
-# 本区块只做能力桥接，不涉及人格注入、记忆读写与消息主循环。
-import bili
-from bili import browse as _bili_browse, config as _bili_config
-from bili import credential as _bili_credential, guard as _bili_guard
-from bili import bili_api as _bili_api, net as _bili_net
-from bili import surf as _bili_surf, watch as _bili_watch
+# bili 包是可选的：缺失时只关闭 B 站功能，不影响宿主启动
+try:
+    import bili
+    from bili import browse as _bili_browse, config as _bili_config
+    from bili import credential as _bili_credential, guard as _bili_guard
+    from bili import bili_api as _bili_api, net as _bili_net
+    from bili import surf as _bili_surf, watch as _bili_watch
+    _BILI_AVAILABLE = True
+except ImportError as _bili_err:
+    bili = None
+    _bili_browse = _bili_config = _bili_credential = _bili_guard = None
+    _bili_api = _bili_net = _bili_surf = _bili_watch = None
+    _BILI_AVAILABLE = False
+    log_msg(f"[bili] 未安装 bili 包，B站功能已禁用：{_bili_err}")
 
 _bili_session: dict = {"kind": "", "id": 0}   # 当前会话（分发区刷新；发分镜图/核实用户发言定位用）
 
@@ -122,7 +121,10 @@ def _bili_llm(messages, temperature: float = 0.3) -> str:
 
 
 def _is_bili_url(url) -> bool:
-    """判定是否为 B 站链接：b23.tv 短链、BV 号或 bilibili.com；供 analyze_video 入口分流。"""
+    """判定是否为 B 站链接：b23.tv 短链、BV 号或 bilibili.com；供 analyze_video 入口分流。
+    bili 包缺失时返回 False，交给通用视频链路处理。"""
+    if not _BILI_AVAILABLE:
+        return False
     return bool(re.search(r"b23\.tv|bilibili\.com|(^|\W)BV[0-9A-Za-z]{10}", str(url or ""), re.I))
 
 
@@ -141,7 +143,9 @@ def _bili_err_text(e: BaseException, verb: str) -> str:
 
 def _bili_dynamic_tools() -> tuple:
     """返回 bili 域本次应注册的工具：写操作配置非 off 才注册，每次组装工具列表时实时判断。
-    任一写操作启用时同时带上 bili_confirm，保证草稿处置路径可用。"""
+    任一写操作启用时同时带上 bili_confirm，保证草稿处置路径可用。bili 包缺失时不注册任何工具。"""
+    if not _BILI_AVAILABLE:
+        return ()
     try:
         w = (_bili_config.get_config().get("write") or {})
         enabled = tuple(f"bili_{k}" for k in ("like", "fav", "comment", "follow")
@@ -298,7 +302,10 @@ def _bili_confirm_tool(args: dict) -> str:
 
 
 def _bili_tool_execute(func_name: str, args: dict) -> str:
-    """bili_* 工具的统一分发：只读工具直接调用 bili 包，写操作走三重校验，错误统一转成提示文本。"""
+    """bili_* 工具的统一分发：只读工具直接调用 bili 包，写操作走三重校验，错误统一转成提示文本。
+    bili 包缺失时返回提示，不抛异常。"""
+    if not _BILI_AVAILABLE:
+        return "B站功能没有安装（缺少 bili 包），先别用B站工具。"
     verb = {"bili_look": "看", "bili_look_zoom": "放大看", "bili_find": "搜",
             "bili_feed": "刷列表", "bili_comments": "看评论", "bili_surf": "逛",
             "bili_like": "点赞", "bili_fav": "收藏", "bili_comment": "发评论",
@@ -345,11 +352,12 @@ def _bili_tool_execute(func_name: str, args: dict) -> str:
         return _bili_err_text(e, verb)
 
 
-bili.inject(host={  # 导入期副作用：宿主注入桥，bili 包导入时即持有该引用
-    "log": log_msg,
-    "send_image": _bili_send_image,
-    "visual_describe": None,          # 缺省 None：由 bili.visual 自行使用 VL 链路
-    "llm": _bili_llm,
-    "recent_chat": _bili_recent_chat,
-    "master_id": DEVELOPER_QQ if DEVELOPER_QQ else "",
-})
+if _BILI_AVAILABLE:
+    bili.inject(host={  # 导入期副作用：宿主注入桥，bili 包导入时即持有该引用
+        "log": log_msg,
+        "send_image": _bili_send_image,
+        "visual_describe": None,          # 缺省 None：由 bili.visual 自行使用 VL 链路
+        "llm": _bili_llm,
+        "recent_chat": _bili_recent_chat,
+        "master_id": DEVELOPER_QQ if DEVELOPER_QQ else "",
+    })
