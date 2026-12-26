@@ -1,6 +1,6 @@
 # project-convergence
 
-[English](README_EN.md) | [原版 README 归档](docs/README.md)
+[English](README_EN.md)
 
 一个面向对话 Agent 的分层长期记忆系统与参考运行时实现，仓库内包含两部分代码：
 
@@ -21,7 +21,6 @@
 | `init_data.py` | 首次部署的数据目录初始化脚本（只补建缺失项，不覆盖已有文件） |
 | `source_ledger.py` | 外部接口调用账本（`source_ledger.jsonl`），记录视觉识别与文字游戏等调用成败，供提示词注入与统计查询 |
 | `backup_store.py` / `restore_store.py` | 本地加密备份与手动回滚脚本（面向 Windows 环境，调用本机 `7z.exe` 与固定备份路径） |
-| `docs/` | 归档文档与代码审计记录 |
 
 ---
 
@@ -97,7 +96,7 @@ python coc_pc_napcat.py
 
 - `core/` 的 L2（按需检索层）尚未在内核中实现，且 `core` 包名为临时命名；内核不提供并发控制、性能保证或多实例租约。
 - 运行时（`runtime/`）仍在持续迭代中，已由 `runtime/conv_core.py` 接入 L0 镜像，但尚未切换到 `core/` 的 `SummaryStore` / `CoreSlot` / `Ports`。
-- `tests/` 当前未覆盖 `coc_pc_napcat.py`、飞书通道及 `runtime/chatloop.py` 等运行时模块；近期合入的部分模块存在待修复问题，详见 [docs/code-audit-2026-12-26.md](docs/code-audit-2026-12-26.md)。
+- `tests/` 当前未覆盖 `coc_pc_napcat.py`、飞书通道及 `runtime/chatloop.py` 等运行时模块。
 - 部分能力依赖仓库外文件或平台环境：`draw_art` 渲染依赖根目录外置脚本 `space_render.py`（仓库未附带）；B 站功能依赖可选的外部 `bili` 包；`backup_store.py` / `restore_store.py` 默认针对 Windows 路径与 `7z.exe`。
 
 ## License

@@ -1,6 +1,6 @@
 # project-convergence
 
-[中文](README.md) | [Archived Original README_EN](docs/README_EN.md)
+[中文](README.md)
 
 A tiered long-term memory kernel (`core/`) and a conversational agent runtime (`coc_pc_napcat.py` + `runtime/`). The repository contains two main components:
 
@@ -21,7 +21,6 @@ A tiered long-term memory kernel (`core/`) and a conversational agent runtime (`
 | `init_data.py` | Data directory initialization script for first-time deployment (creates missing files/directories without overwriting existing data). |
 | `source_ledger.py` | External API call ledger (`source_ledger.jsonl`) recording success/failure of vision and text-game calls for prompt injection and diagnostics. |
 | `backup_store.py` / `restore_store.py` | Encrypted local backup and manual rollback scripts (Windows-oriented, invoking `7z.exe` with local paths). |
-| `docs/` | Archived documentation and code audit reports. |
 
 ---
 
@@ -95,7 +94,7 @@ python coc_pc_napcat.py
 
 - **Unimplemented / Provisional Parts in `core/`**: L2 (on-demand retrieval) is not implemented in `core/`; `core` is a provisional package name; the kernel makes no guarantees around concurrency, scale, or multi-instance leasing.
 - **Kernel-Runtime Wiring**: The runtime uses `runtime/conv_core.py` for L0 event mirroring and tail guarding, but has not migrated its L1/L3 storage or governance loops to `core.SummaryStore`, `core.CoreSlot`, or `core.Ports`.
-- **Test Coverage**: `tests/` does not currently cover `coc_pc_napcat.py`, Feishu modules, or `runtime/chatloop.py`. Known bugs and edge cases from recent runtime changes are documented in [docs/code-audit-2026-12-26.md](docs/code-audit-2026-12-26.md).
+- **Test Coverage**: `tests/` does not currently cover `coc_pc_napcat.py`, Feishu modules, or `runtime/chatloop.py`.
 - **External / Unbundled Dependencies**: `draw_art` requires an external `space_render.py` script not included in this repository; Bilibili tools require an optional external `bili` package; `backup_store.py` / `restore_store.py` assume Windows paths and local `7z.exe`.
 
 ## License
